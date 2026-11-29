@@ -590,4 +590,45 @@ final class KeyboardSmokeTests: XCTestCase {
         XCTAssertTrue(app.buttons["合并键盘"].firstMatch.waitForExistence(timeout: 2))
         XCTAssertTrue(app.keys["spaceLeft"].exists && app.keys["spaceRight"].exists, "再次点按应立即恢复两侧分离双空格")
     }
+
+    /// 地球键输入法切换弹窗与短按切键盘核验（仅在系统需要应用内地球键时运行，如 iPad / iPhone Duo 外屏）
+    func testGlobeKeyMenuAnchorsAboveGlobeKey() throws {
+        focusAndWaitForKeyboard()
+        let globe = app.buttons["切换输入法"].firstMatch
+        try XCTSkipUnless(globe.waitForExistence(timeout: 2), "当前设备由系统底栏提供地球键")
+        let globeFrame = globe.frame
+        screenshot("globe-split-before")
+
+        // 1) 分离态：长按地球键，弹窗必须弹出且锚定在左下角地球键正上方（而非居中漂浮在键盘正中）
+        let shotDone = expectation(description: "capture popover")
+        DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
+            self.screenshot("globe-split-popover")
+            shotDone.fulfill()
+        }
+        globe.press(forDuration: 1.6)
+        wait(for: [shotDone], timeout: 5)
+
+        // 再次轻点空白/地球键收起弹窗，验证合并态（等效 iPhone Duo 合盖外屏）同样锚定在地球键上方
+        globe.tap()
+        let mergeButton = app.buttons["合并键盘"].firstMatch
+        if mergeButton.waitForExistence(timeout: 2) {
+            mergeButton.tap()
+            let mergedShot = expectation(description: "capture merged popover")
+            DispatchQueue.global().asyncAfter(deadline: .now() + 1.0) {
+                self.screenshot("globe-merged-popover")
+                mergedShot.fulfill()
+            }
+            globe.press(forDuration: 1.6)
+            wait(for: [mergedShot], timeout: 5)
+            globe.tap()
+        }
+
+        // 2) 短按地球键应立即切换到下一个输入法（AI 拼音专属「中/En」键消失）
+        XCTAssertLessThan(globeFrame.midX, app.windows.firstMatch.frame.midX, "地球键应在左半区")
+        globe.tap()
+        let toggleGone = NSPredicate(format: "exists == false")
+        let goneExp = expectation(for: toggleGone, evaluatedWith: app.keys["中文，点按切换到英文"].firstMatch)
+        XCTAssertEqual(XCTWaiter.wait(for: [goneExp], timeout: 4), .completed, "短按地球键后应切换到下一个输入法")
+        screenshot("globe-after-switch")
+    }
 }

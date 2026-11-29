@@ -138,6 +138,11 @@ final class KeyboardViewController: UIInputViewController {
         super.viewDidLoad()
         feedback = KeyFeedback(view: rootView)
         rootView.keyboard.delegate = self
+        rootView.keyboard.globeButton.addTarget(
+            self,
+            action: #selector(handleInputModeList(from:with:)),
+            for: .allTouchEvents
+        )
         rootView.onCreateBar = { [weak self] bar in
             bar.delegate = self
         }
@@ -744,11 +749,6 @@ extension KeyboardViewController: KeyboardViewDelegate {
     func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView) {
         ensureSettingsLoaded()
         feedback.keyDown()
-    }
-
-    func keyboardView(_ keyboardView: KeyboardView, globeEvent event: UIEvent?, anchor: UIView) {
-        guard let event else { return }
-        handleInputModeList(from: anchor, with: event)
     }
 }
 

@@ -5,8 +5,6 @@ protocol KeyboardViewDelegate: AnyObject {
     func keyboardView(_ keyboardView: KeyboardView, didTrigger action: KeyAction)
     /// 有键被按下（用于按键音、触感）
     func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView)
-    /// 地球键的触摸事件，原样交给 handleInputModeList(from:with:)；anchor 为地球键自身视图（折叠屏/宽屏弹窗锚点）
-    func keyboardView(_ keyboardView: KeyboardView, globeEvent event: UIEvent?, anchor: UIView)
 }
 
 /// 按键区。所有键是一组复用的 KeyView，排布由 KeyboardGeometry 计算，触摸在这里统一处理：
@@ -47,6 +45,18 @@ final class KeyboardView: UIView {
     private var keyFrames: [KeyboardGeometry.KeyFrame] = []
     private let leftBankPlate = UIView()
     private let rightBankPlate = UIView()
+    /// 覆盖在地球键上的原生透明 UIButton，直接绑定 `UIInputViewController.handleInputModeList(from:with:)`（`.allTouchEvents`）：
+    /// UIKit 内部按 `event.touches(for: view)` 追踪按压并以该 view 的 frame 锚定输入法切换弹窗，
+    /// 必须是实际接收触摸的控件（不能是 `isUserInteractionEnabled = false` 的 KeyView，也不能是整块 KeyboardView）。
+    let globeButton: UIButton = {
+        let button = UIButton(type: .custom)
+        button.backgroundColor = .clear
+        button.isHidden = true
+        button.isExclusiveTouch = true
+        button.accessibilityLabel = "切换输入法"
+        button.accessibilityTraits = .keyboardKey
+        return button
+    }()
 
     private var touchTracker = KeyboardTouchTracker()
     private var repeatTimer: Timer?
@@ -65,6 +75,11 @@ final class KeyboardView: UIView {
             plate.layer.cornerCurve = .continuous
             addSubview(plate)
         }
+        globeButton.addTarget(self, action: #selector(globeButtonTouchDown), for: .touchDown)
+        globeButton.addTarget(self, action: #selector(globeButtonTouchEnter), for: .touchDragEnter)
+        globeButton.addTarget(self, action: #selector(globeButtonTouchEnd),
+                              for: [.touchUpInside, .touchUpOutside, .touchCancel, .touchDragExit])
+        addSubview(globeButton)
     }
 
     required init?(coder: NSCoder) {
@@ -107,12 +122,18 @@ final class KeyboardView: UIView {
             keyViews[i].configure(face(for: spec),
                                   accessibilityLabel: accessibilityTitle(for: spec),
                                   accessibilityHint: accessibilityHint(for: spec))
+            // 地球键的无障碍与触摸统一由覆盖其上的原生 globeButton 承担，避免重复朗读/命中
+            keyViews[i].isAccessibilityElement = (spec.action != .globe)
             if newConfig.split, spec.action == .space {
                 keyViews[i].accessibilityIdentifier = spaceOrdinal == 0 ? "spaceLeft" : "spaceRight"
                 spaceOrdinal += 1
             } else {
                 keyViews[i].accessibilityIdentifier = nil
             }
+        }
+        if !specs.contains(where: { $0.action == .globe }) {
+            globeButton.isHidden = true
+            globeButton.frame = .zero
         }
     }
 
@@ -146,13 +167,40 @@ final class KeyboardView: UIView {
         for (i, frame) in keyFrames.enumerated() where i < keyViews.count {
             keyViews[i].frame = frame.frame
         }
+        if let globeIndex = specs.firstIndex(where: { $0.action == .globe }),
+           globeIndex < keyFrames.count {
+            globeButton.isHidden = false
+            globeButton.frame = keyFrames[globeIndex].touchFrame
+            bringSubviewToFront(globeButton)
+        } else {
+            globeButton.isHidden = true
+            globeButton.frame = .zero
+        }
     }
 
-    /// 返回当前地球键对应的按键视图（供 `handleInputModeList(from:with:)` 锚定输入法切换弹窗）
+    /// 返回当前地球键对应的原生按钮视图（供 `handleInputModeList(from:with:)` 接收触摸并锚定输入法切换弹窗）
     func globeKeyView() -> UIView? {
-        guard let index = specs.firstIndex(where: { $0.action == .globe }),
-              index < keyViews.count else { return nil }
-        return keyViews[index]
+        globeButton.isHidden ? nil : globeButton
+    }
+
+    private func setGlobePressed(_ pressed: Bool) {
+        if let globeIndex = specs.firstIndex(where: { $0.action == .globe }),
+           globeIndex < keyViews.count {
+            keyViews[globeIndex].isPressed = pressed
+        }
+    }
+
+    @objc private func globeButtonTouchDown() {
+        setGlobePressed(true)
+        delegate?.keyboardViewDidTouchDownKey(self)
+    }
+
+    @objc private func globeButtonTouchEnter() {
+        setGlobePressed(true)
+    }
+
+    @objc private func globeButtonTouchEnd() {
+        setGlobePressed(false)
     }
 
     // MARK: - 键面
@@ -292,9 +340,6 @@ final class KeyboardView: UIView {
     private func applyOutcome(_ outcome: KeyboardTouchTracker.Outcome, event: UIEvent?) {
         if outcome.didTouchDown {
             delegate?.keyboardViewDidTouchDownKey(self)
-        }
-        if outcome.forwardGlobe {
-            delegate?.keyboardView(self, globeEvent: event, anchor: globeKeyView() ?? self)
         }
         if outcome.startBackspaceRepeat {
             startRepeating()

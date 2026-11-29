@@ -353,6 +353,8 @@ final class KeyboardLayoutTests: XCTestCase {
 
         let regularAnchor = view.globeKeyView()
         XCTAssertNotNil(regularAnchor)
+        XCTAssertTrue(regularAnchor is UIControl, "地球键锚点必须是原生可交互 UIControl，确保 handleInputModeList(from:with:) 能从 event.touches(for:) 拿到触摸")
+        XCTAssertEqual(regularAnchor?.isUserInteractionEnabled, true)
         XCTAssertEqual(regularAnchor?.accessibilityLabel, "切换输入法")
         XCTAssertLessThan(regularAnchor?.frame.width ?? .greatestFiniteMagnitude, view.bounds.width / 3)
 
@@ -363,6 +365,8 @@ final class KeyboardLayoutTests: XCTestCase {
 
         let splitAnchor = view.globeKeyView()
         XCTAssertNotNil(splitAnchor)
+        XCTAssertTrue(splitAnchor is UIControl)
+        XCTAssertEqual(splitAnchor?.isUserInteractionEnabled, true)
         XCTAssertEqual(splitAnchor?.accessibilityLabel, "切换输入法")
         XCTAssertLessThan(splitAnchor?.frame.width ?? .greatestFiniteMagnitude, view.bounds.width / 3)
 
