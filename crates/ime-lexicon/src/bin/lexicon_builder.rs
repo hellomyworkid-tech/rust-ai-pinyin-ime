@@ -122,6 +122,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut raw_dicts: Vec<(String, PathBuf)> = Vec::new();
         let mut raw_supplements: Vec<(String, PathBuf)> = Vec::new();
         let mut raw_bigrams: Vec<(String, PathBuf)> = Vec::new();
+        let mut raw_char_calibs: Vec<(String, PathBuf)> = Vec::new();
         for entry in std::fs::read_dir(&raw_dir)? {
             let path = entry?.path();
             let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
@@ -135,11 +136,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 raw_dicts.push((name.to_string(), path));
             } else if name.ends_with(".bigram.tsv") {
                 raw_bigrams.push((name.to_string(), path));
+            } else if name.ends_with(".char_calib.tsv") {
+                raw_char_calibs.push((name.to_string(), path));
             }
         }
         raw_dicts.sort();
         raw_supplements.sort();
         raw_bigrams.sort();
+        raw_char_calibs.sort();
         for (name, path) in &raw_dicts {
             println!("   [+] 正在融合全量开源词表: {}", path.display());
             if name.contains("eng") {
@@ -148,19 +152,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 builder.load_rime_dict_file(path, 1.0, DomainTag::General)?;
             }
         }
-        if !raw_supplements.is_empty() {
+        if !raw_supplements.is_empty() || !raw_char_calibs.is_empty() {
             builder.freeze_normalization();
-            for (_, path) in &raw_supplements {
-                println!(
-                    "   [+] 正在加载补充开源词表 (scale={SUPPLEMENT_SOURCE_SCALE}): {}",
-                    path.display()
-                );
-                builder.load_rime_dict_file_supplement(
-                    path,
-                    SUPPLEMENT_SOURCE_SCALE,
-                    DomainTag::General,
-                )?;
-            }
+        }
+        for (_, path) in &raw_char_calibs {
+            println!("   [+] 正在应用 ARPA 单字异常值软阈值校准表: {}", path.display());
+            builder.apply_char_calib_file(path)?;
+        }
+        for (_, path) in &raw_supplements {
+            println!(
+                "   [+] 正在加载补充开源词表 (scale={SUPPLEMENT_SOURCE_SCALE}): {}",
+                path.display()
+            );
+            builder.load_rime_dict_file_supplement(
+                path,
+                SUPPLEMENT_SOURCE_SCALE,
+                DomainTag::General,
+            )?;
         }
         for (_, path) in &raw_bigrams {
             println!("   [+] 正在加载统计二元语法表 (Bigram): {}", path.display());

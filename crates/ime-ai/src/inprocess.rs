@@ -233,7 +233,10 @@ pub fn select_scoring_pool(candidates: &[Candidate]) -> Vec<Candidate> {
             continue;
         }
         if out.is_empty() {
-            top_is_exact_word = c.segments.len() == 1 && !is_fuzzy(c);
+            // 仅当首选是中高频精确词库整词（`l1_cost < 13.55`，对应 2 字词权重大于 ~5,400，与解码器
+            // `has_common_exact_whole_word` 的 `base_cost < 13.0 + step 0.55` 对齐）时才阻止多段短语进入打分池；
+            // 若首选只是生僻整词（如 `泥洼` `14.3`、`泥垢` `15.3`），允许精确 2 段组合（如 `你娃`、`你狗`）参与语境裁决。
+            top_is_exact_word = c.segments.len() == 1 && !is_fuzzy(c) && c.l1_cost < 13.55;
             let full_code = code_letter_count(&c.preedit) == max_len;
             top_is_typed_english = c.text.is_ascii() && full_code;
             top_is_exact_bilingual = !c.text.is_ascii()

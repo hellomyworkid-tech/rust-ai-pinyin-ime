@@ -538,6 +538,15 @@ final class RustEngineTests: XCTestCase {
             ("womenxzqu", "我们现在去"),
             ("ewenji", "额温计"),
             ("erwenji", "耳温计"),
+            // 双音节完整组合（ARPA 单字异常校准 + 强 Bigram 双单字结构税对齐 + 2 音节尾补全止劫持）与动宾离合词泛化回归
+            ("dabianxi", "大便稀"),
+            ("wowa", "我娃"),
+            ("niwa", "你娃"),
+            ("nashishayingqide", "那是啥引起的"),
+            ("jinxiawugeitaqinggejia", "今下午给他请个假"),
+            ("qingyigejia", "请一个假"),
+            ("xiuliangtianjia", "休两天假"),
+            ("shuiyigejiao", "睡一个觉"),
         ] {
             XCTAssertEqual(type(py).visibleCandidates.first?.text, expected, py)
             engine.reset()

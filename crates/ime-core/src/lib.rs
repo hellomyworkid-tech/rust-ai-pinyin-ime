@@ -1894,4 +1894,77 @@ mod tests {
             println!("{py:<28} {}", top.join("  "));
         }
     }
+
+    #[test]
+    fn test_complete_two_syl_composition_and_separable_vo_generalization() {
+        let engine = build_test_engine();
+        // 1) 双音节完整输入不再被中低频 +1 字母补全（`我玩`/`塔外`/`塔湾`）或单字频率失真（`哇` 19× / `你` 7×）劫持
+        for (py, expected) in [
+            ("wowa", "我娃"),
+            ("niwa", "你娃"),
+            ("woqujieniwa", "我去接你娃"),
+            ("wowazhenkeai", "我娃真可爱"),
+            ("dabianxi", "大便稀"),
+            ("nashishayingqide", "那是啥引起的"),
+            ("jinxiawugeitaqinggejia", "今下午给他请个假"),
+            ("qingyigejia", "请一个假"),
+            ("xiuliangtianjia", "休两天假"),
+            ("xiusantianjia", "休三天假"),
+            ("qingsantianjia", "请三天假"),
+            ("shuiyigejiao", "睡一个觉"),
+            ("kaibantianhui", "开半天会"),
+            ("pailebantiandui", "排了半天队"),
+            ("lilegefa", "理了个发"),
+            ("zhonggu", "中国"),
+            ("youjia", "油价"),
+            ("xuji", "续集"),
+            ("lingxia", "零下"),
+            ("renshe", "人设"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            let top = out
+                .candidates
+                .first()
+                .map(|c| c.text.as_str())
+                .unwrap_or("");
+            assert_eq!(
+                top,
+                expected,
+                "{py}: got {:?}",
+                out.candidates
+                    .iter()
+                    .take(5)
+                    .map(|c| (&c.text, &c.tag))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // 2) `tawa` 不得被 `塔外`/`塔湾` 劫持，且前排直接展示精确双字组合
+        let tawa = engine.decode("tawa", AppScene::General, "");
+        let tawa_top3: Vec<&str> = tawa
+            .candidates
+            .iter()
+            .take(3)
+            .map(|c| c.text.as_str())
+            .collect();
+        assert!(
+            !tawa_top3.contains(&"塔外") && !tawa_top3.contains(&"塔湾"),
+            "tawa should not be hijacked by incomplete-tail 塔外/塔湾: {tawa_top3:?}"
+        );
+
+        // 3) `niwa` 首选为「你娃」，同时保留「泥洼」在可见第 2 位
+        let niwa = engine.decode("niwa", AppScene::General, "");
+        let niwa_visible: Vec<&str> = niwa
+            .candidates
+            .iter()
+            .filter(|c| c.tag != "[整句备选]")
+            .take(4)
+            .map(|c| c.text.as_str())
+            .collect();
+        assert_eq!(niwa_visible[0], "你娃", "{niwa_visible:?}");
+        assert!(
+            niwa_visible.contains(&"泥洼"),
+            "niwa should keep 泥洼 visible alongside 你娃: {niwa_visible:?}"
+        );
+    }
 }

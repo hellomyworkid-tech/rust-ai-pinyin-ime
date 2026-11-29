@@ -467,6 +467,7 @@ impl BilingualDecoder {
                     } else {
                         user_dict.bigram_boost(prev_word, &edge.text)
                     };
+                    let raw_lex_bg = lexicon.bigram_bonus(prev_word, &edge.text);
                     let mut bg_bonus = effective_bigram_bonus(lexicon, prev_word, &edge.text) + user_bg;
                     if state.edges.is_empty() {
                         for ctx_w in &context_tail {
@@ -476,8 +477,10 @@ impl BilingualDecoder {
                     // RC2 步长惩罚豁免：
                     // 1) 无隔音符强拆合法单音节的双字词（如 `jie -> 饥饿`、`yue -> 余额`、`xian -> 西安`）受真实统计 Bigram 支撑时
                     //    （`bg_bonus >= 0.8`），恢复常规多字词步长（豁免 2.70 拆音节碎片罚分，而无搭配的 `那余额` 仍受抑制）；
-                    // 2) 受强统计 Bigram 支撑（`bg_bonus >= 1.5`）的单字实词，无论当前步（`这把+伞`）还是前一步句首动词（`戴+耳钉`），
-                    //    将其 3.25 孤立单字惩罚回落至 1.75。
+                    // 2) 受强统计 Bigram 支撑（`bg_bonus >= 1.2`）的单字实词，无论当前步（`这把+伞`）还是前一步句首动词（`戴+耳钉`），
+                    //    将其 3.25 孤立单字惩罚回落至 1.75；
+                    // 3) 两个精确单字由强统计词库 Bigram 紧密结合（`raw_lex_bg >= 1.5`，如 `你+娃`、`我+娃`）且不覆盖常见整词时，
+                    //    退还双单字路径相对 2 字整词的冗余步长税与 0.7× PMI 折减差额，避免低频生僻词（如 `泥洼`）凭结构税压死常用双字组合。
                     if !edge.is_fuzzy {
                         if edge_splits_single_syl && bg_bonus >= 0.8 {
                             bg_bonus += 2.70;
@@ -492,6 +495,29 @@ impl BilingualDecoder {
                                 })
                             {
                                 bg_bonus += 1.50;
+                            }
+                        }
+                        if raw_lex_bg >= 1.5
+                            && edge.kind == EdgeKind::ChineseChar
+                            && !is_common_sentence_particle(&edge.text)
+                            && !is_clause_final_modal_particle(&edge.text)
+                        {
+                            if let Some(pe) = state.edges.last() {
+                                if pe.kind == EdgeKind::ChineseChar && !pe.is_fuzzy {
+                                    // 若区间 `pe.start..edge.end` 已存在中高频精确 2 字整词（`base_cost < 13.0`，如 `这样`、`三天`、`怎么`），
+                                    // 绝不把整词强拆成双单字（否则会破坏词级语法搭配与动宾离合词识别）；
+                                    // 仅在无中高频整词覆盖时（如 `我+娃`、`你+娃` 对比生僻词 `泥洼`），退还双单字相对 2 字整词的结构税。
+                                    let span_has_common_word = lattice.edges_from[pe.start].iter().any(|w| {
+                                        w.end == edge.end
+                                            && !w.is_fuzzy
+                                            && w.kind == EdgeKind::ChineseWord
+                                            && w.base_cost < 13.0
+                                    });
+                                    if !span_has_common_word {
+                                        let pair_relief = (4.10 + raw_lex_bg * 0.55).min(5.40);
+                                        bg_bonus += pair_relief;
+                                    }
+                                }
                             }
                         }
                     }
@@ -733,6 +759,7 @@ impl BilingualDecoder {
             let mut anchor_backups: Vec<Option<Candidate>> = vec![None; leading_anchors.len()];
             let mut has_diff_syl_backup = false;
             let mut standard_pool: Vec<Candidate> = Vec::new();
+            let mut kept_two_syl_visible = 0usize;
             let mut idx = 0usize;
             candidates.retain(|c| {
                 let cur_idx = idx;
@@ -755,6 +782,19 @@ impl BilingualDecoder {
                     && c.syllable_spans
                         .iter()
                         .all(|sy| crate::pinyin::is_valid_or_alias_syllable(&sy.code_key));
+                // 双音节且无中高频精确整词时（如 `wowa`/`niwa`/`tawa`/`tache`/`wogou`/`womao`），
+                // 在候选栏直接保留前 2 条高置信精确 2 字组合，避免被降为 `[整句备选]` 后在 UI 中彻底消失。
+                if !has_common_exact_whole_word
+                    && pinned_segments.is_empty()
+                    && best_syl_cnt == 2
+                    && is_pure_full_pinyin_cn
+                    && c.segments.len() == 2
+                    && c.l1_cost <= best_cost + 4.5
+                    && kept_two_syl_visible < 2
+                {
+                    kept_two_syl_visible += 1;
+                    return true;
+                }
                 // 检查该精确整句是否命中某个次优高频首词的保底锚点
                 if is_pure_full_pinyin_cn
                     && c.segments.len() <= best_seg_cnt + 1
@@ -2313,25 +2353,30 @@ fn is_separable_vo_object_char(c: char) -> bool {
     )
 }
 
-/// 现代汉语动宾离合词拆插还原（如「交了+税」←「交税」、「请了+假」←「请假」、「开了+会」←「开会」、「辞了+职」←「辞职」）：
-/// 直接在零拷贝词库 `lexicon` 中验证还原后的双字词 `VO` 是否为真实高频词条（`cost < 12.6`），
-/// 无需手工穷举离合词表，同时自动排除非离合假搭配（如 `*交睡`、`*请加`、`*开回`、`*辞值` 均不在词库中）。
-pub(crate) fn separable_vo_bonus_from_code(
+#[inline]
+pub(crate) fn is_vo_intervening_mod(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    matches!(
+        s,
+        "个" | "了个" | "过个" | "完个" | "一下" | "一会儿" | "半天" | "整天" | "很多"
+            | "不少" | "几个" | "几天" | "好几" | "半小时" | "一小时" | "两小时"
+    ) || crate::lattice::is_pure_numeral_char(first)
+        || is_classifier_phrase(s)
+}
+
+pub(crate) fn lookup_separable_vo_bonus(
     lexicon: &CompiledLexicon,
-    prev_word: &str,
-    prev_code: &str,
+    v_char: char,
+    v_syl: &str,
     edge: &LatticeEdge,
 ) -> f32 {
     if edge.is_fuzzy || edge.syllable_count != 1 || edge.kind != EdgeKind::ChineseChar {
         return 0.0;
     }
-    let mut pw_chars = prev_word.chars();
-    let (Some(v_char), Some(asp_char), None) =
-        (pw_chars.next(), pw_chars.next(), pw_chars.next())
-    else {
-        return 0.0;
-    };
-    if !matches!(asp_char, '了' | '过' | '完' | '着') || !is_separable_vo_verb_char(v_char) {
+    if !is_separable_vo_verb_char(v_char) {
         return 0.0;
     }
     let mut o_chars = edge.text.chars();
@@ -2341,23 +2386,6 @@ pub(crate) fn separable_vo_bonus_from_code(
     if !is_separable_vo_object_char(o_char) {
         return 0.0;
     }
-
-    let clean_prev = prev_code.trim_matches('\'');
-    let v_syl = if let Some((first, _)) = clean_prev.split_once('\'') {
-        first
-    } else {
-        let asp_suf = match asp_char {
-            '了' => "le",
-            '过' => "guo",
-            '完' => "wan",
-            '着' => "zhe",
-            _ => return 0.0,
-        };
-        match clean_prev.strip_suffix(asp_suf) {
-            Some(s) if !s.is_empty() => s,
-            _ => return 0.0,
-        }
-    };
     let o_syl = edge.code_key.trim_matches('\'');
     if v_syl.is_empty() || o_syl.is_empty() {
         return 0.0;
@@ -2376,6 +2404,66 @@ pub(crate) fn separable_vo_bonus_from_code(
         }
     }
     0.0
+}
+
+/// 现代汉语动宾离合词拆插还原（如「交了+税」←「交税」、「请个+假」←「请假」、「休两天+假」←「休假」、「辞了+职」←「辞职」）：
+/// 直接在零拷贝词库 `lexicon` 中验证还原后的双字词 `VO` 是否为真实高频词条（`cost < 12.6`），
+/// 无需手工穷举离合词表，同时自动排除非离合假搭配（如 `*交睡`、`*请加`、`*开回`、`*辞值` 均不在词库中）。
+pub(crate) fn separable_vo_bonus_from_code(
+    lexicon: &CompiledLexicon,
+    prev_word: &str,
+    prev_code: &str,
+    edge: &LatticeEdge,
+) -> f32 {
+    if edge.is_fuzzy || edge.syllable_count != 1 || edge.kind != EdgeKind::ChineseChar {
+        return 0.0;
+    }
+    let mut pw_chars = prev_word.chars();
+    let Some(v_char) = pw_chars.next() else {
+        return 0.0;
+    };
+    if !is_separable_vo_verb_char(v_char) {
+        return 0.0;
+    }
+    let rest = &prev_word[v_char.len_utf8()..];
+    if rest.is_empty() {
+        return 0.0;
+    }
+
+    let clean_prev = prev_code.trim_matches('\'');
+    let v_syl = if let Some((first, _)) = clean_prev.split_once('\'') {
+        if rest.chars().count() == 1 {
+            let asp_char = rest.chars().next().unwrap();
+            if !matches!(asp_char, '了' | '过' | '完' | '着' | '个') {
+                return 0.0;
+            }
+        } else {
+            // 支持融合词块 `V + 修饰语`（如「休两天」「请半天」）以及 `V + 了/过/完/着 + 修饰语`（如「排了半天」「请了三天」）
+            let mod_rest = rest
+                .strip_prefix(['了', '过', '完', '着'])
+                .filter(|s| !s.is_empty())
+                .unwrap_or(rest);
+            if !is_vo_intervening_mod(mod_rest) {
+                return 0.0;
+            }
+        }
+        first
+    } else {
+        let asp_suf = match rest {
+            "了" => "le",
+            "过" => "guo",
+            "完" => "wan",
+            "着" => "zhe",
+            "个" => "ge",
+            _ => return 0.0,
+        };
+        match clean_prev.strip_suffix(asp_suf) {
+            Some(s) if !s.is_empty() => s,
+            _ => return 0.0,
+        }
+    };
+
+    lookup_separable_vo_bonus(lexicon, v_char, v_syl, edge)
 }
 
 /// 计算相邻两词块（`prev_word` -> `next_word`）的统计二元语法加成，含四类纯结构化汉语词法/句法回退（不硬编码领域词表）：
@@ -2518,19 +2606,10 @@ fn grammar_transition_bonus(
     let w = edge.text.as_str();
     let is_end = edge.end == n && edge.start > 0;
 
-    // 0a. 动宾离合词拆插（`V了/V过/V完 + [可选数量/时量补语] + O` 或分字锁定 `V + 了/过/完 + O`，
-    //     如「交了+税」「请了+三天+假」「开了+一下午+会」「洗了+个+澡」「睡了+一+觉」）
+    // 0a. 动宾离合词拆插（`V了/V过/V完/V个 + [可选数量/时量补语] + O` 或 `V + 数量/时量补语 + O`，
+    //     如「交了+税」「请了+三天+假」「请+一个+假」「休两天+假」「开了+一下午+会」「洗了+个+澡」「睡了+一+觉」）
     //     与句末双「了」构式（`V了O了`，如「交了税了」）
     if !has_common_exact_whole_word {
-        let is_vo_intervening_mod = |s: &str| -> bool {
-            let mut chars = s.chars();
-            let Some(first) = chars.next() else {
-                return false;
-            };
-            matches!(s, "个" | "一下" | "一会儿" | "半天" | "整天" | "很多" | "不少" | "几个" | "几天" | "好几")
-                || crate::lattice::is_pure_numeral_char(first)
-                || is_classifier_phrase(s)
-        };
         let state_vo_bonus = |st_edges: &[LatticeEdge], target: &LatticeEdge| -> f32 {
             let mut rev = st_edges.iter().rev().filter(|e| !e.text.is_empty());
             let Some(last_e) = rev.next() else {
@@ -2545,16 +2624,27 @@ fn grammar_transition_bonus(
                     if v_e.text.chars().count() == 1 {
                         let combined_word = format!("{}{}", v_e.text, last_e.text);
                         let combined_code = format!("{}'{}", v_e.code_key, last_e.code_key);
-                        return separable_vo_bonus_from_code(
+                        let b = separable_vo_bonus_from_code(
                             lexicon,
                             &combined_word,
                             &combined_code,
                             target,
                         );
+                        if b > 0.0 {
+                            let v_refund = if v_e.kind == EdgeKind::ChineseChar
+                                && !v_e.is_fuzzy
+                                && !is_common_sentence_particle(&v_e.text)
+                            {
+                                1.50
+                            } else {
+                                0.0
+                            };
+                            return b + v_refund;
+                        }
                     }
                 }
             } else if is_vo_intervening_mod(&last_e.text) {
-                // 允许动宾离合词中间插入 1 个数量/时量修饰语（如「请了+三天+假」「开了+一下午+会」「洗了+个+澡」）
+                // 允许动宾离合词中间插入 1 个数量/时量修饰语（如「请了+三天+假」「请+一个+假」「休+两天+假」「洗了+个+澡」）
                 if let Some(prev_e) = rev.next() {
                     let b = separable_vo_bonus_from_code(lexicon, &prev_e.text, &prev_e.code_key, target);
                     if b > 0.0 {
@@ -2574,6 +2664,27 @@ fn grammar_transition_bonus(
                                 if b2 > 0.0 {
                                     return b2 * 0.85;
                                 }
+                            }
+                        }
+                    } else if !prev_e.is_fuzzy && prev_e.text.chars().count() == 1 {
+                        if let Some(v_char) = prev_e.text.chars().next() {
+                            let b3 = lookup_separable_vo_bonus(
+                                lexicon,
+                                v_char,
+                                prev_e.code_key.trim_matches('\''),
+                                target,
+                            );
+                            if b3 > 0.0 {
+                                // 裸单字动词 `V + 数量/时量 + O`（如「请+一个+假」「休+两天+假」）中，
+                                // `V` 多背了 1.50 的孤立单字步长惩罚（相对 `请了` 整词），一并退还以对齐概率标尺。
+                                let v_refund = if prev_e.kind == EdgeKind::ChineseChar
+                                    && !is_common_sentence_particle(&prev_e.text)
+                                {
+                                    1.50
+                                } else {
+                                    0.0
+                                };
+                                return b3 + v_refund;
                             }
                         }
                     }

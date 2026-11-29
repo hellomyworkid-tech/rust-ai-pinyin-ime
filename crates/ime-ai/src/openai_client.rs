@@ -264,7 +264,8 @@ impl OpenAiCompatibleClient {
         let best_cost = first.l1_cost;
         let first_is_exact_word = first.consumed_len == max_len
             && first.segments.len() == 1
-            && !first.tag.starts_with("[纠错");
+            && !first.tag.starts_with("[纠错")
+            && first.l1_cost < 13.55;
 
         let mut out = Vec::with_capacity(4);
         for c in candidates {

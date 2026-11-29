@@ -163,7 +163,7 @@ scripts/build-rust.sh            # 或 scripts/build-rust.sh --no-llama：不含
   解压回来逐字节比对，写出 `build/lexicon-release/<版本>/manifest.json`，并打印要抄进
   `Shared/LexiconCatalog.swift` 的大小和 SHA-256；同时打一个自成一体的源码包（编译用的全部词表、`data/upstream/` 原始词表、提取与注音脚本 `tools/lexicon/`、编译工具 `crates/ime-lexicon` 的源码、GPL-3.0 与 LGPL-2.1+ 全文），并把它解到临时目录离线重编一遍，核对编出的文件逐字节相同。
   两个文件上传到 GitHub Release（标签 `lexicon-<版本>`，不要设成 Latest，免得盖掉 Windows 版的发布）。
-  版本号形如 `2026.11.29`，同一天第二版写 `2026.11.29.2`。当前是 `lexicon-2026.11.29`（1.0.2 使用）；之前的 `lexicon-2026.11.27`（1.0.1）和 `lexicon-2026.11.12.2`（1.0.0）保留供老版本用户下载，不要删除。
+  版本号形如 `2026.11.29`，同一天第二版写 `2026.11.29.2`。当前是 `lexicon-2026.11.29.2`（1.0.2 使用）；之前的 `lexicon-2026.11.29`、`lexicon-2026.11.27`（1.0.1）和 `lexicon-2026.11.12.2`（1.0.0）保留供老版本用户下载，不要删除。
   注意：发布之前访问过的下载地址，GitHub 会把 404 缓存约一分钟，所以先发布、再装要下载它的构建。
 - **App**：`AppModel.ensureLexicon()` 在 App 打开、回到前台及从蜂窝网络切回 Wi‑Fi 时检查：若为非按流量计费网络（Wi‑Fi）且未装好就自动下载（另一条后台 URLSession，`BackgroundDownloadTransport.lexicon`）；若当前为蜂窝网络或个人热点，则不自动下载，在首页「词库」一栏提示用户并允许点击按钮用流量手动下载。下载管理器和本地模型共用（`DownloadManager`）：核对压缩包的大小和 SHA-256，
   后台解压，再核对解压后的大小和 SHA-256，改名成 `App Group/…/Lexicon/merged_lexicon-<版本>.bin`。

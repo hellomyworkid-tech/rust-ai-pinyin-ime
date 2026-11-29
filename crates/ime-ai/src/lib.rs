@@ -1011,4 +1011,40 @@ mod tests {
         }
         assert!(failures.is_empty(), "failures: {failures:#?}");
     }
+
+    #[test]
+    fn test_rare_single_word_allows_two_segment_into_llm_pool() {
+        let make = |text: &str, segs: &[&str], cost: f32, tag: &str| Candidate {
+            text: text.to_string(),
+            preedit: "ni'wa".to_string(),
+            l1_cost: cost,
+            final_score: 100.0 - cost,
+            segments: segs.iter().map(|s| s.to_string()).collect(),
+            segment_spans: Vec::new(),
+            syllable_spans: Vec::new(),
+            consumed_len: 4,
+            tag: tag.to_string(),
+            ai_boosted: false,
+            pronunciation_hint: None,
+        };
+        // 生僻单段词（l1_cost = 14.3 >= 13.55）不应拦截精确 2 段组合进入大模型候选池
+        let rare_cands = vec![
+            make("泥洼", &["泥洼"], 14.3, "[词库]"),
+            make("你娃", &["你", "娃"], 15.8, "[整句]"),
+        ];
+        let inproc_rare = inprocess::select_scoring_pool(&rare_cands);
+        assert_eq!(inproc_rare.len(), 2, "rare word should allow 2-seg into inprocess pool");
+        let http_rare = OpenAiCompatibleClient::filter_plausible_candidates(&rare_cands);
+        assert_eq!(http_rare.len(), 2, "rare word should allow 2-seg into http pool");
+
+        // 常见单段词（l1_cost = 10.2 < 13.55）仍严格阻止 2 段碎片进入大模型候选池
+        let common_cands = vec![
+            make("选词", &["选词"], 10.2, "[词库]"),
+            make("玄此", &["玄", "此"], 12.1, "[整句备选]"),
+        ];
+        let inproc_common = inprocess::select_scoring_pool(&common_cands);
+        assert_eq!(inproc_common.len(), 1, "common word must still block 2-seg noise");
+        let http_common = OpenAiCompatibleClient::filter_plausible_candidates(&common_cands);
+        assert_eq!(http_common.len(), 1, "common word must still block 2-seg noise in http pool");
+    }
 }

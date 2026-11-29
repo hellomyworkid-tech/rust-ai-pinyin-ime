@@ -887,6 +887,17 @@ fn collect_chinese_edges<'a>(
                 exact_best_cost.is_none_or(|best| best >= 12.6)
             };
             if allow_tail_completion {
+                // 句尾已是完整合法音节时，判断该尾音节自身是否存在常用单字（cost < 11.5，排除极罕见方言音节如 `dia`）：
+                // - 2 音节完整输入（`wo'wa`、`ta'wa`、`ni'che`）且尾音节本身是常规音节时，只允许极高频词（`cal_cost < 8.8`，
+                //   如 `zhonggu -> 中国`、`xianza -> 现在`）借 +1 字母补全预测，防止中低频词（`我玩`/`塔外`/`塔湾`）劫持；
+                // - 3+ 音节输入中途（`shizhongxi -> 市中心`、`baiwuliaola -> 百无聊赖`、`chongdianba -> 充电宝`）
+                //   仍保留原有温和惩罚，避免打断多字词未输完预测。
+                let tail_has_common_char = tail_is_valid_syl
+                    && lexicon
+                        .syllable_trie()
+                        .advance_node(0, rem_tail)
+                        .and_then(|nd| lexicon.syllable_trie().exact_entries(nd).first())
+                        .is_some_and(|id| lexicon.entry(id).cost() < 11.5);
                 let prefix_limit = if tail_is_valid_syl { 3 } else { 8 };
                 for id in collect_syllable_prefix_entries(lexicon, base_node, rem_tail, false, prefix_limit) {
                     let entry = lexicon.entry(id);
@@ -898,6 +909,9 @@ fn collect_chinese_edges<'a>(
                             .map(|s| s.len())
                             .unwrap_or(0);
                         if last_syl_len > rem_tail.len() + 1 {
+                            continue;
+                        }
+                        if syl_count == 2 && tail_has_common_char && cal_cost >= 8.8 {
                             continue;
                         }
                         if exact_best_cost.is_some_and(|best| cal_cost + 3.2 >= best) {
@@ -1147,8 +1161,8 @@ fn rescue_pruned_edges_with_bigrams(
     edges_from: &mut [Vec<LatticeEdge>],
 ) {
     let n = input.len();
-    let mut incoming_words: Vec<Vec<(f32, String, String)>> = vec![Vec::new(); n + 1];
-    let mut incoming_chars: Vec<Vec<(f32, String)>> = vec![Vec::new(); n + 1];
+    let mut incoming_words: Vec<Vec<(f32, usize, String, String)>> = vec![Vec::new(); n + 1];
+    let mut incoming_chars: Vec<Vec<(f32, String, String)>> = vec![Vec::new(); n + 1];
     let mut outgoing_words: Vec<Vec<(f32, String)>> = vec![Vec::new(); n + 1];
     let mut outgoing_chars: Vec<Vec<(f32, String)>> = vec![Vec::new(); n + 1];
 
@@ -1162,16 +1176,29 @@ fn rescue_pruned_edges_with_bigrams(
                     if !outgoing_words[pos].iter().any(|(_, t)| t == &e.text) {
                         outgoing_words[pos].push((e.base_cost, e.text.clone()));
                     }
-                    if e.end <= n && !incoming_words[e.end].iter().any(|(_, t, _)| t == &e.text) {
-                        incoming_words[e.end].push((e.base_cost, e.text.clone(), e.code_key.clone()));
+                    if e.end <= n
+                        && !incoming_words[e.end]
+                            .iter()
+                            .any(|(_, _, t, _)| t == &e.text)
+                    {
+                        incoming_words[e.end].push((
+                            e.base_cost,
+                            pos,
+                            e.text.clone(),
+                            e.code_key.clone(),
+                        ));
                     }
                 }
                 EdgeKind::ChineseChar => {
                     if !outgoing_chars[pos].iter().any(|(_, t)| t == &e.text) {
                         outgoing_chars[pos].push((e.base_cost, e.text.clone()));
                     }
-                    if e.end <= n && !incoming_chars[e.end].iter().any(|(_, t)| t == &e.text) {
-                        incoming_chars[e.end].push((e.base_cost, e.text.clone()));
+                    if e.end <= n && !incoming_chars[e.end].iter().any(|(_, t, _)| t == &e.text) {
+                        incoming_chars[e.end].push((
+                            e.base_cost,
+                            e.text.clone(),
+                            e.code_key.clone(),
+                        ));
                     }
                 }
                 _ => {}
@@ -1190,7 +1217,13 @@ fn rescue_pruned_edges_with_bigrams(
             b.truncate(12);
         }
     }
-    for b in incoming_chars.iter_mut().chain(outgoing_chars.iter_mut()) {
+    for b in &mut incoming_chars {
+        if b.len() > 8 {
+            b.sort_by(|a, b| a.0.total_cmp(&b.0));
+            b.truncate(8);
+        }
+    }
+    for b in &mut outgoing_chars {
         if b.len() > 8 {
             b.sort_by(|a, b| a.0.total_cmp(&b.0));
             b.truncate(8);
@@ -1226,9 +1259,9 @@ fn rescue_pruned_edges_with_bigrams(
                     {
                         continue;
                     }
-                    let bigram_supported = incoming_words[start_pos].iter().any(|(_, prev, _)| {
+                    let bigram_supported = incoming_words[start_pos].iter().any(|(_, _, prev, _)| {
                         crate::decoder::effective_bigram_bonus(lexicon, prev, text) >= CHAR_RESCUE_THRESHOLD
-                    }) || incoming_chars[start_pos].iter().any(|(_, prev)| {
+                    }) || incoming_chars[start_pos].iter().any(|(_, prev, _)| {
                         crate::decoder::effective_bigram_bonus(lexicon, prev, text) >= CHAR_RESCUE_THRESHOLD
                     }) || outgoing_words[sp.end].iter().any(|(_, next)| {
                         crate::decoder::effective_bigram_bonus(lexicon, text, next) >= CHAR_RESCUE_THRESHOLD
@@ -1249,8 +1282,30 @@ fn rescue_pruned_edges_with_bigrams(
                             is_fuzzy: false,
                             pronunciation_hint: None,
                         };
-                        let ok = incoming_words[start_pos].iter().any(|(_, prev, prev_code)| {
-                            crate::decoder::separable_vo_bonus_from_code(lexicon, prev, prev_code, &tmp) > 0.0
+                        let ok = incoming_words[start_pos].iter().any(|(_, mod_start, prev, prev_code)| {
+                            if crate::decoder::separable_vo_bonus_from_code(lexicon, prev, prev_code, &tmp) > 0.0 {
+                                return true;
+                            }
+                            if crate::decoder::is_vo_intervening_mod(prev) {
+                                // 支持 2 跳动宾离合词打捞：`V了 + 修饰语 + O`（游了+半小时+泳）与 `V + 修饰语 + O`（睡+一个+觉）
+                                let by_v_word = incoming_words[*mod_start].iter().any(|(_, _, v_prev, v_code)| {
+                                    crate::decoder::separable_vo_bonus_from_code(lexicon, v_prev, v_code, &tmp) > 0.0
+                                });
+                                if by_v_word {
+                                    return true;
+                                }
+                                return incoming_chars[*mod_start].iter().any(|(_, v_txt, v_code)| {
+                                    v_txt.chars().next().is_some_and(|vc| {
+                                        crate::decoder::lookup_separable_vo_bonus(
+                                            lexicon,
+                                            vc,
+                                            v_code.trim_matches('\''),
+                                            &tmp,
+                                        ) > 0.0
+                                    })
+                                });
+                            }
+                            false
                         });
                         if ok {
                             cand_edge = Some(tmp);
@@ -1308,10 +1363,10 @@ fn rescue_pruned_edges_with_bigrams(
                             {
                                 continue;
                             }
-                            let supported = incoming_words[start_pos].iter().any(|(_, prev, _)| {
+                            let supported = incoming_words[start_pos].iter().any(|(_, _, prev, _)| {
                                 crate::decoder::effective_bigram_bonus(lexicon, prev, text)
                                     >= WORD_RESCUE_THRESHOLD
-                            }) || incoming_chars[start_pos].iter().any(|(_, prev)| {
+                            }) || incoming_chars[start_pos].iter().any(|(_, prev, _)| {
                                 crate::decoder::effective_bigram_bonus(lexicon, prev, text)
                                     >= WORD_RESCUE_THRESHOLD
                             }) || outgoing_words[sp2.end].iter().any(|(_, next)| {

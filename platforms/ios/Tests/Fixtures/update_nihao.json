@@ -156,34 +156,6 @@
       {
         "ai_boosted": false,
         "consumed_len": 2,
-        "final_score": 84.97724151611328,
-        "l1_cost": 18.310592651367188,
-        "preedit": "ni",
-        "segment_spans": [
-          {
-            "code_key": "ni",
-            "end": 2,
-            "start": 0,
-            "text": "尼"
-          }
-        ],
-        "segments": [
-          "尼"
-        ],
-        "syllable_spans": [
-          {
-            "code_key": "ni",
-            "end": 2,
-            "start": 0,
-            "text": "尼"
-          }
-        ],
-        "tag": "[前缀选词]",
-        "text": "尼"
-      },
-      {
-        "ai_boosted": false,
-        "consumed_len": 2,
         "final_score": 84.96724700927734,
         "l1_cost": 19.12433624267578,
         "preedit": "ni",
@@ -236,6 +208,34 @@
         ],
         "tag": "[前缀选词]",
         "text": "逆"
+      },
+      {
+        "ai_boosted": false,
+        "consumed_len": 2,
+        "final_score": 84.97724151611328,
+        "l1_cost": 18.310592651367188,
+        "preedit": "ni",
+        "segment_spans": [
+          {
+            "code_key": "ni",
+            "end": 2,
+            "start": 0,
+            "text": "尼"
+          }
+        ],
+        "segments": [
+          "尼"
+        ],
+        "syllable_spans": [
+          {
+            "code_key": "ni",
+            "end": 2,
+            "start": 0,
+            "text": "尼"
+          }
+        ],
+        "tag": "[前缀选词]",
+        "text": "尼"
       },
       {
         "ai_boosted": false,

@@ -858,6 +858,49 @@ impl MultiSourceBuilder {
         Ok(())
     }
 
+    /// 导入单字词频异常值软阈值校准表（格式：`汉字 \t 权重缩放系数`）。
+    ///
+    /// 仅按系数缩放对应中文单字词条的 `raw_weight`（下限 1.0）；建议在 [`Self::freeze_normalization`]
+    /// 之后调用，使常规多字词条的归一化代价逐比特保持不变。
+    pub fn apply_char_calib_str(&mut self, content: &str) {
+        let mut factors: HashMap<&str, f64> = HashMap::new();
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let mut parts = trimmed.split('\t');
+            let (Some(ch), Some(fac_str)) = (parts.next(), parts.next()) else {
+                continue;
+            };
+            let ch = ch.trim();
+            if ch.chars().count() != 1 {
+                continue;
+            }
+            if let Ok(factor) = fac_str.trim().parse::<f64>() {
+                if factor.is_finite() && factor > 0.0 {
+                    factors.insert(ch, factor);
+                }
+            }
+        }
+        if factors.is_empty() {
+            return;
+        }
+        for entry in self.merged_entries.values_mut() {
+            if !entry.is_english && entry.pinyin_syllables.len() == 1 {
+                if let Some(&factor) = factors.get(entry.text.as_str()) {
+                    entry.raw_weight = (entry.raw_weight * factor).max(1.0);
+                }
+            }
+        }
+    }
+
+    pub fn apply_char_calib_file(&mut self, path: impl AsRef<Path>) -> Result<(), LexiconError> {
+        let content = std::fs::read_to_string(path)?;
+        self.apply_char_calib_str(&content);
+        Ok(())
+    }
+
     /// 完成词频对数平滑归一化并构建全部前缀树索引，直接得到 `AIMELX03` 视图（自有内存，不落盘）
     pub fn build(self) -> CompiledLexicon {
         let parts = self.build_parts();
