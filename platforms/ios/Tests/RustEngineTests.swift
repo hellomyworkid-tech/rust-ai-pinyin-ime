@@ -533,6 +533,11 @@ final class RustEngineTests: XCTestCase {
             ("daierding", "戴耳钉"),
             ("qinglesantianjia", "请了三天假"),
             ("zhezhimaohaokeai", "这只猫好可爱"),
+            // 长句句首/句中简拼混输 + 雾凇全量（ext + 腾讯词向量）词汇回归
+            ("xzdiannaohaogui", "现在电脑好贵"),
+            ("womenxzqu", "我们现在去"),
+            ("ewenji", "额温计"),
+            ("erwenji", "耳温计"),
         ] {
             XCTAssertEqual(type(py).visibleCandidates.first?.text, expected, py)
             engine.reset()

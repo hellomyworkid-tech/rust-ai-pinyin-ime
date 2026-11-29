@@ -89,6 +89,22 @@ impl BilingualLattice {
         }
 
         // 2. 基于 Trie 节点增量游走的零拷贝 DFS：枚举从位置 i 出发的 1~6 个连续中文音节路径，无前缀时立即剪枝
+        let lower_input = input.to_ascii_lowercase();
+        let full_coverable = can_cover_with_full_pinyin(&lower_input, &spans_at, None, lexicon);
+        let mut interior_of_full_syl = vec![false; n + 1];
+        for bucket in &spans_at {
+            for sp in bucket {
+                if !sp.is_abbrev && sp.fuzzy_penalty == 0.0 {
+                    for p in (sp.start + 1)..sp.end.min(n) {
+                        interior_of_full_syl[p] = true;
+                    }
+                }
+            }
+        }
+        let abbrev_ok_at: Vec<bool> = (0..=n)
+            .map(|pos| !full_coverable && spans_at[pos].is_empty() && !interior_of_full_syl[pos])
+            .collect();
+
         for start_pos in 0..n {
             if !spans_at[start_pos].is_empty() {
                 collect_chinese_edges(
@@ -115,24 +131,48 @@ impl BilingualLattice {
                     &spans_at,
                     &mut edges_from[start_pos],
                 );
-            } else if start_pos == 0 && (2..=6).contains(&n) && !spans_at[1].is_empty() {
-                // 2.1 首音节声母简拼 + 后继全拼音节（混拼，如 `zme` -> 怎么、`sme` -> 什么、`wmen` -> 我们、`dfang` -> 地方）
+            } else if start_pos == 0
+                && (2..=6).contains(&n)
+                && !spans_at[1].is_empty()
+                && input.as_bytes()[0].is_ascii_lowercase()
+            {
+                // 2.1 首音节声母简拼 + 后继全拼音节（短串混拼，如 `zme` -> 怎么、`sme` -> 什么、`wmen` -> 我们、`dfang` -> 地方）
                 let first_c = &input[0..1];
-                if first_c.as_bytes()[0].is_ascii_lowercase() {
-                    let sep_nodes = collect_first_initial_sep_nodes(lexicon, 0, first_c);
-                    for sep_node in sep_nodes {
-                        collect_chinese_edges_from_sep(
-                            0,
-                            1,
-                            sep_node,
-                            1,
-                            1.35,
-                            input,
-                            &spans_at,
-                            lexicon,
-                            &mut edges_from[0],
-                        );
-                    }
+                let sep_nodes = collect_first_initial_sep_nodes(lexicon, 0, first_c);
+                for sep_node in sep_nodes {
+                    collect_chinese_edges_from_sep(
+                        0,
+                        1,
+                        sep_node,
+                        1,
+                        1.35,
+                        input,
+                        &spans_at,
+                        lexicon,
+                        &mut edges_from[0],
+                    );
+                }
+            } else if abbrev_ok_at[start_pos]
+                && start_pos + 1 < n
+                && input.as_bytes()[start_pos].is_ascii_lowercase()
+                && !spans_at[start_pos + 1].is_empty()
+                && !crate::supplement::has_english_prefix(lexicon, &lower_input[start_pos..])
+            {
+                // 2.1b 长句非全拼可覆盖串中，在非音节内部且无全拼起头处允许孤立声母 + 后继全拼混拼
+                let first_c = &input[start_pos..start_pos + 1];
+                let sep_nodes = collect_first_initial_sep_nodes(lexicon, 0, first_c);
+                for sep_node in sep_nodes {
+                    collect_chinese_edges_from_sep(
+                        start_pos,
+                        start_pos + 1,
+                        sep_node,
+                        1,
+                        2.4,
+                        input,
+                        &spans_at,
+                        lexicon,
+                        &mut edges_from[start_pos],
+                    );
                 }
             }
         }
@@ -146,7 +186,6 @@ impl BilingualLattice {
         }
 
         // 3. 扫描首字母简拼前缀树 (`abbrev_trie`)，支持如 `jsj` -> `计算机`, `wzj` -> `为自己 / 我在... / 我...`
-        let lower_input = input.to_ascii_lowercase();
         for start_pos in 0..n {
             let suffix = &input[start_pos..];
             if !suffix.as_bytes()[0].is_ascii_lowercase() {
@@ -222,8 +261,18 @@ impl BilingualLattice {
                         &lower_input[start_pos..end_pos],
                     );
 
-                // 关键规则：若在长句中间（n > 6 且不在句尾纯声母处），严禁局部简拼抢夺全拼与英文词（如 `amd + de`）
-                if !is_whole_input && n > 6 && !is_sentence_tail_abbrev {
+                // 关键规则：若在长句中间（n > 6 且不在句尾纯声母处），仅当整串不可由全拼覆盖且该位置既不能起头
+                // 全拼音节也不位于精确全拼音节内部（`abbrev_ok_at[start_pos]`，排除 `-n`/`-g` 韵尾窃取）时放行词组简拼；
+                // 同时跳过精确命中词典英文词的片段（如 `amd`）
+                if !is_whole_input && n > 6 && !is_sentence_tail_abbrev && !abbrev_ok_at[start_pos] {
+                    continue;
+                }
+                if !is_whole_input
+                    && crate::supplement::has_english_entry(
+                        lexicon,
+                        &lower_input[start_pos..end_pos],
+                    )
+                {
                     continue;
                 }
 
@@ -544,8 +593,13 @@ impl BilingualLattice {
             && !has_leading_common_chinese_word
             && input.bytes().all(|b| b.is_ascii_alphanumeric())
             && input.bytes().any(|b| b.is_ascii_alphabetic())
+            && lower_input
+                .bytes()
+                .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'v'))
             && !edges_from[0].iter().any(|e| e.end == n)
-            && !can_cover_with_non_abbrev_pinyin(&lower_input, &spans_at, &edges_from, lexicon)
+            && !can_cover_with_full_pinyin(&lower_input, &spans_at, Some(&edges_from), lexicon)
+            && !min_abbrev_letters_to_cover(&spans_at, &edges_from, n)
+                .is_some_and(|k| 2 * k <= n)
             && (matches!(lower_input.as_bytes()[0], b'i' | b'u' | b'v')
                 || detector.english_cluster_score(&lower_input) >= 2.0
                 || input
@@ -754,6 +808,12 @@ fn collect_chinese_edges<'a>(
                         continue;
                     }
                 }
+                let rare_fuzzy_extra =
+                    if has_common_exact_word_at_origin && syl_count >= 3 && entry.cost() >= 14.8 {
+                        2.5
+                    } else {
+                        0.0
+                    };
                 out_edges.push(LatticeEdge {
                     start: origin_start,
                     end: sp.end,
@@ -764,7 +824,7 @@ fn collect_chinese_edges<'a>(
                     } else {
                         EdgeKind::ChineseChar
                     },
-                    base_cost: entry.cost() + effective_fuzzy + split_penalty,
+                    base_cost: entry.cost() + effective_fuzzy + rare_fuzzy_extra + split_penalty,
                     domain: entry.domain(),
                     syllable_count: syl_count,
                     is_fuzzy: new_fuzzy > 0.0,
@@ -1340,11 +1400,11 @@ pub(crate) fn rescue_start_edges_with_context(
     }
 }
 
-/// 判断小写输入串是否能由合法非简拼拼音音节（含模糊音/手误纠错）与词典英文词组合覆盖，允许末尾残留尚未敲完的声母前缀
-fn can_cover_with_non_abbrev_pinyin(
+/// 判断小写输入串是否能由合法非简拼拼音音节（含模糊音/手误纠错）与可选词典英文词组合覆盖，允许末尾残留尚未敲完的声母前缀
+fn can_cover_with_full_pinyin(
     lower_input: &str,
     spans_at: &[Vec<&SyllableSpan>],
-    edges_from: &[Vec<LatticeEdge>],
+    edges_from: Option<&[Vec<LatticeEdge>]>,
     lexicon: &CompiledLexicon,
 ) -> bool {
     let n = lower_input.len();
@@ -1362,9 +1422,11 @@ fn can_cover_with_non_abbrev_pinyin(
                 reachable[sp.end] = true;
             }
         }
-        for edge in &edges_from[pos] {
-            if edge.kind == EdgeKind::EnglishWord && edge.end >= pos + 2 && edge.end <= n {
-                reachable[edge.end] = true;
+        if let Some(edges) = edges_from {
+            for edge in &edges[pos] {
+                if edge.kind == EdgeKind::EnglishWord && edge.end >= pos + 2 && edge.end <= n {
+                    reachable[edge.end] = true;
+                }
             }
         }
     }
@@ -1385,4 +1447,44 @@ fn can_cover_with_non_abbrev_pinyin(
         }
     }
     false
+}
+
+/// 计算使用「全拼音节（0 代价）+ 简拼词 / 孤立声母单字 / 首声母混拼词」覆盖 `[0..n]` 所需的最少简拼字母数；
+/// 若无法覆盖则返回 `None`。用于判断 `xzdiannaohaogui` 这类简拼+全拼混输句不应退化为 `EnglishRaw`。
+fn min_abbrev_letters_to_cover(
+    spans_at: &[Vec<&SyllableSpan>],
+    edges_from: &[Vec<LatticeEdge>],
+    n: usize,
+) -> Option<usize> {
+    if n == 0 {
+        return Some(0);
+    }
+    let mut dp = vec![usize::MAX; n + 1];
+    dp[0] = 0;
+    for pos in 0..n {
+        let cur = dp[pos];
+        if cur == usize::MAX {
+            continue;
+        }
+        for sp in &spans_at[pos] {
+            if !sp.is_abbrev && sp.end <= n {
+                dp[sp.end] = dp[sp.end].min(cur);
+            }
+        }
+        for edge in &edges_from[pos] {
+            if edge.end > n || edge.end <= pos {
+                continue;
+            }
+            let step_cost = match edge.kind {
+                EdgeKind::AbbrevPinyin if edge.syllable_count >= 2 => Some(edge.end - pos),
+                EdgeKind::ChineseChar if edge.end == pos + 1 && spans_at[pos].is_empty() => Some(1),
+                EdgeKind::ChineseWord if spans_at[pos].is_empty() => Some(1),
+                _ => None,
+            };
+            if let Some(c) = step_cost {
+                dp[edge.end] = dp[edge.end].min(cur.saturating_add(c));
+            }
+        }
+    }
+    (dp[n] != usize::MAX).then_some(dp[n])
 }

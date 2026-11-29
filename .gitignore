@@ -19,6 +19,7 @@
 
 # 体积较大的词库：原始词表由 scripts/sync_open_lexicons.ps1 下载，二进制词库由 lexicon-builder 生成
 /data/raw/
+/data/upstream/
 /data/compiled/
 
 # 运行时个人数据（个人词频记忆、配置、API Key 等均保存在 %LOCALAPPDATA%\RustAiPinyinIME，不应出现在仓库中）

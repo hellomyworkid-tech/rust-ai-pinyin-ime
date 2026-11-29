@@ -12,8 +12,8 @@ settings:
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
-    MARKETING_VERSION: "1.0.1"
-    CURRENT_PROJECT_VERSION: &build_version "3"
+    MARKETING_VERSION: "1.0.2"
+    CURRENT_PROJECT_VERSION: &build_version "1"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
     # ImeFFI.xcframework 只有 arm64（真机、Apple 芯片模拟器）。不排除 x86_64 的话，
     # 不指定具体模拟器的 Release 构建（generic/platform=iOS Simulator）会因为缺 x86_64 的库而链接失败
@@ -208,8 +208,14 @@ targets:
       - Keyboard/Logic
       - Keyboard/AI
       - Shared
-      # 宿主 App 里不依赖界面的部分（设置存取、下载状态机）
+      # 宿主 App 里不依赖界面的部分（设置存取、下载状态机、自动下载策略）
       - App/Core
+      - App/AppModel.swift
+      # 键位视图（用于验证地球键锚点与分离态排布）
+      - Keyboard/UI/KeyboardTheme.swift
+      - Keyboard/UI/KeyView.swift
+      - Keyboard/UI/KeyPreviewView.swift
+      - Keyboard/UI/KeyboardView.swift
     dependencies:
       - target: AIPinyinAux
         embed: true

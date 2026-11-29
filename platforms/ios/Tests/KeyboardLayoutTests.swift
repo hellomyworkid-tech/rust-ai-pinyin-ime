@@ -343,4 +343,32 @@ final class KeyboardLayoutTests: XCTestCase {
         _ = tracker.move(id: "slide", to: CGPoint(x: bounds.midX, y: tCenter.y))
         XCTAssertEqual(tracker.end(id: "slide").triggered, [.letter("t")])
     }
+
+    func testGlobeKeyViewReturnsAnchorInRegularAndSplitLayouts() {
+        let view = KeyboardView(frame: CGRect(x: 0, y: 0, width: 390, height: 216))
+        var config = KeyboardView.Config()
+        config.showsGlobe = true
+        view.apply(config)
+        view.layoutIfNeeded()
+
+        let regularAnchor = view.globeKeyView()
+        XCTAssertNotNil(regularAnchor)
+        XCTAssertEqual(regularAnchor?.accessibilityLabel, "切换输入法")
+        XCTAssertLessThan(regularAnchor?.frame.width ?? .greatestFiniteMagnitude, view.bounds.width / 3)
+
+        view.frame = CGRect(x: 0, y: 0, width: 951, height: 208)
+        config.split = true
+        view.apply(config)
+        view.layoutIfNeeded()
+
+        let splitAnchor = view.globeKeyView()
+        XCTAssertNotNil(splitAnchor)
+        XCTAssertEqual(splitAnchor?.accessibilityLabel, "切换输入法")
+        XCTAssertLessThan(splitAnchor?.frame.width ?? .greatestFiniteMagnitude, view.bounds.width / 3)
+
+        config.showsGlobe = false
+        view.apply(config)
+        view.layoutIfNeeded()
+        XCTAssertNil(view.globeKeyView())
+    }
 }

@@ -118,7 +118,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // 读目录出错就直接报错，不悄悄少加载一个文件
     let raw_dir = root.join("data/raw");
     if raw_dir.exists() {
+        const SUPPLEMENT_SOURCE_SCALE: f64 = 0.5;
         let mut raw_dicts: Vec<(String, PathBuf)> = Vec::new();
+        let mut raw_supplements: Vec<(String, PathBuf)> = Vec::new();
         let mut raw_bigrams: Vec<(String, PathBuf)> = Vec::new();
         for entry in std::fs::read_dir(&raw_dir)? {
             let path = entry?.path();
@@ -127,13 +129,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if name.starts_with('.') {
                 continue;
             }
-            if name.ends_with(".dict.yaml") {
+            if name.ends_with(".supplement.dict.yaml") {
+                raw_supplements.push((name.to_string(), path));
+            } else if name.ends_with(".dict.yaml") {
                 raw_dicts.push((name.to_string(), path));
             } else if name.ends_with(".bigram.tsv") {
                 raw_bigrams.push((name.to_string(), path));
             }
         }
         raw_dicts.sort();
+        raw_supplements.sort();
         raw_bigrams.sort();
         for (name, path) in &raw_dicts {
             println!("   [+] 正在融合全量开源词表: {}", path.display());
@@ -141,6 +146,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 builder.load_english_dict_file(path, 1.0)?;
             } else {
                 builder.load_rime_dict_file(path, 1.0, DomainTag::General)?;
+            }
+        }
+        if !raw_supplements.is_empty() {
+            builder.freeze_normalization();
+            for (_, path) in &raw_supplements {
+                println!(
+                    "   [+] 正在加载补充开源词表 (scale={SUPPLEMENT_SOURCE_SCALE}): {}",
+                    path.display()
+                );
+                builder.load_rime_dict_file_supplement(
+                    path,
+                    SUPPLEMENT_SOURCE_SCALE,
+                    DomainTag::General,
+                )?;
             }
         }
         for (_, path) in &raw_bigrams {

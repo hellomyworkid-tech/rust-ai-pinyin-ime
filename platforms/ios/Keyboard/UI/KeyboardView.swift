@@ -5,8 +5,8 @@ protocol KeyboardViewDelegate: AnyObject {
     func keyboardView(_ keyboardView: KeyboardView, didTrigger action: KeyAction)
     /// 有键被按下（用于按键音、触感）
     func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView)
-    /// 地球键的触摸事件，原样交给 handleInputModeList(from:with:)
-    func keyboardView(_ keyboardView: KeyboardView, globeEvent event: UIEvent?)
+    /// 地球键的触摸事件，原样交给 handleInputModeList(from:with:)；anchor 为地球键自身视图（折叠屏/宽屏弹窗锚点）
+    func keyboardView(_ keyboardView: KeyboardView, globeEvent event: UIEvent?, anchor: UIView)
 }
 
 /// 按键区。所有键是一组复用的 KeyView，排布由 KeyboardGeometry 计算，触摸在这里统一处理：
@@ -148,6 +148,13 @@ final class KeyboardView: UIView {
         }
     }
 
+    /// 返回当前地球键对应的按键视图（供 `handleInputModeList(from:with:)` 锚定输入法切换弹窗）
+    func globeKeyView() -> UIView? {
+        guard let index = specs.firstIndex(where: { $0.action == .globe }),
+              index < keyViews.count else { return nil }
+        return keyViews[index]
+    }
+
     // MARK: - 键面
 
     private func subLabelTitle(for action: KeyAction) -> String? {
@@ -287,7 +294,7 @@ final class KeyboardView: UIView {
             delegate?.keyboardViewDidTouchDownKey(self)
         }
         if outcome.forwardGlobe {
-            delegate?.keyboardView(self, globeEvent: event)
+            delegate?.keyboardView(self, globeEvent: event, anchor: globeKeyView() ?? self)
         }
         if outcome.startBackspaceRepeat {
             startRepeating()

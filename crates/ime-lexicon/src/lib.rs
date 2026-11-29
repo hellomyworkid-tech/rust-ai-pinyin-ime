@@ -461,6 +461,10 @@ pub struct MultiSourceBuilder {
     bigrams: HashMap<String, f32>,
     /// 构建期词频代价上界校准 `(text, syllable_key)` -> max_cost（仅压低过高的原始 cost）
     cost_caps: HashMap<(String, String), f32>,
+    /// 冻结的基线归一化参数 `(total_weight, vocab_size)`：保证追加补充词表不漂移既有词条的 cost
+    frozen_norm: Option<(f64, f64)>,
+    /// 冻结时刻已存在的词条文本集合：补充词表中凡已存在该文本（不限拼音）的词条一律跳过
+    frozen_texts: std::collections::HashSet<String>,
 }
 
 impl Default for MultiSourceBuilder {
@@ -475,7 +479,30 @@ impl MultiSourceBuilder {
             merged_entries: HashMap::new(),
             bigrams: HashMap::new(),
             cost_caps: HashMap::new(),
+            frozen_norm: None,
+            frozen_texts: std::collections::HashSet::new(),
         }
+    }
+
+    /// 冻结当前已加载基线词表的归一化参数与既有词条集合。
+    ///
+    /// 调用后再经 [`Self::load_rime_dict_str_supplement`] / [`Self::load_rime_dict_file_supplement`]
+    /// 追加的大规模扩展词表（如雾凇 `ext` / `tencent`）不会改变任何基线词条的 `cost`（逐比特一致）。
+    pub fn freeze_normalization(&mut self) {
+        let mut keys: Vec<(&str, &str, f64)> = self
+            .merged_entries
+            .values()
+            .map(|e| (e.text.as_str(), e.syllable_key.as_str(), e.raw_weight))
+            .collect();
+        keys.sort_unstable_by(|a, b| a.0.cmp(b.0).then_with(|| a.1.cmp(b.1)));
+        let total_weight: f64 = keys.iter().map(|(_, _, w)| *w).sum::<f64>().max(1.0);
+        let vocab_size = keys.len() as f64;
+        self.frozen_norm = Some((total_weight, vocab_size));
+        self.frozen_texts = self
+            .merged_entries
+            .values()
+            .map(|e| e.text.clone())
+            .collect();
     }
 
     /// 解析带声调或无声调的拼音串，例如 `"zhong1 guo2"` -> `(["zhong", "guo"], Some([1, 2]))`
@@ -604,6 +631,104 @@ impl MultiSourceBuilder {
     ) -> Result<(), LexiconError> {
         let content = std::fs::read_to_string(path)?;
         self.load_rime_dict_str(&content, source_scale, default_domain);
+        Ok(())
+    }
+
+    /// 导入补充 Rime `.dict.yaml` 词表（如 `ext` / `tencent` / `others`）：
+    /// - 凡文本已存在于 [`Self::freeze_normalization`] 冻结集合中的词条（不论拼音）一律跳过；
+    /// - 补充词表内部出现相同 `(text, syllable_key)` 时遵循 Rime「先加载者优先」保留首条，不叠加权重。
+    pub fn load_rime_dict_str_supplement(
+        &mut self,
+        content: &str,
+        source_scale: f64,
+        default_domain: DomainTag,
+    ) {
+        let mut in_header = false;
+        for line in content.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if trimmed == "---" {
+                in_header = true;
+                continue;
+            }
+            if trimmed == "..." {
+                in_header = false;
+                continue;
+            }
+            if in_header {
+                continue;
+            }
+
+            let parts: Vec<&str> = trimmed.split('\t').collect();
+            if parts.len() < 2 {
+                continue;
+            }
+            let text = parts[0].trim();
+            if text.is_empty() || self.frozen_texts.contains(text) {
+                continue;
+            }
+            let raw_code = parts[1].trim();
+            let weight: f64 = parts
+                .get(2)
+                .and_then(|w| w.trim().trim_end_matches('%').parse::<f64>().ok())
+                .unwrap_or(100.0)
+                * source_scale;
+            let domain = parts
+                .get(3)
+                .map(|d| DomainTag::from_str_tag(d))
+                .unwrap_or(default_domain);
+
+            let (syllables, tones) = Self::normalize_pinyin_code(raw_code);
+            if syllables.is_empty() || syllables.len() > 12 {
+                continue;
+            }
+
+            let syllable_key = syllables.join("'");
+            if text.len() > MAX_FIELD_BYTES || syllable_key.len() > MAX_FIELD_BYTES {
+                continue;
+            }
+            let flat_key = syllables.join("");
+            let abbrev_key: String = syllables
+                .iter()
+                .filter_map(|s| s.chars().next())
+                .collect();
+
+            let inferred_domain = if domain != DomainTag::General {
+                domain
+            } else if is_tech_keyword(text) {
+                DomainTag::Tech
+            } else if is_academic_keyword(text) {
+                DomainTag::Academic
+            } else {
+                DomainTag::General
+            };
+
+            let key = (text.to_string(), syllable_key.clone());
+            self.merged_entries.entry(key).or_insert_with(|| LexiconEntry {
+                text: text.to_string(),
+                pinyin_syllables: syllables,
+                syllable_key,
+                flat_key,
+                abbrev_key,
+                cost: 0.0,
+                raw_weight: weight.max(1.0),
+                is_english: false,
+                domain: inferred_domain,
+                tones,
+            });
+        }
+    }
+
+    pub fn load_rime_dict_file_supplement(
+        &mut self,
+        path: impl AsRef<Path>,
+        source_scale: f64,
+        default_domain: DomainTag,
+    ) -> Result<(), LexiconError> {
+        let content = std::fs::read_to_string(path)?;
+        self.load_rime_dict_str_supplement(&content, source_scale, default_domain);
         Ok(())
     }
 
@@ -755,8 +880,10 @@ impl MultiSourceBuilder {
                 .cmp(&b.text)
                 .then_with(|| a.syllable_key.cmp(&b.syllable_key))
         });
-        let total_weight: f64 = entries.iter().map(|e| e.raw_weight).sum::<f64>().max(1.0);
-        let vocab_size = entries.len() as f64;
+        let (total_weight, vocab_size) = self.frozen_norm.unwrap_or_else(|| {
+            let tw = entries.iter().map(|e| e.raw_weight).sum::<f64>().max(1.0);
+            (tw, entries.len() as f64)
+        });
 
         for entry in &mut entries {
             let prob = (entry.raw_weight + 1.0) / (total_weight + vocab_size);
@@ -1004,5 +1131,47 @@ mod tests {
             ["polish", "polished", "polishing", "polka", "Polish", "Polk"]
         );
         assert_eq!(texts_of(&lex, lex.syllable_trie().exact_lookup("ti'xu")), ["体恤", "T恤"]);
+    }
+
+    #[test]
+    fn test_frozen_normalization_preserves_base_costs_bit_identically() {
+        let base = "---\nname: base\n...\n你好\tni hao\t5000\n世界\tshi jie\t3000\n额\te\t100\n";
+        let sup = "---\nname: sup\n...\n你好\tni hao\t99999\n你好\tni hao2\t88888\n额温计\te wen ji\t100\n额温计\te wen ji\t999\n";
+
+        let mut b1 = MultiSourceBuilder::new();
+        b1.load_rime_dict_str(base, 1.0, DomainTag::General);
+        let lex_base = b1.build();
+
+        let mut b2 = MultiSourceBuilder::new();
+        b2.load_rime_dict_str(base, 1.0, DomainTag::General);
+        b2.freeze_normalization();
+        b2.load_rime_dict_str_supplement(sup, 1.0, DomainTag::General);
+        let lex_full = b2.build();
+
+        for (syl, text) in [("ni'hao", "你好"), ("shi'jie", "世界"), ("e", "额")] {
+            let base_id = lex_base
+                .syllable_trie()
+                .exact_lookup(syl)
+                .into_iter()
+                .find(|&id| lex_base.entry(id).text() == text)
+                .expect("base entry");
+            let full_id = lex_full
+                .syllable_trie()
+                .exact_lookup(syl)
+                .into_iter()
+                .find(|&id| lex_full.entry(id).text() == text)
+                .expect("full entry");
+            assert_eq!(
+                lex_base.entry(base_id).cost().to_bits(),
+                lex_full.entry(full_id).cost().to_bits(),
+                "基线词条 {text} 的 cost 必须逐比特保持不变"
+            );
+        }
+
+        // 已存在于基线的词条（任何拼音）被跳过；补充词表内部重复保留首条（权重 100 而非叠加）
+        assert!(lex_full.syllable_trie().exact_lookup("ni'hao2").is_empty());
+        let ewenji_ids = lex_full.syllable_trie().exact_lookup("e'wen'ji");
+        assert_eq!(ewenji_ids.len(), 1);
+        assert_eq!(lex_full.entry(ewenji_ids.first().unwrap()).text(), "额温计");
     }
 }

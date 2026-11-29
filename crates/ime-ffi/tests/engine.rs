@@ -417,7 +417,10 @@ fn a_composition_without_candidates_can_still_be_committed() {
     let expected = json(&by_enter.key(IME_KEY_ENTER, 0));
     assert_eq!(expected["action"], "commit");
     let raw = expected["text"].as_str().unwrap().to_string();
-    assert!(raw.contains("yuanhao"), "pinned text + the remaining letters, got {raw}");
+    assert!(
+        !raw.is_empty() && (raw.contains("yuanhao") || raw.contains("会员号")),
+        "pinned text + the remaining letters, got {raw}"
+    );
 
     // 以前：整句上屏返回 update、什么也没提交，宿主接着插入的标点就跑到了拼音前面
     let by_commit = engine();

@@ -1099,7 +1099,12 @@ impl BilingualDecoder {
                 {
                     continue;
                 }
-                if edge.kind == EdgeKind::AbbrevPinyin && has_full_pinyin_at_start {
+                if edge.kind == EdgeKind::AbbrevPinyin
+                    && (has_full_pinyin_at_start
+                        || best_syl_spans
+                            .iter()
+                            .any(|s| s.start < edge.end && edge.end < s.end))
+                {
                     continue;
                 }
                 if has_full_pinyin_at_start
@@ -1451,12 +1456,35 @@ impl BilingualDecoder {
         let mut split_prefix_words: Vec<&LatticeEdge> = Vec::new();
         let initial_full_count = candidates.iter().filter(|c| c.consumed_len >= n).count();
         let mut full_word_count = initial_full_count;
+        let min_abbrev_prefix_syls: Option<usize> = if !has_full_pinyin_at_start {
+            word_edges
+                .iter()
+                .filter(|e| !e.is_fuzzy && e.kind == EdgeKind::AbbrevPinyin && e.end < n)
+                .map(|e| e.syllable_count)
+                .min()
+        } else {
+            None
+        };
+        let mut abbrev_prefix_by_len: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
         for &edge in &word_edges {
             if edge.is_fuzzy {
                 continue;
             }
             if added_words >= MAX_PREFIX_WORDS {
                 break;
+            }
+            let is_strict_abbrev_prefix =
+                !has_full_pinyin_at_start && edge.kind == EdgeKind::AbbrevPinyin && edge.end < n;
+            if is_strict_abbrev_prefix
+                && min_abbrev_prefix_syls.is_some_and(|m| edge.syllable_count > m)
+                && abbrev_prefix_by_len
+                    .get(&edge.syllable_count)
+                    .copied()
+                    .unwrap_or(0)
+                    >= 6
+            {
+                continue;
             }
             let cuts_best_syl = edge.end < n
                 && edge.syllable_count >= best_unpinned_syl_cnt
@@ -1475,6 +1503,9 @@ impl BilingualDecoder {
             if push_prefix(edge, rank, &mut candidates) {
                 rank += 1;
                 added_words += 1;
+                if is_strict_abbrev_prefix {
+                    *abbrev_prefix_by_len.entry(edge.syllable_count).or_insert(0) += 1;
+                }
                 if is_full_syl_word {
                     full_word_count += 1;
                 }

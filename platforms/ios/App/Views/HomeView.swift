@@ -103,9 +103,10 @@ struct HomeView: View {
 }
 
 /// 首页的「词库」一栏：完整词库下载到哪一步了。
-/// 完整词库来自雾凇拼音（GPL-3.0），不在安装包里，App 第一次打开时自动下载（见 AppModel.ensureLexicon）
+/// 完整词库来自雾凇拼音全量词表 + Fcitx5 libime（GPL-3.0），不在安装包里，连上 Wi‑Fi 后自动下载（见 AppModel.ensureLexicon）
 private struct LexiconSection: View {
     @EnvironmentObject private var lexicon: LexiconDownloadManager
+    @EnvironmentObject private var network: NetworkMonitor
 
     var body: some View {
         if let release = lexicon.catalog.first {
@@ -115,10 +116,20 @@ private struct LexiconSection: View {
             } header: {
                 Text("词库")
             } footer: {
-                Text("完整词库：约 57 万词条，基于雾凇拼音，首次启动时下载（\(ByteFormat.string(release.bytes))）。\n"
+                Text("完整词库：约 190 万词条（雾凇全量词表 + 100 万二元语法），连上 Wi‑Fi 后自动下载（\(ByteFormat.string(release.bytes))）。\n"
                      + "基础词库：约 6.5 万词条，基于 Android 拼音输入法词库，随 App 安装。\n"
                      + "完整词库就绪前使用基础词库。基础词库收词较少，缺少近年的新词和英文词。")
             }
+        }
+    }
+
+    @ViewBuilder
+    private func cellularNotice(_ release: LexiconRelease) -> some View {
+        if network.isExpensive {
+            Label("当前是蜂窝网络或个人热点：连上 Wi‑Fi 后会自动下载完整词库（约 \(ByteFormat.string(release.bytes))），也可以点下面的按钮用流量下载。",
+                  systemImage: "antenna.radiowaves.left.and.right")
+                .font(.footnote)
+                .foregroundStyle(.orange)
         }
     }
 
@@ -133,6 +144,7 @@ private struct LexiconSection: View {
         case .paused(let received, let total):
             VStack(alignment: .leading, spacing: 6) {
                 progress("完整词库下载已暂停", received: received, total: total)
+                cellularNotice(release)
                 Button("继续下载") { lexicon.start(release) }
             }
         case .finishing:
@@ -147,6 +159,7 @@ private struct LexiconSection: View {
                 Text(failure.message)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                cellularNotice(release)
                 Button("重试") { lexicon.start(release) }
                     .accessibilityIdentifier("lexiconRetry")
             }
@@ -158,6 +171,7 @@ private struct LexiconSection: View {
                 }
                 #endif
                 Text("完整词库还没有下载")
+                cellularNotice(release)
                 Button("下载（约 \(ByteFormat.string(release.bytes))）") { lexicon.start(release) }
                     .accessibilityIdentifier("lexiconDownload")
             }

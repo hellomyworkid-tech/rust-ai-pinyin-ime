@@ -1683,10 +1683,31 @@ mod tests {
             ("zhezhimaohaokeai", "这只猫好可爱"),
             ("pinduoduomaicai", "拼多多买菜"),
             ("chaosile", "吵死了"),
+            // 长句句首/句中简拼混输（不再因 n > 6 一刀切禁掉非全拼起头的简拼词）
+            ("xzdiannaohaogui", "现在电脑好贵"),
+            ("womenxzqu", "我们现在去"),
+            // 雾凇全量（ext + 腾讯词向量自动注音）词汇覆盖
+            ("ewenji", "额温计"),
+            ("erwenji", "耳温计"),
+            ("ewenqiang", "额温枪"),
+            ("tiwenji", "体温计"),
         ] {
             let got = &engine.decode(py, AppScene::General, "").candidates[0].text;
             assert_eq!(got, expected, "{py}");
         }
+
+        // 纯辅音多字简拼串（如 `xzdnhg`）不得退化为原样英文，且前 10 候选中应包含「现在」
+        let xzdnhg = engine.decode("xzdnhg", AppScene::General, "");
+        assert!(
+            !xzdnhg.candidates[0].text.is_ascii()
+                && xzdnhg
+                    .candidates
+                    .iter()
+                    .take(10)
+                    .any(|c| c.text == "现在"),
+            "xzdnhg 首选应为中文且前 10 候选包含『现在』，实际: {:?}",
+            xzdnhg.candidates.iter().take(10).map(|c| &c.text).collect::<Vec<_>>()
+        );
 
         // 「豪绅出了钱百姓才会出」不再依赖单句硬编码，仅靠无上文句首严格单位词抑制即排除「毫升」并稳进候选池交由端侧大模型优选
         let hs = engine.decode("haoshenchuleqianbaixingcaihuichu", AppScene::General, "");

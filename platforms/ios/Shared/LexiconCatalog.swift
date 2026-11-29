@@ -33,16 +33,17 @@ struct LexiconRelease: Identifiable, Equatable {
 enum LexiconCatalog {
     static let filePrefix = "merged_lexicon-"
 
-    /// 这一版 App 要用的词库。2026.11.27 在雾凇词表基础上融合 Fcitx5 libime 100 万统计二元语法对（LGPL-2.1+，
-    /// 依 LGPL-2.1 §3 以 GPL-3.0 兼容发布），并用发布页上的源码包可离线重编出逐字节相同的文件
+    /// 这一版 App 要用的词库。2026.11.29 完整融合雾凇拼音全量词表（8105 + base + ext + 腾讯词向量自动注音，
+    /// 约 188 万中文词条 + 2.1 万英文词条）与 Fcitx5 libime 100 万统计二元语法对（LGPL-2.1+，依 LGPL-2.1 §3
+    /// 以 GPL-3.0 兼容发布），并用发布页上的源码包可离线重编出逐字节相同的文件
     static let current = LexiconRelease(
-        version: "2026.11.27",
-        downloadURL: URL(string: "https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/releases/download/lexicon-2026.11.27/merged_lexicon-2026.11.27.bin.xz")!,
-        bytes: 25_025_488,
-        sha256: "3eb3c2ae2bb0f0c9d4abc572111ec791167f32596ed212908d529b7bd6169dc3",
-        installedBytes: 98_744_980,
-        installedSHA256: "0398dde8fa1e0f6b3fadedf9e94aefcdd96273aaeb26e4ae7323b53a0925db67",
-        sources: "雾凇拼音 rime-ice（2026-10-01，GPL-3.0）+ Fcitx5 libime 中文二元语法模型（2026-06-29，LGPL-2.1+）"
+        version: "2026.11.29",
+        downloadURL: URL(string: "https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/releases/download/lexicon-2026.11.29/merged_lexicon-2026.11.29.bin.xz")!,
+        bytes: 47_280_620,
+        sha256: "c532d6f525d4432443bdeef5e39312ab57dfee623eb037b96f23941420285ab1",
+        installedBytes: 243_672_436,
+        installedSHA256: "6dd107d5c8e9e5060e14664073862449fef2cb5ea2141b90f2b15863def2e4ad",
+        sources: "雾凇拼音 rime-ice 全量（base + ext + 腾讯词向量，GPL-3.0）+ Fcitx5 libime 中文二元语法模型（2026-06-29，LGPL-2.1+）"
     )
 
     /// 键盘该用的完整词库：当前版本装好了就用它；没有就用目录里装好的别的版本

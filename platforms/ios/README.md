@@ -157,20 +157,15 @@ scripts/build-rust.sh            # 或 scripts/build-rust.sh --no-llama：不含
 
 ### 词库：首次启动时下载
 
-完整词库（`merged_lexicon.bin`，58 MB）由雾凇拼音编译而来。雾凇拼音是 GPL-3.0-only，所以 Release 构建
-不把它打进安装包（`project.yml` 里键盘 target 的 `EXCLUDED_SOURCE_FILE_NAMES`），由 App 第一次打开时下载
-（背景见 `ime-ios-research/词库协议调研.md`）：
+完整词库（`merged_lexicon.bin`，约 232 MB）由雾凇拼音全量词表（`8105 + base + ext + tencent + others`，其中无注音的 `tencent` 经 `tools/lexicon/rime_encode.py` 按 Rime ScriptEncoder 兼容规则自动注音并结合 ARPA 1-gram 校准权重，以 `SUPPLEMENT_SOURCE_SCALE=0.5` 冻结基线归一化后融合，共约 188 万中文词条 + 2.1 万英文词条）与 Fcitx5 `libime` 100 万统计二元语法（`LGPL-2.1+`）编译而来。雾凇拼音是 GPL-3.0-only，所以 Release 构建不把它打进安装包（`project.yml` 里键盘 target 的 `EXCLUDED_SOURCE_FILE_NAMES`），由 App 在 Wi‑Fi 下自动下载（蜂窝网络或个人热点下先询问，背景见 `ime-ios-research/词库协议调研.md`）：
 
-- **发布包**：`scripts/package-lexicon.sh <版本>` 先校验词库，再用系统的 `compression_tool` 压成 xz（约 12 MB），
+- **发布包**：`scripts/package-lexicon.sh <版本>` 先校验词库，再用系统的 `compression_tool` 压成 xz（约 45 MB），
   解压回来逐字节比对，写出 `build/lexicon-release/<版本>/manifest.json`，并打印要抄进
-  `Shared/LexiconCatalog.swift` 的大小和 SHA-256；同时打一个自成一体的源码包（编译用的全部词表、编译工具
-  `crates/ime-lexicon` 的源码、GPL-3.0 全文），并把它解到临时目录离线重编一遍，核对编出的文件逐字节相同。
+  `Shared/LexiconCatalog.swift` 的大小和 SHA-256；同时打一个自成一体的源码包（编译用的全部词表、`data/upstream/` 原始词表、提取与注音脚本 `tools/lexicon/`、编译工具 `crates/ime-lexicon` 的源码、GPL-3.0 与 LGPL-2.1+ 全文），并把它解到临时目录离线重编一遍，核对编出的文件逐字节相同。
   两个文件上传到 GitHub Release（标签 `lexicon-<版本>`，不要设成 Latest，免得盖掉 Windows 版的发布）。
-  版本号形如 `2026.11.12`，同一天第二版写 `2026.11.12.2`。当前是 `lexicon-2026.11.12.2`（2026-11-12 发布，
-  编译结果可复现）；`lexicon-2026.11.12` 是它之前的一版，留着没删。
+  版本号形如 `2026.11.29`，同一天第二版写 `2026.11.29.2`。当前是 `lexicon-2026.11.29`（1.0.2 使用）；之前的 `lexicon-2026.11.27`（1.0.1）和 `lexicon-2026.11.12.2`（1.0.0）保留供老版本用户下载，不要删除。
   注意：发布之前访问过的下载地址，GitHub 会把 404 缓存约一分钟，所以先发布、再装要下载它的构建。
-- **App**：`AppModel.ensureLexicon()` 在 App 打开、回到前台时检查，没装好就下载（另一条后台 URLSession，
-  `BackgroundDownloadTransport.lexicon`）。下载管理器和本地模型共用（`DownloadManager`）：核对压缩包的大小和 SHA-256，
+- **App**：`AppModel.ensureLexicon()` 在 App 打开、回到前台及从蜂窝网络切回 Wi‑Fi 时检查：若为非按流量计费网络（Wi‑Fi）且未装好就自动下载（另一条后台 URLSession，`BackgroundDownloadTransport.lexicon`）；若当前为蜂窝网络或个人热点，则不自动下载，在首页「词库」一栏提示用户并允许点击按钮用流量手动下载。下载管理器和本地模型共用（`DownloadManager`）：核对压缩包的大小和 SHA-256，
   后台解压，再核对解压后的大小和 SHA-256，改名成 `App Group/…/Lexicon/merged_lexicon-<版本>.bin`。
   首页的「词库」一栏显示进度、失败原因和重试。新版本装好后删掉旧版本。
 - **键盘**：`EngineFactory.lexiconSource()` 按「下载的完整词库 → 调试构建自带的完整词库 → 基础词库」找。

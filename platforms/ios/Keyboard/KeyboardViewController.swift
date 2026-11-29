@@ -746,9 +746,9 @@ extension KeyboardViewController: KeyboardViewDelegate {
         feedback.keyDown()
     }
 
-    func keyboardView(_ keyboardView: KeyboardView, globeEvent event: UIEvent?) {
+    func keyboardView(_ keyboardView: KeyboardView, globeEvent event: UIEvent?, anchor: UIView) {
         guard let event else { return }
-        handleInputModeList(from: keyboardView, with: event)
+        handleInputModeList(from: anchor, with: event)
     }
 }
 

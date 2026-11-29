@@ -13,6 +13,7 @@ final class AppModel: ObservableObject {
     let network: NetworkMonitor
     /// 不自动下载完整词库（调试构建的键盘包里自带完整词库时，见 live()）
     private let skipsLexiconAutoDownload: Bool
+    private var networkCancellable: AnyCancellable?
 
     init(settings: SettingsStore, downloads: ModelDownloadManager, lexicon: LexiconDownloadManager,
          apple: AppleModelMonitor, keyboard: KeyboardInstallMonitor, network: NetworkMonitor,
@@ -27,6 +28,16 @@ final class AppModel: ObservableObject {
 
         // 新版本装好之后，旧版本的词库文件就不要了
         lexicon.onCompleted = { release in LexiconCatalog.removeOtherVersions(keeping: release) }
+
+        // 从蜂窝网络或个人热点切回 Wi‑Fi 时自动开始下载完整词库
+        networkCancellable = network.$isExpensive
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] expensive in
+                if !expensive {
+                    self?.ensureLexicon()
+                }
+            }
 
         downloads.onCompleted = { [weak self] model in
             guard let self else { return }
@@ -44,8 +55,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// 完整词库没装好、也没在下，就开始下载。App 每次打开、回到前台时调用：
-    /// 第一次打开时自动下载；上次失败了（比如没网）就再试一次。压缩包约 12 MB，蜂窝网络下也不再问。
+    /// 完整词库没装好、也没在下，就在非按流量计费网络（Wi‑Fi）下自动开始下载。
+    /// App 每次打开、回到前台以及切回 Wi‑Fi 时调用；蜂窝网络或个人热点下不自动下载，需由用户在首页手动确认。
     /// 要等传输层查完上次留在后台的任务：还在下的这时才报出来，提前开始会重复下载
     func ensureLexicon() {
         guard !skipsLexiconAutoDownload else { return }
@@ -53,6 +64,7 @@ final class AppModel: ObservableObject {
     }
 
     private func startLexiconIfNeeded() {
+        guard !network.isExpensive else { return }
         guard let release = lexicon.catalog.first else { return }
         switch lexicon.state(of: release) {
         // .paused：词库没有暂停按钮，这只会是上次下载失败（留下了续传数据）之后 App 被关掉，
