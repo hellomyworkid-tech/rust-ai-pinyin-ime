@@ -44,6 +44,7 @@ final class RecordingEngine: IMEEngine {
     var candidateCount = 3
     var pageSize = 10
     private var pageIndex = 0
+    private var cursorPos = 0
 
     var onAsyncUpdate: (() -> Void)?
     var onChoiceRequest: ((IMEChoiceRequest) -> Void)?
@@ -79,6 +80,7 @@ final class RecordingEngine: IMEEngine {
         case .character(let c):
             guard c.isLetter, c.isASCII else { return isComposing ? .update(view()) : .passThrough }
             buffer.append(c)
+            cursorPos = buffer.utf8.count
             pageIndex = 0
             return .update(view())
         case .space:
@@ -88,6 +90,7 @@ final class RecordingEngine: IMEEngine {
         case .backspace:
             guard isComposing else { return .passThrough }
             buffer.removeLast()
+            cursorPos = min(cursorPos, buffer.utf8.count)
             return .update(isComposing ? view() : .idle)
         case .toggleChineseEnglish:
             isEnglishMode = true
@@ -95,6 +98,7 @@ final class RecordingEngine: IMEEngine {
         case .escape:
             guard isComposing else { return .passThrough }
             buffer = ""
+            cursorPos = 0
             return .update(.idle)
         case .pageDown:
             let pages = (candidateCount + pageSize - 1) / pageSize
@@ -103,7 +107,11 @@ final class RecordingEngine: IMEEngine {
         case .pageUp:
             pageIndex = max(0, pageIndex - 1)
             return .update(view())
-        case .cursorLeft, .cursorRight:
+        case .cursorLeft:
+            cursorPos = max(0, cursorPos - 1)
+            return .update(view())
+        case .cursorRight:
+            cursorPos = min(buffer.utf8.count, cursorPos + 1)
             return .update(view())
         }
     }
@@ -147,6 +155,7 @@ final class RecordingEngine: IMEEngine {
     func reset() {
         calls.append(.reset)
         buffer = ""
+        cursorPos = 0
         pageIndex = 0
     }
 
@@ -158,6 +167,7 @@ final class RecordingEngine: IMEEngine {
         guard !snapshot.isEmpty, snapshot.allSatisfy(\.isASCII) else { return .passThrough }
         isEnglishMode = false
         buffer = snapshot
+        cursorPos = buffer.utf8.count
         pageIndex = 0
         return .update(view())
     }
@@ -204,6 +214,7 @@ final class RecordingEngine: IMEEngine {
 
     private func commit(_ text: String) -> IMEResult {
         buffer = ""
+        cursorPos = 0
         pageIndex = 0
         return .commit(text: text, view: .idle)
     }
@@ -212,6 +223,7 @@ final class RecordingEngine: IMEEngine {
         var v = IMEView()
         v.visible = true
         v.preeditText = buffer
+        v.cursorBytePos = cursorPos
         v.pageIndex = pageIndex
         v.pageSize = pageSize
         v.totalCandidates = candidateCount

@@ -375,4 +375,85 @@ final class KeyboardLayoutTests: XCTestCase {
         view.layoutIfNeeded()
         XCTAssertNil(view.globeKeyView())
     }
+
+    func testSpacebarTrackpadActivationDragCancelAndSplitDualSpacebars() {
+        let bounds = CGRect(x: 0, y: 0, width: 402, height: 216)
+        let rows = KeyboardLayout.rows(for: .letters, chineseMode: true, showsGlobe: false)
+        let frames = KeyboardGeometry.layout(rows: rows, in: bounds, metrics: .portrait)
+        let specs = rows.flatMap { $0 }
+        var tracker = KeyboardTouchTracker(specs: specs, frames: frames)
+
+        let spaceIdx = specs.firstIndex { $0.action == .space }!
+        let spaceCenter = CGPoint(x: frames[spaceIdx].frame.midX, y: frames[spaceIdx].frame.midY)
+        let aIdx = specs.firstIndex { $0.action == .letter("a") }!
+        let aCenter = CGPoint(x: frames[aIdx].frame.midX, y: frames[aIdx].frame.midY)
+
+        // 1. 短按空格：开始长按计时，未激活即抬手 → 取消计时并正常插入空格
+        let down1 = tracker.begin(id: "tap", at: spaceCenter)
+        XCTAssertTrue(down1.startSpaceTrackpad)
+        let up1 = tracker.end(id: "tap")
+        XCTAssertTrue(up1.cancelSpaceTrackpad)
+        XCTAssertFalse(up1.trackpadEnded)
+        XCTAssertEqual(up1.triggered, [.space])
+
+        // 2. 长按空格并左右拖动：激活后不再触发空格，按 stepWidth=10pt 累积小数余量平滑吐出光标偏移，且屏蔽其他手指误触
+        let down2 = tracker.begin(id: "hold", at: spaceCenter)
+        XCTAssertTrue(down2.startSpaceTrackpad)
+        // 激活前轻微抖动（6pt < 14pt）不取消长按
+        let jitter = tracker.move(id: "hold", to: CGPoint(x: spaceCenter.x + 6, y: spaceCenter.y))
+        XCTAssertFalse(jitter.cancelSpaceTrackpad)
+        let activated = tracker.activateSpaceTrackpad()
+        XCTAssertTrue(activated.trackpadActivated)
+        XCTAssertTrue(tracker.isTrackpadActive)
+        XCTAssertTrue(tracker.pressedKeyIndices.isEmpty)
+
+        // 激活期间其他手指按下字母键被忽略
+        let palm = tracker.begin(id: "palm", at: aCenter)
+        XCTAssertFalse(palm.didTouchDown)
+        XCTAssertTrue(palm.triggered.isEmpty)
+
+        // 从当前点（spaceCenter.x + 6）向右拖 6pt（未满 10pt）、再向右拖 7pt（累计 13pt -> +1，余 3pt）、再向右拖 18pt（累计 21pt -> +2，余 1pt）
+        XCTAssertEqual(tracker.move(id: "hold", to: CGPoint(x: spaceCenter.x + 12, y: spaceCenter.y)).trackpadCursorDelta, 0)
+        XCTAssertEqual(tracker.move(id: "hold", to: CGPoint(x: spaceCenter.x + 19, y: spaceCenter.y)).trackpadCursorDelta, 1)
+        XCTAssertEqual(tracker.move(id: "hold", to: CGPoint(x: spaceCenter.x + 37, y: spaceCenter.y)).trackpadCursorDelta, 2)
+        // 向左反向拖 25pt（1 - 25 = -24pt -> -2，余 -4pt）
+        XCTAssertEqual(tracker.move(id: "hold", to: CGPoint(x: spaceCenter.x + 12, y: spaceCenter.y)).trackpadCursorDelta, -2)
+
+        // 抬手退出触控板，绝不补发空格
+        let endHold = tracker.end(id: "hold")
+        XCTAssertTrue(endHold.trackpadEnded)
+        XCTAssertTrue(endHold.triggered.isEmpty)
+        XCTAssertFalse(tracker.isTrackpadActive)
+
+        // 3. 长按等待期间手指滑动超过容错半径（横向 > 18pt 或纵向 > 14pt）取消触控板
+        _ = tracker.begin(id: "drift", at: spaceCenter)
+        let drifted = tracker.move(id: "drift", to: CGPoint(x: spaceCenter.x + 25, y: spaceCenter.y))
+        XCTAssertTrue(drifted.cancelSpaceTrackpad)
+        XCTAssertFalse(tracker.activateSpaceTrackpad().trackpadActivated)
+        _ = tracker.end(id: "drift")
+
+        // 4. 长按等待期间第二指快速敲下字母，取消空格触控板计时防止双手连打误触发
+        _ = tracker.begin(id: "fastSpace", at: spaceCenter)
+        let secondFinger = tracker.begin(id: "fastA", at: aCenter)
+        XCTAssertTrue(secondFinger.cancelSpaceTrackpad)
+        XCTAssertFalse(tracker.activateSpaceTrackpad().trackpadActivated)
+        _ = tracker.end(id: "fastSpace")
+        _ = tracker.end(id: "fastA")
+
+        // 5. 折叠屏分离键盘左右双空格均可激活触控板并跨中缝顺滑拖动
+        let splitBounds = CGRect(x: 0, y: 0, width: 951, height: 208)
+        let splitRows = KeyboardLayout.splitRows(for: .letters, chineseMode: true, showsGlobe: false)
+        let splitLayout = KeyboardGeometry.layoutSplit(rows: splitRows, in: splitBounds, metrics: .init())
+        let splitSpecs = splitRows.flatMap { $0.left + $0.right }
+        var splitTracker = KeyboardTouchTracker(specs: splitSpecs, frames: splitLayout.frames)
+        let splitSpaceIndices = splitSpecs.indices.filter { splitSpecs[$0].action == .space }
+        XCTAssertEqual(splitSpaceIndices.count, 2)
+        for idx in splitSpaceIndices {
+            let p = CGPoint(x: splitLayout.frames[idx].frame.midX, y: splitLayout.frames[idx].frame.midY)
+            XCTAssertTrue(splitTracker.begin(id: "split-\(idx)", at: p).startSpaceTrackpad)
+            XCTAssertTrue(splitTracker.activateSpaceTrackpad().trackpadActivated)
+            XCTAssertEqual(splitTracker.move(id: "split-\(idx)", to: CGPoint(x: p.x - 32, y: p.y)).trackpadCursorDelta, -3)
+            XCTAssertTrue(splitTracker.end(id: "split-\(idx)").trackpadEnded)
+        }
+    }
 }

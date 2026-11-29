@@ -1113,8 +1113,11 @@ impl KeySession {
                 if self.input_buffer.is_empty() {
                     return KeyAction::PassThrough;
                 }
-                // ← 键按整个音节向前跳，并总是停在音节最前端（如 `wo|shi` → `wo|shi` 的 `|shi` → `|wo`）
-                let pos = if !self.cursor_syllable_mode && self.cursor_pos >= self.input_buffer.len() {
+                // ← 键按整个音节向前跳，并总是停在音节最前端（如 `wo|shi` → `wo|shi` 的 `|shi` → `|wo`）；
+                // 触屏原处改写某段拼音时蓝框高亮落在 `[edit_start, edit_end)`，从 `edit_start` 向左跨到前一个音节
+                let pos = if let Some((edit_start, _)) = self.touch_edit_range {
+                    edit_start.min(self.input_buffer.len())
+                } else if !self.cursor_syllable_mode && self.cursor_pos >= self.input_buffer.len() {
                     self.input_buffer.len()
                 } else {
                     self.cursor_pos.min(self.input_buffer.len())
@@ -1164,11 +1167,40 @@ impl KeySession {
                 if self.input_buffer.is_empty() || self.last_syllable_spans.is_empty() {
                     return KeyAction::PassThrough;
                 }
-                // Ctrl + → 跳到下一个音节的最前端；已在最后一个音节时回到整句末尾
+                // Ctrl + → 跳到下一个音节的最前端；已在最后一个音节时回到整句末尾。
+                // 若处于触屏原处改写（`touch_edit_range`）或句中增删拼音状态（`active_syllable_index == None` 但光标未在句尾），
+                // 则从改写段右端或当前光标向右定位紧邻的下一个音节，避免一键跳到整句末尾跳过中间音节。
                 match self.active_syllable_index() {
                     Some(idx) if idx + 1 < self.last_syllable_spans.len() => {
                         self.cursor_pos = self.last_syllable_spans[idx + 1].start;
                         self.cursor_syllable_mode = true;
+                    }
+                    None if self.touch_edit_range.is_some()
+                        || self.cursor_pos < self.input_buffer.len() =>
+                    {
+                        let next_start = if let Some((_, edit_end)) = self.touch_edit_range {
+                            self.last_syllable_spans
+                                .iter()
+                                .find(|s| s.start >= edit_end)
+                                .map(|s| s.start)
+                        } else if self.touch_syllable_editing {
+                            self.last_syllable_spans
+                                .iter()
+                                .find(|s| s.start >= self.cursor_pos)
+                                .map(|s| s.start)
+                        } else {
+                            self.last_syllable_spans
+                                .iter()
+                                .find(|s| s.start > self.cursor_pos)
+                                .map(|s| s.start)
+                        };
+                        if let Some(t) = next_start {
+                            self.cursor_pos = t;
+                            self.cursor_syllable_mode = true;
+                        } else {
+                            self.cursor_pos = self.input_buffer.len();
+                            self.cursor_syllable_mode = false;
+                        }
                     }
                     _ => {
                         self.cursor_pos = self.input_buffer.len();
@@ -3692,5 +3724,30 @@ mod tests {
         assert!(ji_hungry_idx > 30, "『饥』应排在 jie 单字之后: idx={ji_hungry_idx}");
         s.select_candidate(ji_hungry_idx);
         assert_eq!(s.current_candidates[0].text, "饿");
+
+        // 6) 触屏原处改写某音节（`touch_edit_range` 非空）后直接按音节右移/左移（空格触控板）：
+        //    右移一步必须聚焦紧邻的后一音节而非直跳句尾，左移一步必须聚焦紧邻的前一音节而非停在原改写段。
+        s.cancel_composition();
+        s.touch_syllable_editing = true;
+        type_str(&mut s, "zaojiazaoshang");
+        s.click_pinyin_syllable(0, None);
+        type_str(&mut s, "zai");
+        let vm_after_edit0 = s.build_view_model();
+        assert_eq!(vm_after_edit0.edited_byte_range, Some((0, 3)));
+        assert_eq!(vm_after_edit0.active_syllable_index, None);
+        let KeyAction::EatAndUpdateUi(vm_step_right) = s.process_key(VirtualKey::CtrlRight) else {
+            panic!("CtrlRight after touch edit should update UI");
+        };
+        assert_eq!(vm_step_right.active_syllable_index, Some(1));
+        assert_eq!(vm_step_right.edited_byte_range, None);
+
+        type_str(&mut s, "jiao");
+        let vm_after_edit1 = s.build_view_model();
+        assert_eq!(vm_after_edit1.edited_byte_range, Some((3, 7)));
+        let KeyAction::EatAndUpdateUi(vm_step_left) = s.process_key(VirtualKey::Left) else {
+            panic!("Left after touch edit on syllable 1 should update UI");
+        };
+        assert_eq!(vm_step_left.active_syllable_index, Some(0));
+        assert_eq!(vm_step_left.edited_byte_range, None);
     }
 }

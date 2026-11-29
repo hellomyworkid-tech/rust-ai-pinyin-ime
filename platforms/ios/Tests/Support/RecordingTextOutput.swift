@@ -5,6 +5,7 @@ final class RecordingTextOutput: TextOutput {
     enum Operation: Equatable {
         case insert(String)
         case delete
+        case moveCursor(Int)
     }
 
     private(set) var operations: [Operation] = []
@@ -29,6 +30,11 @@ final class RecordingTextOutput: TextOutput {
     func deleteBackward() {
         operations.append(.delete)
         if !hostText.isEmpty { hostText.removeLast() }
+    }
+
+    func adjustTextPosition(byCharacterOffset offset: Int) {
+        guard offset != 0 else { return }
+        operations.append(.moveCursor(offset))
     }
 
     var inserted: [String] {

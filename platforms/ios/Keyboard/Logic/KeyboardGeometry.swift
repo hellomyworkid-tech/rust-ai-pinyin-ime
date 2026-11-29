@@ -212,12 +212,18 @@ enum KeyboardGeometry {
     }
 }
 
-/// 按键区的纯触摸状态机：支持多指连打提前提交、上划选数字/标点、滑回取消上划、横向滑向邻键换键。
+/// 按键区的纯触摸状态机：支持多指连打提前提交、上划选数字/标点、滑回取消上划、横向滑向邻键换键、长按空格触控板移动光标。
 /// 不依赖 UIKit，方便直接对坐标序列做单元测试。
 struct KeyboardTouchTracker {
     /// 落在所有 touchFrame 之外（如分离键盘中间的空白折痕区）时的最大吸附距离（pt）：
     /// 保留键帽边缘微偏容错，同时避免手指误碰宽幅中缝空白区时触发远处的按键
     static let maxFallbackSnapDistance: CGFloat = 28
+    /// 长按空格尚未激活触控板前允许的微移阈值（pt）：横向宽容拇指肚自然滚动（18pt），纵向严控跨行误滑（14pt）
+    static let trackpadCancelDistanceX: CGFloat = 18
+    static let trackpadCancelDistanceY: CGFloat = 14
+    /// 触控板模式下横向每滑动多少 pt 移动一格光标（空闲态逐字，组合态由 KeyboardView 放宽为按音节步进）
+    static let defaultTrackpadStepWidth: CGFloat = 10
+
     struct Preview: Equatable {
         let keyIndex: Int
         let action: KeyAction
@@ -231,21 +237,36 @@ struct KeyboardTouchTracker {
         var forwardGlobe = false
         var startBackspaceRepeat = false
         var stopBackspaceRepeat = false
+        var startSpaceTrackpad = false
+        var cancelSpaceTrackpad = false
+        var trackpadActivated = false
+        var trackpadEnded = false
+        var trackpadCursorDelta = 0
     }
 
     private struct TrackedTouch {
         var keyIndex: Int
         var anchorPoint: CGPoint
+        var lastPoint: CGPoint
         var isSwipedUp: Bool
         var consumed: Bool
     }
 
     var specs: [KeySpec] = []
     var frames: [KeyboardGeometry.KeyFrame] = []
+    /// 触控板每步横向滑动阈值（pt）
+    var trackpadStepWidth: CGFloat = KeyboardTouchTracker.defaultTrackpadStepWidth
     private var tracked: [AnyHashable: TrackedTouch] = [:]
+    private var pendingSpaceTrackpadID: AnyHashable?
+    private var activeTrackpadTouchID: AnyHashable?
+    private var trackpadLastX: CGFloat = 0
+    private var trackpadRemainderX: CGFloat = 0
+
+    var isTrackpadActive: Bool { activeTrackpadTouchID != nil }
 
     var pressedKeyIndices: Set<Int> {
-        Set(tracked.values.filter { !$0.consumed || specs[$0.keyIndex].action == .backspace || specs[$0.keyIndex].action == .shift || specs[$0.keyIndex].action == .globe }.map(\.keyIndex))
+        if isTrackpadActive { return [] }
+        return Set(tracked.values.filter { !$0.consumed || specs[$0.keyIndex].action == .backspace || specs[$0.keyIndex].action == .shift || specs[$0.keyIndex].action == .globe }.map(\.keyIndex))
     }
 
     var swipeUpActivateDistance: CGFloat {
@@ -289,8 +310,16 @@ struct KeyboardTouchTracker {
 
     mutating func begin(id: AnyHashable, at point: CGPoint) -> Outcome {
         var out = Outcome()
+        // 光标触控板激活期间忽略其他手指的误触，防止拖动光标时误打字
+        guard !isTrackpadActive else { return out }
         guard let index = keyIndex(at: point), index < specs.count else { return out }
         let spec = specs[index]
+
+        // 第二指按下时立即取消空格长按倒计时，避免双手快速连打误入触控板
+        if pendingSpaceTrackpadID != nil {
+            pendingSpaceTrackpadID = nil
+            out.cancelSpaceTrackpad = true
+        }
 
         // 多指连打：新手指按下时，先让还按着的字符键按当前姿态（普通或已上划）生效
         for (otherID, state) in tracked where !state.consumed && specs[state.keyIndex].showsPreview {
@@ -298,7 +327,7 @@ struct KeyboardTouchTracker {
             out.triggered.append(effectiveAction(for: state))
         }
 
-        tracked[id] = TrackedTouch(keyIndex: index, anchorPoint: point, isSwipedUp: false, consumed: false)
+        tracked[id] = TrackedTouch(keyIndex: index, anchorPoint: point, lastPoint: point, isSwipedUp: false, consumed: false)
         out.didTouchDown = true
         switch spec.action {
         case .globe:
@@ -313,6 +342,10 @@ struct KeyboardTouchTracker {
             out.triggered.append(.backspace)
             out.startBackspaceRepeat = true
             out.hidePreview = true
+        case .space:
+            pendingSpaceTrackpadID = id
+            out.startSpaceTrackpad = true
+            out.hidePreview = true
         default:
             if let p = preview(for: index, swipedUp: false) {
                 out.preview = p
@@ -323,12 +356,61 @@ struct KeyboardTouchTracker {
         return out
     }
 
+    /// 长按空格达到阈值后激活触控板模式；若手指已抬起、移出容错半径或被其他按键打断则返回空结果
+    mutating func activateSpaceTrackpad() -> Outcome {
+        var out = Outcome()
+        guard let id = pendingSpaceTrackpadID,
+              var state = tracked[id],
+              !state.consumed,
+              state.keyIndex < specs.count,
+              specs[state.keyIndex].action == .space else {
+            pendingSpaceTrackpadID = nil
+            return out
+        }
+        pendingSpaceTrackpadID = nil
+        state.consumed = true
+        tracked[id] = state
+        activeTrackpadTouchID = id
+        trackpadLastX = state.lastPoint.x
+        trackpadRemainderX = 0
+        out.trackpadActivated = true
+        out.hidePreview = true
+        return out
+    }
+
     mutating func move(id: AnyHashable, to point: CGPoint) -> Outcome {
         var out = Outcome()
+        if id == activeTrackpadTouchID {
+            let dx = point.x - trackpadLastX
+            trackpadLastX = point.x
+            trackpadRemainderX += dx
+            let step = max(1, trackpadStepWidth)
+            let steps = Int((trackpadRemainderX / step).rounded(.towardZero))
+            if steps != 0 {
+                trackpadRemainderX -= CGFloat(steps) * step
+                out.trackpadCursorDelta = steps
+            }
+            if tracked[id] != nil {
+                tracked[id]?.lastPoint = point
+            }
+            return out
+        }
+        guard !isTrackpadActive else { return out }
         guard var state = tracked[id], !state.consumed else { return out }
+        state.lastPoint = point
+        tracked[id] = state
         let spec = specs[state.keyIndex]
         if spec.action == .globe {
             out.forwardGlobe = true
+            return out
+        }
+        if id == pendingSpaceTrackpadID {
+            let dx = abs(point.x - state.anchorPoint.x)
+            let dy = abs(point.y - state.anchorPoint.y)
+            if dx > Self.trackpadCancelDistanceX || dy > Self.trackpadCancelDistanceY {
+                pendingSpaceTrackpadID = nil
+                out.cancelSpaceTrackpad = true
+            }
             return out
         }
 
@@ -374,6 +456,15 @@ struct KeyboardTouchTracker {
 
     mutating func end(id: AnyHashable, trigger: Bool = true) -> Outcome {
         var out = Outcome()
+        if id == pendingSpaceTrackpadID {
+            pendingSpaceTrackpadID = nil
+            out.cancelSpaceTrackpad = true
+        }
+        if id == activeTrackpadTouchID {
+            activeTrackpadTouchID = nil
+            trackpadRemainderX = 0
+            out.trackpadEnded = true
+        }
         guard let state = tracked.removeValue(forKey: id) else { return out }
         let spec = specs[state.keyIndex]
         if spec.action == .backspace { out.stopBackspaceRepeat = true }
@@ -390,5 +481,8 @@ struct KeyboardTouchTracker {
 
     mutating func cancelAll() {
         tracked.removeAll()
+        pendingSpaceTrackpadID = nil
+        activeTrackpadTouchID = nil
+        trackpadRemainderX = 0
     }
 }

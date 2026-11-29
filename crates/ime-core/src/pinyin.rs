@@ -1,7 +1,7 @@
 //! `pinyin`: 汉语拼音全拼/简拼/模糊音/双拼切分器与 26×26 音系学合法性位图探测器
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
 
 /// 标准现代汉语无调音节全表（涵盖《汉语拼音方案》全部 410+ 合法音节，使用 `v` 代表 `ü`）
@@ -90,8 +90,10 @@ pub fn can_segment_as_clean_full_syllables(s: &str) -> bool {
         }
         let max_len = clean.len().min(6);
         for len in (2..=max_len).rev() {
-            if is_valid_or_alias_syllable(&clean[..len]) && dfs(&clean[len..], depth + 1) {
-                return true;
+            if let Some(prefix) = clean.get(..len) {
+                if is_valid_or_alias_syllable(prefix) && dfs(&clean[len..], depth + 1) {
+                    return true;
+                }
             }
         }
         if matches!(clean.as_bytes()[0], b'a' | b'e' | b'o') && dfs(&clean[1..], depth + 1) {
@@ -144,6 +146,245 @@ const FUZZY_STEP_PENALTY: f32 = 1.6;
 const DIALECT_STEP_PENALTY: f32 = 2.0;
 /// 键盘手误（字母顺序倒置）纠错惩罚：原输入本身不是合法音节，不与正确输入竞争
 const TYPO_PENALTY: f32 = 0.8;
+/// QWERTY 邻键误触（原串非合法音节，同行左右邻键如 d↔f、s↔a、e↔r、i↔o、g↔h）基础惩罚
+const ADJ_INVALID_HORIZ_PENALTY: f32 = 1.45;
+/// QWERTY 邻键误触（原串非合法音节，相邻上下排邻键如 r↔f、e↔d、i↔k、h↔b）基础惩罚
+const ADJ_INVALID_VERT_PENALTY: f32 = 1.75;
+/// 2 字母非合法串邻键纠错（如 gr->ge、lr->le、wp->wo）附加惩罚，防止压过常见双字母声母简拼
+const ADJ_INVALID_LEN2_EXTRA: f32 = 0.45;
+
+/// 返回两个小写 ASCII 字母在 QWERTY（合并 iOS 居中排布与标准交错排布）上的物理邻键层级：
+/// - `Some(0)`：同行左右紧邻（拇指横向误触，如 `d↔f`、`a↔s`、`e↔r`、`g↔h`、`i↔o`、`n↔m`）
+/// - `Some(1)`：上下相邻排物理紧邻（欧氏距离 ≤ 1.15 键宽，如 `r↔f`、`e↔d`、`s↔z`、`h↔b`、`i↔k`）
+/// - `None`：非邻键
+pub fn qwerty_neighbor_tier(a: u8, b: u8) -> Option<u8> {
+    if a == b || !a.is_ascii_lowercase() || !b.is_ascii_lowercase() {
+        return None;
+    }
+    let idx = |ch: u8| -> Option<(usize, usize)> {
+        const ROWS: [&[u8]; 3] = [b"qwertyuiop", b"asdfghjkl", b"zxcvbnm"];
+        for (r, row) in ROWS.iter().enumerate() {
+            if let Some(c) = row.iter().position(|&x| x == ch) {
+                return Some((r, c));
+            }
+        }
+        None
+    };
+    let (r1, c1) = idx(a)?;
+    let (r2, c2) = idx(b)?;
+    if r1 == r2 {
+        return if c1.abs_diff(c2) == 1 { Some(0) } else { None };
+    }
+    if r1.abs_diff(r2) > 1 {
+        return None;
+    }
+    // iOS 居中排布：Row0 = c+0.5, Row1 = c+1.0, Row2 = c+2.0
+    // 桌面交错排布：Row0 = c+0.0, Row1 = c+0.5, Row2 = c+1.0
+    let ios_x = |r: usize, c: usize| -> f32 {
+        match r {
+            0 => c as f32 + 0.5,
+            1 => c as f32 + 1.0,
+            _ => c as f32 + 2.0,
+        }
+    };
+    let desk_x = |r: usize, c: usize| -> f32 {
+        match r {
+            0 => c as f32,
+            1 => c as f32 + 0.5,
+            _ => c as f32 + 1.0,
+        }
+    };
+    let dy = (r1 as f32 - r2 as f32).abs();
+    let dx_ios = ios_x(r1, c1) - ios_x(r2, c2);
+    let dx_desk = desk_x(r1, c1) - desk_x(r2, c2);
+    let min_dist_sq = (dx_ios * dx_ios + dy * dy).min(dx_desk * dx_desk + dy * dy);
+    if min_dist_sq <= 1.33 {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+/// 判断 `piece` 与合法音节 `target` 是否恰好等长且仅相差 1 个 QWERTY 物理邻键（用于音节对齐与预编辑拆分）
+#[inline]
+pub fn is_adjacent_key_match(piece: &str, target: &str) -> bool {
+    let pb = piece.as_bytes();
+    let tb = target.as_bytes();
+    if pb.len() != tb.len() || pb.len() < 2 {
+        return false;
+    }
+    let mut diff_pos: Option<usize> = None;
+    for i in 0..pb.len() {
+        if pb[i] != tb[i] {
+            if diff_pos.is_some() {
+                return false;
+            }
+            diff_pos = Some(i);
+        }
+    }
+    match diff_pos {
+        Some(i) => qwerty_neighbor_tier(pb[i], tb[i]).is_some(),
+        None => false,
+    }
+}
+
+fn invalid_adjacent_map() -> &'static HashMap<String, Vec<(&'static str, f32)>> {
+    static MAP: OnceLock<HashMap<String, Vec<(&'static str, f32)>>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map: HashMap<String, Vec<(&'static str, f32)>> = HashMap::with_capacity(4200);
+        for &syl in VALID_PINYIN_SYLLABLES {
+            if syl.len() < 2 {
+                continue;
+            }
+            let bytes = syl.as_bytes();
+            let len2_extra = if syl.len() == 2 {
+                ADJ_INVALID_LEN2_EXTRA
+            } else {
+                0.0
+            };
+            for i in 0..bytes.len() {
+                for cand_b in b'a'..=b'z' {
+                    let Some(tier) = qwerty_neighbor_tier(bytes[i], cand_b) else {
+                        continue;
+                    };
+                    let mut mutated = bytes.to_vec();
+                    mutated[i] = cand_b;
+                    let Ok(mut_str) = std::str::from_utf8(&mutated) else {
+                        continue;
+                    };
+                    if is_valid_or_alias_syllable(mut_str) {
+                        continue;
+                    }
+                    let penalty = if tier == 0 {
+                        ADJ_INVALID_HORIZ_PENALTY
+                    } else {
+                        ADJ_INVALID_VERT_PENALTY
+                    } + len2_extra;
+                    let entry = map.entry(mut_str.to_string()).or_default();
+                    if let Some(existing) = entry.iter_mut().find(|(s, _)| *s == syl) {
+                        if penalty < existing.1 {
+                            existing.1 = penalty;
+                        }
+                    } else {
+                        entry.push((syl, penalty));
+                    }
+                }
+            }
+        }
+        for list in map.values_mut() {
+            list.sort_by(|a, b| {
+                a.1.total_cmp(&b.1).then_with(|| a.0.cmp(b.0))
+            });
+            if list.len() > 4 {
+                list.truncate(4);
+            }
+        }
+        map
+    })
+}
+
+fn valid_adjacent_horizontal_map() -> &'static HashMap<&'static str, Vec<&'static str>> {
+    static MAP: OnceLock<HashMap<&'static str, Vec<&'static str>>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let valid_set = syllable_set();
+        let mut map: HashMap<&'static str, Vec<&'static str>> = HashMap::with_capacity(420);
+        for &syl in VALID_PINYIN_SYLLABLES {
+            if syl.len() < 2 {
+                continue;
+            }
+            let bytes = syl.as_bytes();
+            for i in 0..bytes.len() {
+                for cand_b in b'a'..=b'z' {
+                    if qwerty_neighbor_tier(bytes[i], cand_b) != Some(0) {
+                        continue;
+                    }
+                    let mut mutated = bytes.to_vec();
+                    mutated[i] = cand_b;
+                    let Ok(mut_str) = std::str::from_utf8(&mutated) else {
+                        continue;
+                    };
+                    if mut_str == syl {
+                        continue;
+                    }
+                    if let Some(&static_mut) = valid_set.get(mut_str) {
+                        let list = map.entry(static_mut).or_default();
+                        if !list.contains(&syl) {
+                            list.push(syl);
+                        }
+                    }
+                }
+            }
+        }
+        for list in map.values_mut() {
+            list.sort_unstable();
+        }
+        map
+    })
+}
+
+/// O(1) 查询「非合法拼音串」的 1 步 QWERTY 邻键合法音节候选（如 `"fuo"` -> `[("duo", 1.45), ...]`）
+#[inline]
+pub fn lookup_adjacent_invalid(sub: &str) -> &'static [(&'static str, f32)] {
+    invalid_adjacent_map()
+        .get(sub)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+/// O(1) 查询「合法音节」的同行横向 1 步 QWERTY 邻键合法音节候选（如 `"fou"` -> `["dou"]`、`"huan"` -> `["guan"]`）
+#[inline]
+pub fn lookup_adjacent_valid_horizontal(syl: &str) -> &'static [&'static str] {
+    valid_adjacent_horizontal_map()
+        .get(syl)
+        .map(Vec::as_slice)
+        .unwrap_or(&[])
+}
+
+fn strict_syllable_prefix_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| {
+        let mut set = HashSet::with_capacity(512);
+        for &syl in VALID_PINYIN_SYLLABLES {
+            for len in 1..syl.len() {
+                set.insert(&syl[..len]);
+            }
+        }
+        set
+    })
+}
+
+/// 判断 `sub` 是否是某个标准合法拼音音节的严格真前缀（如 `zho` 之于 `zhong`、`fe` 之于 `feng`、`dua` 之于 `duan`），
+/// 用于句尾保护：用户刚敲到一半尚未敲完韵母时，绝不将其当作邻键错拼强行改写。
+#[inline]
+pub fn is_strict_syllable_prefix(sub: &str) -> bool {
+    strict_syllable_prefix_set().contains(sub)
+}
+
+#[inline]
+pub(crate) fn is_pinyin_initial_consonant(b: u8) -> bool {
+    matches!(
+        b,
+        b'b' | b'p'
+            | b'm'
+            | b'f'
+            | b'd'
+            | b't'
+            | b'n'
+            | b'l'
+            | b'g'
+            | b'k'
+            | b'h'
+            | b'j'
+            | b'q'
+            | b'x'
+            | b'z'
+            | b'c'
+            | b's'
+            | b'r'
+            | b'w'
+            | b'y'
+    )
+}
 
 impl FuzzyPinyinConfig {
     /// 生成给定合法或近似音节的所有模糊音与拼写纠错候选及额外代价
@@ -412,6 +653,19 @@ impl PhonotacticDetector {
     }
 }
 
+/// 音节边的来源类别（供晶格图对精确音节、顺序手误、语音模糊音与 QWERTY 邻键误触分别做精细代价与剪枝控制）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpanOrigin {
+    /// 精确全拼 / 双拼 / 零代价别名（lue->lve）
+    Exact,
+    /// 韵母字母顺序倒置等拼写手误（ign->ing, ain->ian, jv->ju）
+    OrderTypo,
+    /// 平翘舌 / 前后鼻音 / 方言模糊音
+    PhoneticFuzzy,
+    /// QWERTY 邻键误触（原串非合法音节 -> 邻键合法音节，如 fuo->duo, fian->dian, hso->hao）
+    AdjacentInvalid,
+}
+
 /// 切分出的单个拼音音节步
 #[derive(Debug, Clone, PartialEq)]
 pub struct SyllableSpan {
@@ -420,9 +674,10 @@ pub struct SyllableSpan {
     pub syllable: String,
     pub is_abbrev: bool,
     pub fuzzy_penalty: f32,
+    pub origin: SpanOrigin,
 }
 
-/// 对输入字符串在区间 `[0..N]` 上枚举所有合法的拼音音节边（支持全拼歧义切分与首字母简拼）
+/// 对输入字符串在区间 `[0..N]` 上枚举所有合法的拼音音节边（支持全拼歧义切分、模糊音、顺序手误、QWERTY 邻键纠错与首字母简拼）
 pub fn extract_syllable_spans(
     input: &str,
     fuzzy: &FuzzyPinyinConfig,
@@ -443,10 +698,10 @@ pub fn extract_syllable_spans(
 
         let max_len = (n - i).min(6);
         for len in (1..=max_len).rev() {
-            let sub = &input[i..i + len];
-            if !sub.bytes().all(|b| b.is_ascii_lowercase()) {
+            if !bytes[i..i + len].iter().all(|b| b.is_ascii_lowercase()) {
                 continue;
             }
+            let sub = &input[i..i + len];
 
             if len == 2 && shuangpin != ShuangpinScheme::None {
                 if let Some(decoded) = shuangpin.decode_pair(sub) {
@@ -456,12 +711,21 @@ pub fn extract_syllable_spans(
                         syllable: decoded.to_string(),
                         is_abbrev: false,
                         fuzzy_penalty: 0.0,
+                        origin: SpanOrigin::Exact,
                     });
                 }
             }
 
+            let sub_is_valid = is_valid_or_alias_syllable(sub);
             let expanded = fuzzy.expand_fuzzy(sub);
             for (syl, penalty) in expanded {
+                let origin = if penalty == 0.0 {
+                    SpanOrigin::Exact
+                } else if !sub_is_valid {
+                    SpanOrigin::OrderTypo
+                } else {
+                    SpanOrigin::PhoneticFuzzy
+                };
                 // 若存在元音尾与后继元音粘连（如 `xian` 切出 `xi` + `an` vs `xian`），由 DAG 自然保留两条路径
                 spans.push(SyllableSpan {
                     start: i,
@@ -469,6 +733,7 @@ pub fn extract_syllable_spans(
                     syllable: syl,
                     is_abbrev: false,
                     fuzzy_penalty: penalty,
+                    origin,
                 });
             }
 
@@ -480,9 +745,170 @@ pub fn extract_syllable_spans(
                     syllable: sub.to_string(),
                     is_abbrev: true,
                     fuzzy_penalty: 0.0,
+                    origin: SpanOrigin::Exact,
                 });
             }
         }
+    }
+
+    // Pass 2: QWERTY 邻键误触（原串非合法音节 -> 1 步邻键合法音节，如 `renfuomeishi` 的 `fuo -> duo`）。
+    // 严格通过边界可达性与非跨音节内部剪枝，避免在干净全拼上生成 `ian/uan/zho/gji/nqi/yim` 等跨界噪声边。
+    if fuzzy.typo_correction && n >= 3 {
+        let mut exact_multi: Vec<(usize, usize)> = Vec::new();
+        let mut exact_ends = vec![false; n + 1];
+        let mut exact_starts = vec![false; n + 1];
+        let mut interior_of_exact_multi = vec![false; n + 1];
+        exact_ends[0] = true;
+        exact_starts[n] = true;
+
+        for sp in &spans {
+            if sp.is_abbrev {
+                continue;
+            }
+            if sp.origin == SpanOrigin::Exact || sp.origin == SpanOrigin::OrderTypo {
+                exact_starts[sp.start] = true;
+                exact_ends[sp.end] = true;
+                if sp.origin == SpanOrigin::Exact && sp.end - sp.start >= 2 {
+                    exact_multi.push((sp.start, sp.end));
+                    for p in (sp.start + 1)..sp.end {
+                        interior_of_exact_multi[p] = true;
+                    }
+                }
+            }
+        }
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'\'' {
+                exact_starts[idx] = true;
+                exact_ends[idx + 1] = true;
+            }
+        }
+
+        // DP 检查整串能否完全由精确完整音节覆盖（区分含/不含孤立 1 字母元音 `a/e/o`）
+        let mut dp_all = vec![false; n + 1];
+        let mut dp_no1 = vec![false; n + 1];
+        dp_all[0] = true;
+        dp_no1[0] = true;
+        for pos in 0..n {
+            if bytes[pos] == b'\'' {
+                if dp_all[pos] {
+                    dp_all[pos + 1] = true;
+                }
+                if dp_no1[pos] {
+                    dp_no1[pos + 1] = true;
+                }
+                continue;
+            }
+            if !bytes[pos].is_ascii_lowercase() || (!dp_all[pos] && !dp_no1[pos]) {
+                continue;
+            }
+            let max_l = (n - pos).min(6);
+            for l in 1..=max_l {
+                if !bytes[pos..pos + l].iter().all(|b| b.is_ascii_lowercase()) {
+                    break;
+                }
+                let s = &input[pos..pos + l];
+                if is_valid_or_alias_syllable(s) {
+                    if dp_all[pos] {
+                        dp_all[pos + l] = true;
+                    }
+                    if l >= 2 && dp_no1[pos] {
+                        dp_no1[pos + l] = true;
+                    }
+                }
+            }
+        }
+        let clean_cover_all = dp_all[n];
+        let clean_cover_no1 = dp_no1[n];
+
+        let mut adj_spans: Vec<SyllableSpan> = Vec::new();
+        for i in 0..n {
+            if !bytes[i].is_ascii_lowercase() || !exact_ends[i] {
+                continue;
+            }
+            if clean_cover_no1 && interior_of_exact_multi[i] {
+                continue;
+            }
+            let min_len = if !clean_cover_all && n >= 4 { 2 } else { 3 };
+            let max_len = (n - i).min(6);
+            for len in (min_len..=max_len).rev() {
+                let j = i + len;
+                if !exact_starts[j] {
+                    continue;
+                }
+                if clean_cover_no1 && interior_of_exact_multi[j] {
+                    continue;
+                }
+                if !bytes[i..j].iter().all(|b| b.is_ascii_lowercase()) {
+                    continue;
+                }
+                let sub = &input[i..j];
+                // `zh`/`ch`/`sh` 是标准双字母声母（常见于混拼如 `shyuan`），绝不视作 2 字母邻键错拼（`zu`/`cu`/`su`）；
+                // 2 字母邻键错拼也不得切入已有精确多字母音节内部（如 `whao` 中偷切 `hao` 的 `h` 成 `wh -> wu`）
+                if len == 2
+                    && (matches!(sub, "zh" | "ch" | "sh")
+                        || interior_of_exact_multi[i]
+                        || interior_of_exact_multi[j])
+                {
+                    continue;
+                }
+                // 句尾未输完前缀保护：
+                // 1) `sub` 本身是合法音节的严格真前缀（如 `zho` 之于 `zhong`、`fe` 之于 `feng`、`dua` 之于 `duan`）；
+                // 2) 整串去掉末位辅音后已可完全由精确音节覆盖（`dp_all[n - 1]`），且末位是合法声母
+                //    （如 `shizhongxin` + `y`、`yiji` + `w`）：用户刚敲下下一音节首字母，绝不把末段拆成邻键错拼（如 `xiny->xing` 或 `ny->nu`）
+                if j == n {
+                    if is_strict_syllable_prefix(sub) {
+                        continue;
+                    }
+                    if !clean_cover_all && dp_all[n - 1] && is_pinyin_initial_consonant(bytes[n - 1]) {
+                        continue;
+                    }
+                    if len >= 3
+                        && is_valid_or_alias_syllable(&sub[..len - 1])
+                        && is_pinyin_initial_consonant(sub.as_bytes()[len - 1])
+                    {
+                        continue;
+                    }
+                }
+                // 若该非法子串已由顺序手误/语音模糊覆盖（如 `suang -> shuang`、`ign -> ing`、`jv -> ju`），
+                // 不再叠加邻键猜测干扰其主纠错路径
+                if spans.iter().any(|s| {
+                    !s.is_abbrev
+                        && s.start == i
+                        && s.end == j
+                        && matches!(s.origin, SpanOrigin::OrderTypo | SpanOrigin::PhoneticFuzzy)
+                }) {
+                    continue;
+                }
+                let candidates = lookup_adjacent_invalid(sub);
+                if candidates.is_empty() {
+                    continue;
+                }
+                // Filter 1: 不得被已有精确多字母音节严格包含（如 `xian` 内的 `ian`、`zhong` 内的 `zho`）
+                if exact_multi
+                    .iter()
+                    .any(|&(es, ee)| es <= i && j <= ee && (es < i || j < ee))
+                {
+                    continue;
+                }
+                for &(target_syl, penalty) in candidates {
+                    // 跳过已由 OrderTypo 覆盖的同一目标音节，保留更低代价
+                    if spans.iter().any(|s| {
+                        !s.is_abbrev && s.start == i && s.end == j && s.syllable == target_syl
+                    }) {
+                        continue;
+                    }
+                    adj_spans.push(SyllableSpan {
+                        start: i,
+                        end: j,
+                        syllable: target_syl.to_string(),
+                        is_abbrev: false,
+                        fuzzy_penalty: penalty,
+                        origin: SpanOrigin::AdjacentInvalid,
+                    });
+                }
+            }
+        }
+        spans.extend(adj_spans);
     }
 
     spans
@@ -509,5 +935,52 @@ mod tests {
         assert!(det.english_cluster_score("python") >= 3.0);
         assert!(det.english_cluster_score("typescript") >= 4.0);
         assert_eq!(det.english_cluster_score("nihao"), 0.0);
+    }
+
+    #[test]
+    fn test_qwerty_adjacent_key_model_and_prefix_guard() {
+        // 物理邻键层级与对称性
+        assert_eq!(qwerty_neighbor_tier(b'd', b'f'), Some(0));
+        assert_eq!(qwerty_neighbor_tier(b'f', b'd'), Some(0));
+        assert_eq!(qwerty_neighbor_tier(b'r', b'f'), Some(1));
+        assert_eq!(qwerty_neighbor_tier(b'f', b'r'), Some(1));
+        assert_eq!(qwerty_neighbor_tier(b'a', b'p'), None);
+        assert!(is_adjacent_key_match("fuo", "duo"));
+        assert!(is_adjacent_key_match("fou", "dou"));
+        assert!(!is_adjacent_key_match("fua", "duo"));
+
+        // O(1) 查表：非法音节 -> 邻键合法音节，同行优先于上下排
+        let fuo = lookup_adjacent_invalid("fuo");
+        assert!(fuo.iter().any(|&(s, _)| s == "duo"), "fuo should map to duo: {fuo:?}");
+        assert!(lookup_adjacent_valid_horizontal("fou").contains(&"dou"));
+        assert!(lookup_adjacent_valid_horizontal("huan").contains(&"guan"));
+
+        // 句尾未输完前缀保护：zho（zhong 前缀）、xiny（xin + y）不触发邻键猜测
+        let fuzzy = FuzzyPinyinConfig::default();
+        let tail_zho = extract_syllable_spans("zhongguozho", &fuzzy, ShuangpinScheme::None);
+        assert!(
+            !tail_zho.iter().any(|s| s.origin == SpanOrigin::AdjacentInvalid && s.end == 11),
+            "句尾合法音节真前缀 zho 不应被邻键误改: {tail_zho:?}"
+        );
+        let tail_xiny = extract_syllable_spans("shizhongxiny", &fuzzy, ShuangpinScheme::None);
+        assert!(
+            !tail_xiny.iter().any(|s| s.origin == SpanOrigin::AdjacentInvalid && s.end == 12),
+            "句尾「完整音节+新声母」xiny 不应被邻键误改: {tail_xiny:?}"
+        );
+
+        // renfuomeishi 必须切出 fuo -> duo 的 AdjacentInvalid 边；关闭 typo_correction 时不产生
+        let rf = extract_syllable_spans("renfuomeishi", &fuzzy, ShuangpinScheme::None);
+        assert!(
+            rf.iter().any(|s| s.start == 3 && s.end == 6 && s.syllable == "duo" && s.origin == SpanOrigin::AdjacentInvalid),
+            "renfuomeishi should extract fuo->duo span: {rf:?}"
+        );
+        let mut no_typo = fuzzy.clone();
+        no_typo.typo_correction = false;
+        let rf_off = extract_syllable_spans("renfuomeishi", &no_typo, ShuangpinScheme::None);
+        assert!(!rf_off.iter().any(|s| s.origin == SpanOrigin::AdjacentInvalid));
+
+        // 多字节 UTF-8 混合串绝不 panic
+        let mixed = extract_syllable_spans("a人b中renfuo", &fuzzy, ShuangpinScheme::None);
+        assert!(mixed.iter().any(|s| s.syllable == "ren"));
     }
 }

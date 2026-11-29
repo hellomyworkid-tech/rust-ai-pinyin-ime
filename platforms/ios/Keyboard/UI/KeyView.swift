@@ -84,6 +84,17 @@ final class KeyView: UIView {
         didSet { if isPressed != oldValue { updateColors() } }
     }
 
+    /// 长按空格进入光标触控板模式时隐去键帽字面（对齐原生 iOS 触控板视觉反馈），独立于 isHidden 避免刷新配置时恢复显示
+    var isTrackpadDimmed = false {
+        didSet {
+            guard isTrackpadDimmed != oldValue else { return }
+            let alpha: CGFloat = isTrackpadDimmed ? 0 : 1
+            subLabel.alpha = alpha
+            label.alpha = alpha
+            icon.alpha = alpha
+        }
+    }
+
     override init(frame: CGRect) {
         super.init(frame: frame)
         isUserInteractionEnabled = false

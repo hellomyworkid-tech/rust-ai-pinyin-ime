@@ -3339,7 +3339,10 @@ fn find_k_syllable_cuts(
         let fuzzy = crate::pinyin::FuzzyPinyinConfig::default();
         for len in (2..=max_len).rev() {
             let piece = &clean[..len];
-            if !crate::pinyin::is_valid_syllable(piece) && !fuzzy.expand_fuzzy(piece).is_empty() {
+            if !crate::pinyin::is_valid_syllable(piece)
+                && (!fuzzy.expand_fuzzy(piece).is_empty()
+                    || !crate::pinyin::lookup_adjacent_invalid(piece).is_empty())
+            {
                 out_cuts.push(lead_apos + len);
                 if find_k_syllable_cuts(&clean[len..], k - 1, true, out_cuts) {
                     return true;
@@ -3460,7 +3463,9 @@ fn split_edge_into_syllables(input: &str, edge: &LatticeEdge) -> Vec<SegmentSpan
                 let mut found = false;
                 for try_len in (2..=max_try).rev() {
                     let piece = &rem[..try_len];
-                    if fuzzy.expand_fuzzy(piece).iter().any(|(s, _)| s == syl) {
+                    if fuzzy.expand_fuzzy(piece).iter().any(|(s, _)| s == syl)
+                        || crate::pinyin::is_adjacent_key_match(piece, syl)
+                    {
                         matched_len = try_len;
                         found = true;
                         break;
@@ -3537,7 +3542,10 @@ fn align_edge_syllables(
     ) -> u8 {
         if piece == target {
             3
-        } else if piece.len() >= 2 && fuzzy.expand_fuzzy(piece).iter().any(|(s, _)| s == target) {
+        } else if piece.len() >= 2
+            && (fuzzy.expand_fuzzy(piece).iter().any(|(s, _)| s == target)
+                || crate::pinyin::is_adjacent_key_match(piece, target))
+        {
             2
         } else if !piece.is_empty() && target.starts_with(piece) {
             1

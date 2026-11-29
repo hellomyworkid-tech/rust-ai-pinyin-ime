@@ -547,6 +547,20 @@ final class RustEngineTests: XCTestCase {
             ("qingyigejia", "请一个假"),
             ("xiuliangtianjia", "休两天假"),
             ("shuiyigejiao", "睡一个觉"),
+            // QWERTY 邻键纠错（d/f、a/s、e/r、i/o、g/h 等误触捞回 + 零误伤保护）
+            ("renfuomeishi", "人多没事"),
+            ("fiannao", "电脑"),
+            ("nihso", "你好"),
+            ("xirxie", "谢谢"),
+            ("zhingguo", "中国"),
+            ("weishrnme", "为什么"),
+            ("womenfoushizhongguoren", "我们都是中国人"),
+            ("meihuanxi", "没关系"),
+            ("zhonghuo", "中火"),
+            ("woxiguan", "我习惯"),
+            ("gsdiannaohaogui", "公司电脑好贵"),
+            ("ksdiannaohaogui", "开始电脑好贵"),
+            ("womenhsqu", "我们很少去"),
         ] {
             XCTAssertEqual(type(py).visibleCandidates.first?.text, expected, py)
             engine.reset()
@@ -558,6 +572,56 @@ final class RustEngineTests: XCTestCase {
         XCTAssertFalse(haoshen.composedFullSentence.hasPrefix("毫升"), haoshen.composedFullSentence)
         XCTAssertTrue(haoshen.visibleCandidates.contains { $0.text == "豪绅" })
         engine.reset()
+    }
+
+    /// 端到端集成测试：真实 Rust 引擎 + InputController 验证 `localhost:8080` 智能半角与组合态触控板移动拼音光标
+    func testSmartPunctuationAndTrackpadCursorWithRealRustEngine() {
+        let output = RecordingTextOutput()
+        let controller = InputController(makeEngine: { [engine = self.engine!] in engine })
+        controller.output = output
+
+        // 1) 中文模式下敲 localhost 后直接按冒号与 8080 → 自动输出半角 localhost:8080
+        for ch in "localhost" { controller.typeLetter(ch) }
+        controller.typeSymbol(":")
+        for d in "8080" { controller.typeSymbol(String(d)) }
+        XCTAssertEqual(output.hostText, "localhost:8080")
+
+        // 2) 中文模式下敲 12:00 与 3.14
+        output.hostText = "时间"
+        controller.hostTextDidChange()
+        for s in ["1", "2", ":", "0", "0", ",", "3", ".", "1", "4"] {
+            controller.typeSymbol(s)
+        }
+        XCTAssertEqual(output.hostText, "时间12:00，3.14")
+
+        // 3) 组合态长按空格拖动：向左移动定位到音节，撞到首尾边界后返回 false 不再重复刷新
+        for ch in "nihao" { controller.typeLetter(ch) }
+        XCTAssertTrue(controller.isComposing)
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: -1))
+        XCTAssertEqual(controller.view.activeSyllableIndex, 1)
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: -1))
+        XCTAssertEqual(controller.view.activeSyllableIndex, 0)
+        XCTAssertFalse(controller.moveCursor(byCharacterOffset: -3), "已在首音节时继续左滑应停止并返回 false")
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: 2))
+        XCTAssertNil(controller.view.activeSyllableIndex)
+        XCTAssertFalse(controller.moveCursor(byCharacterOffset: 2), "已在句尾时继续右滑应停止并返回 false")
+        controller.resetComposition()
+
+        // 4) 触屏点选音节原处改写后直接长按空格左右滑动：不会跳过紧邻音节，也不会原地卡在刚改写的音节上
+        for ch in "zaojiazaoshang" { controller.typeLetter(ch) }
+        controller.tapSyllable(at: 0)
+        for ch in "zai" { controller.typeLetter(ch) }
+        XCTAssertEqual(controller.view.editedByteRange, IMEByteRange(start: 0, end: 3))
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: 1))
+        XCTAssertEqual(controller.view.activeSyllableIndex, 1, "改写首音节后右滑一步应聚焦第 2 个音节 jia")
+        XCTAssertNil(controller.view.editedByteRange)
+
+        for ch in "jiao" { controller.typeLetter(ch) }
+        XCTAssertEqual(controller.view.editedByteRange, IMEByteRange(start: 3, end: 7))
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: -1))
+        XCTAssertEqual(controller.view.activeSyllableIndex, 0, "改写第 2 音节后左滑一步应退到首音节 zai")
+        XCTAssertNil(controller.view.editedByteRange)
+        controller.resetComposition()
     }
 
     /// 一次按键（解码 + JSON + Swift 解码）的耗时。打一句 19 个字母的话再取消，算每键平均

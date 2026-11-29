@@ -3,7 +3,10 @@
 //! 将中文多字词、单字、简拼、词典规范大小写英文词、以及大写/音系违规触发的原样英文片段
 //! 统一建模在同一张有向无环图（DAG）中，实现零 Shift 键的丝滑中英混输。
 
-use crate::pinyin::{extract_syllable_spans, FuzzyPinyinConfig, PhonotacticDetector, ShuangpinScheme, SyllableSpan};
+use crate::pinyin::{
+    extract_syllable_spans, lookup_adjacent_valid_horizontal, FuzzyPinyinConfig,
+    PhonotacticDetector, ShuangpinScheme, SpanOrigin, SyllableSpan,
+};
 use ime_lexicon::{CompiledLexicon, DomainTag};
 use serde::{Deserialize, Serialize};
 
@@ -74,23 +77,97 @@ impl BilingualLattice {
             };
         }
 
-        // 1. 提取所有合法的全拼/模糊音/双拼/单字母简拼音节步
+        // 1. 提取所有合法的全拼/模糊音/顺序手误/QWERTY 邻键纠错/双拼/单字母简拼音节步
+        let lower_input = input.to_ascii_lowercase();
+        let whole_input_is_english = crate::supplement::has_english_entry(lexicon, &lower_input);
+        // 标记中英混输中明确嵌入的英文词区间（如 `chadaoyeyingchains` 中的 `chains`、`wozaiyongrustxieapi` 中的 `rust`）：
+        // 要求词长 ≥ 4、起止均落在合理音节边界且含强英语音系特征（`english_cluster_score > 0`），
+        // 避免 `fiannao`/`zhingguo`/`zhonhguo` 内部偶发的短英文片段（如 `ian`/`ing`/`hon`/`anna`）误杀邻键纠错
+        let detector_for_adj = PhonotacticDetector::global();
+        let mut in_embedded_english = vec![false; n];
+        let lower_bytes = lower_input.as_bytes();
+        if !whole_input_is_english && n >= 4 {
+            for s in 0..n {
+                if !lower_bytes[s].is_ascii_lowercase() {
+                    continue;
+                }
+                let left_ok = s == 0
+                    || (2..=6.min(s)).any(|l| {
+                        lower_bytes[s - l..s].iter().all(|b| b.is_ascii_lowercase())
+                            && lower_input
+                                .get(s - l..s)
+                                .is_some_and(crate::pinyin::is_valid_or_alias_syllable)
+                    });
+                if !left_ok {
+                    continue;
+                }
+                let Some(rem_lower) = lower_input.get(s..) else {
+                    continue;
+                };
+                for (matched_len, _) in lexicon.english_trie().common_prefix_search(rem_lower) {
+                    if matched_len >= 4 {
+                        let e = s + matched_len;
+                        let right_ok = e == n
+                            || (2..=6.min(n - e)).any(|l| {
+                                lower_bytes[e..e + l].iter().all(|b| b.is_ascii_lowercase())
+                                    && lower_input
+                                        .get(e..e + l)
+                                        .is_some_and(crate::pinyin::is_valid_or_alias_syllable)
+                            });
+                        let Some(slice) = lower_input.get(s..e) else {
+                            continue;
+                        };
+                        if right_ok
+                            && (detector_for_adj.english_cluster_score(slice) > 0.0
+                                || !crate::pinyin::can_segment_as_clean_full_syllables(slice))
+                        {
+                            for p in s..e {
+                                in_embedded_english[p] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let spans = extract_syllable_spans(input, fuzzy, shuangpin);
         let mut spans_at: Vec<Vec<&SyllableSpan>> = vec![Vec::new(); n + 1];
         for sp in &spans {
-            if !sp.is_abbrev {
-                spans_at[sp.start].push(sp);
+            if sp.is_abbrev {
+                continue;
             }
+            if sp.origin == SpanOrigin::AdjacentInvalid
+                && (whole_input_is_english
+                    || crate::supplement::has_english_entry(lexicon, &lower_input[sp.start..sp.end])
+                    || in_embedded_english[sp.start..sp.end].iter().any(|&v| v))
+            {
+                continue;
+            }
+            spans_at[sp.start].push(sp);
         }
-        // 精确音节永远先于模糊纠错音节遍历（稳定排序保留各自内部由长到短的顺序），
+        // 精确音节永远先于顺序手误/模糊音/邻键纠错音节遍历（稳定排序保留各自内部由长到短的顺序），
         // 确保 `collect_chinese_edges` 判断 `has_common_exact_word_at_origin` 时同起点的精确多字词均已入列
         for bucket in &mut spans_at {
-            bucket.sort_by_key(|sp| sp.fuzzy_penalty > 0.0);
+            bucket.sort_by_key(|sp| match sp.origin {
+                SpanOrigin::Exact => 0u8,
+                SpanOrigin::OrderTypo => 1u8,
+                SpanOrigin::PhoneticFuzzy => 2u8,
+                SpanOrigin::AdjacentInvalid => 3u8,
+            });
         }
+        // 区分「基础合法/模糊/顺序纠错音节」与「QWERTY 非法邻键猜测音节」：
+        // 简拼与首声母混拼准入判定（`full_coverable`、`abbrev_ok_at`、`no_full_syl_at_start`）只看基础音节，
+        // 杜绝 `hsdiannaohaogui` / `womenhsqu` 中的 `hs -> he/ha` 邻键边误阻断 `还是` / `公司` / `开始` 等正常双字母简拼！
+        let has_base_syl_at: Vec<bool> = (0..=n)
+            .map(|pos| {
+                spans_at[pos]
+                    .iter()
+                    .any(|sp| sp.origin != SpanOrigin::AdjacentInvalid)
+            })
+            .collect();
 
         // 2. 基于 Trie 节点增量游走的零拷贝 DFS：枚举从位置 i 出发的 1~6 个连续中文音节路径，无前缀时立即剪枝
-        let lower_input = input.to_ascii_lowercase();
-        let full_coverable = can_cover_with_full_pinyin(&lower_input, &spans_at, None, lexicon);
+        let full_coverable =
+            can_cover_with_full_pinyin(&lower_input, &spans_at, None, lexicon, false);
         let mut interior_of_full_syl = vec![false; n + 1];
         for bucket in &spans_at {
             for sp in bucket {
@@ -102,10 +179,13 @@ impl BilingualLattice {
             }
         }
         let abbrev_ok_at: Vec<bool> = (0..=n)
-            .map(|pos| !full_coverable && spans_at[pos].is_empty() && !interior_of_full_syl[pos])
+            .map(|pos| !full_coverable && !has_base_syl_at[pos] && !interior_of_full_syl[pos])
             .collect();
 
         for start_pos in 0..n {
+            if !input.is_char_boundary(start_pos) {
+                continue;
+            }
             if !spans_at[start_pos].is_empty() {
                 collect_chinese_edges(
                     start_pos,
@@ -114,6 +194,12 @@ impl BilingualLattice {
                     0,
                     0.0,
                     0,
+                    false,
+                    false,
+                    false,
+                    false,
+                    fuzzy.typo_correction && !whole_input_is_english,
+                    &in_embedded_english,
                     input,
                     &spans_at,
                     lexicon,
@@ -131,48 +217,51 @@ impl BilingualLattice {
                     &spans_at,
                     &mut edges_from[start_pos],
                 );
-            } else if start_pos == 0
-                && (2..=6).contains(&n)
-                && !spans_at[1].is_empty()
-                && input.as_bytes()[0].is_ascii_lowercase()
-            {
-                // 2.1 首音节声母简拼 + 后继全拼音节（短串混拼，如 `zme` -> 怎么、`sme` -> 什么、`wmen` -> 我们、`dfang` -> 地方）
-                let first_c = &input[0..1];
-                let sep_nodes = collect_first_initial_sep_nodes(lexicon, 0, first_c);
-                for sep_node in sep_nodes {
-                    collect_chinese_edges_from_sep(
-                        0,
-                        1,
-                        sep_node,
-                        1,
-                        1.35,
-                        input,
-                        &spans_at,
-                        lexicon,
-                        &mut edges_from[0],
-                    );
-                }
-            } else if abbrev_ok_at[start_pos]
-                && start_pos + 1 < n
-                && input.as_bytes()[start_pos].is_ascii_lowercase()
-                && !spans_at[start_pos + 1].is_empty()
-                && !crate::supplement::has_english_prefix(lexicon, &lower_input[start_pos..])
-            {
-                // 2.1b 长句非全拼可覆盖串中，在非音节内部且无全拼起头处允许孤立声母 + 后继全拼混拼
-                let first_c = &input[start_pos..start_pos + 1];
-                let sep_nodes = collect_first_initial_sep_nodes(lexicon, 0, first_c);
-                for sep_node in sep_nodes {
-                    collect_chinese_edges_from_sep(
-                        start_pos,
-                        start_pos + 1,
-                        sep_node,
-                        1,
-                        2.4,
-                        input,
-                        &spans_at,
-                        lexicon,
-                        &mut edges_from[start_pos],
-                    );
+            }
+            if !has_base_syl_at[start_pos] {
+                if start_pos == 0
+                    && (2..=6).contains(&n)
+                    && has_base_syl_at[1]
+                    && input.as_bytes()[0].is_ascii_lowercase()
+                {
+                    // 2.1 首音节声母简拼 + 后继全拼音节（短串混拼，如 `zme` -> 怎么、`sme` -> 什么、`wmen` -> 我们、`dfang` -> 地方）
+                    let first_c = &input[0..1];
+                    let sep_nodes = collect_first_initial_sep_nodes(lexicon, 0, first_c);
+                    for sep_node in sep_nodes {
+                        collect_chinese_edges_from_sep(
+                            0,
+                            1,
+                            sep_node,
+                            1,
+                            1.35,
+                            input,
+                            &spans_at,
+                            lexicon,
+                            &mut edges_from[0],
+                        );
+                    }
+                } else if abbrev_ok_at[start_pos]
+                    && start_pos + 1 < n
+                    && input.as_bytes()[start_pos].is_ascii_lowercase()
+                    && has_base_syl_at[start_pos + 1]
+                    && !crate::supplement::has_english_prefix(lexicon, &lower_input[start_pos..])
+                {
+                    // 2.1b 长句非全拼可覆盖串中，在非音节内部且无基础全拼起头处允许孤立声母 + 后继全拼混拼
+                    let first_c = &input[start_pos..start_pos + 1];
+                    let sep_nodes = collect_first_initial_sep_nodes(lexicon, 0, first_c);
+                    for sep_node in sep_nodes {
+                        collect_chinese_edges_from_sep(
+                            start_pos,
+                            start_pos + 1,
+                            sep_node,
+                            1,
+                            2.4,
+                            input,
+                            &spans_at,
+                            lexicon,
+                            &mut edges_from[start_pos],
+                        );
+                    }
                 }
             }
         }
@@ -187,11 +276,13 @@ impl BilingualLattice {
 
         // 3. 扫描首字母简拼前缀树 (`abbrev_trie`)，支持如 `jsj` -> `计算机`, `wzj` -> `为自己 / 我在... / 我...`
         for start_pos in 0..n {
-            let suffix = &input[start_pos..];
+            let Some(suffix) = input.get(start_pos..) else {
+                continue;
+            };
             if !suffix.as_bytes()[0].is_ascii_lowercase() {
                 continue;
             }
-            let no_full_syl_at_start = spans_at[start_pos].is_empty();
+            let no_full_syl_at_start = !has_base_syl_at[start_pos];
             for (matched_len, entry_ids) in lexicon.abbrev_trie().common_prefix_search(suffix) {
                 let end_pos = start_pos + matched_len;
                 let span_str = &input[start_pos..end_pos];
@@ -375,8 +466,11 @@ impl BilingualLattice {
         let detector = PhonotacticDetector::global();
 
         for start_pos in 0..n {
-            let lower_suffix = &lower_input[start_pos..];
-            let orig_suffix = &input[start_pos..];
+            let (Some(lower_suffix), Some(orig_suffix)) =
+                (lower_input.get(start_pos..), input.get(start_pos..))
+            else {
+                continue;
+            };
             if !orig_suffix.as_bytes()[0].is_ascii_alphabetic() {
                 continue;
             }
@@ -597,8 +691,8 @@ impl BilingualLattice {
                 .bytes()
                 .any(|b| matches!(b, b'a' | b'e' | b'i' | b'o' | b'u' | b'v'))
             && !edges_from[0].iter().any(|e| e.end == n)
-            && !can_cover_with_full_pinyin(&lower_input, &spans_at, Some(&edges_from), lexicon)
-            && !min_abbrev_letters_to_cover(&spans_at, &edges_from, n)
+            && !can_cover_with_full_pinyin(&lower_input, &spans_at, Some(&edges_from), lexicon, true)
+            && !min_abbrev_letters_to_cover(&has_base_syl_at, &spans_at, &edges_from, n)
                 .is_some_and(|k| 2 * k <= n)
             && (matches!(lower_input.as_bytes()[0], b'i' | b'u' | b'v')
                 || detector.english_cluster_score(&lower_input) >= 2.0
@@ -622,6 +716,9 @@ impl BilingualLattice {
 
         // 5. 大写字母引导的驼峰/原样英文 Token 或未知字符兜底边
         for start_pos in 0..n {
+            if !input.is_char_boundary(start_pos) {
+                continue;
+            }
             let bytes = input.as_bytes();
             if bytes[start_pos] == b'\'' {
                 // 显式分词符单步跳过
@@ -694,6 +791,12 @@ fn collect_chinese_edges<'a>(
     depth: usize,
     accum_fuzzy: f32,
     fuzzy_syl_count: u8,
+    adj_invalid_used: bool,
+    adj_valid_used: bool,
+    adj_consonant_attached: bool,
+    adj_len2_used: bool,
+    typo_correction: bool,
+    in_embedded_english: &[bool],
     input: &str,
     spans_at: &[Vec<&'a SyllableSpan>],
     lexicon: &CompiledLexicon,
@@ -726,125 +829,315 @@ fn collect_chinese_edges<'a>(
     let syl_count = depth + 1;
     let n = input.len();
     let is_short_single_input = n <= 4;
-    // 长句 (>12 字母) 中单个词最多允许 1 处模糊音/纠错；短词最多允许 2 处
-    let max_fuzzy_for_input = if n > 12 { 1.7 } else { 3.3 };
+    // 长句 (>12 字母) 中单个词最多允许 1 处模糊音/邻键纠错；短词最多允许 2 处（单次邻键纠错每词最多 1 处）
+    let max_fuzzy_syls: u8 = if n > 12 { 1 } else { 2 };
+    let max_fuzzy_for_input: f32 = if adj_valid_used {
+        6.0
+    } else if n > 12 {
+        2.4
+    } else {
+        3.6
+    };
+    /// 同行邻键误触导致“恰好敲成另一合法音节”（如 `fou->dou`、`huan->guan`）的高频词基础惩罚：
+    /// 只捞回核心极高频词（2 字词 `cost < 8.4` 如「都是」，3+ 字词 `cost < 9.0` 如「没关系」）且要求 >200x 频次差，绝不误伤正常短语
+    const ADJ_VALID_PENALTY: f32 = 5.4;
+    /// 若同一 `[origin_start..end]` 区间已有精确多字词（如 `huangzhou`「黄州」、`zhuhuan`「朱鹮」、`zhonghuo`「中火」、`xiguan`「习惯」），
+    /// 施加额外保护惩罚，确保原样精确词稳居首位
+    const ADJ_VALID_EXACT_PROTECT: f32 = 4.0;
+    /// 原串非合法音节邻键纠错（如 `duzie` 中的 `zie->xie` 产出「读写」）若与同区间已存在的精确词（`du'zi'e`「肚子饿」、`zi'ang`「子昂」）重合，
+    /// 施加保护惩罚，确保用户明确敲出的精确词不被邻键误触边反超
+    const ADJ_INVALID_EXACT_PROTECT: f32 = 3.5;
 
     for &sp in &spans_at[effective_pos] {
-        let new_fuzzy = accum_fuzzy + sp.fuzzy_penalty;
-        if new_fuzzy > max_fuzzy_for_input {
+        // 已使用「合法音节 -> 邻键合法音节」纠错的词条，后续音节只允许精确匹配，防止组合爆炸与多重失真
+        if adj_valid_used && sp.origin != SpanOrigin::Exact {
             continue;
         }
+        let is_adj_invalid = sp.origin == SpanOrigin::AdjacentInvalid;
+        if is_adj_invalid && adj_invalid_used {
+            continue;
+        }
+        let new_fuzzy = accum_fuzzy + sp.fuzzy_penalty;
         let new_fuzzy_syls = fuzzy_syl_count + u8::from(sp.fuzzy_penalty > 0.0);
+        if new_fuzzy > max_fuzzy_for_input || new_fuzzy_syls > max_fuzzy_syls {
+            continue;
+        }
+        let new_adj_invalid = adj_invalid_used || is_adj_invalid;
+        let sp_raw = &input[sp.start..sp.end];
+        let sp_is_len2_adj = is_adj_invalid && sp_raw.len() == 2;
+        let new_adj_len2 = adj_len2_used || sp_is_len2_adj;
+        let sp_consonant_attached = is_adj_invalid
+            && sp_raw.len() >= 3
+            && ((crate::pinyin::is_valid_or_alias_syllable(&sp_raw[..sp_raw.len() - 1])
+                && crate::pinyin::is_pinyin_initial_consonant(sp_raw.as_bytes()[sp_raw.len() - 1]))
+                || (crate::pinyin::is_pinyin_initial_consonant(sp_raw.as_bytes()[0])
+                    && crate::pinyin::is_valid_or_alias_syllable(&sp_raw[1..])));
+        let new_adj_consonant_attached = adj_consonant_attached || sp_consonant_attached;
 
         // 在 Trie 上直接推进一个音节，若词库中根本不存在以该音节序列为前缀的词条，立即剪枝！
-        let Some(next_node) = lexicon.syllable_trie().advance_node(base_node, &sp.syllable) else {
-            continue;
-        };
-
-        let hit_ids = lexicon.syllable_trie().exact_entries(next_node);
-        let raw_span = &input[origin_start..sp.end];
-        let splits_single_syl =
-            syl_count >= 2 && crate::pinyin::is_unapostrophed_single_syllable(raw_span);
-        // 无隔音符强拆合法单音节惩罚（如 `jie -> ji'e 饥饿`、`yue -> yu'e 余额`、`tuan -> tu'an 图案`）：
-        // 适度回补词库构建期对双音节词预扣的长度加成，使高频单音节字（接/解…、越/月/约/乐、先/现、团）稳居前排，
-        // 同时让常用拆分词（饥饿、余额、西安、提案、企鹅）保留在靠后的合理位置而不被挤没；
-        // 用户显式输入 `ji'e`、`yu'e`、`xi'an` 时包含 `'`，`splits_single_syl` 为 false，零惩罚。
-        const SINGLE_SYLLABLE_SPLIT_PENALTY: f32 = 0.70;
-        if !hit_ids.is_empty() && !(splits_single_syl && new_fuzzy > 0.0) {
-            let take_limit = if syl_count == 1 {
-                if new_fuzzy > 0.0 {
-                    // 长句中绝不用模糊音单字去拼凑碎片；短输入时最多保留前 3 个高频模糊单字
-                    if n > 6 { 0 } else { 3 }
-                } else if n > 6 {
-                    // 句中音节保留前 8 个高频单字（覆盖「钱/区/饭/娃/账」等常用字），句首保留前 4 个供整句解码（首音节分步候选由解码器单独补齐）
-                    if origin_start > 0 { 8 } else { 4 }
+        if let Some(next_node) = lexicon.syllable_trie().advance_node(base_node, &sp.syllable) {
+            let hit_ids = lexicon.syllable_trie().exact_entries(next_node);
+            let raw_span = &input[origin_start..sp.end];
+            let splits_single_syl =
+                syl_count >= 2 && crate::pinyin::is_unapostrophed_single_syllable(raw_span);
+            // 无隔音符强拆合法单音节惩罚（如 `jie -> ji'e 饥饿`、`yue -> yu'e 余额`、`tuan -> tu'an 图案`）：
+            // 适度回补词库构建期对双音节词预扣的长度加成，使高频单音节字（接/解…、越/月/约/乐、先/现、团）稳居前排，
+            // 同时让常用拆分词（饥饿、余额、西安、提案、企鹅）保留在靠后的合理位置而不被挤没；
+            // 用户显式输入 `ji'e`、`yu'e`、`xi'an` 时包含 `'`，`splits_single_syl` 为 false，零惩罚。
+            const SINGLE_SYLLABLE_SPLIT_PENALTY: f32 = 0.70;
+            if !hit_ids.is_empty() && !(splits_single_syl && new_fuzzy > 0.0) {
+                let is_invalid_typo_single = syl_count == 1
+                    && matches!(sp.origin, SpanOrigin::AdjacentInvalid | SpanOrigin::OrderTypo);
+                // 长句中形如「完整音节 + 单辅音」（如点选删改中的 `ta'm`）或「单辅音 + 完整音节」（如改写首音节中的 `w'hao`）
+                // 的非法子串与正常单字母简拼/原位改写高度歧义：仅允许参与高频多字词匹配（如 `sgui -> shui'bu'zhao`、`xir -> xie'xie`），
+                // 不生成孤立单字纠错边，也不匹配生僻词（如 `tam'zai -> 瘫在`）去吞并相邻的单字母声母
+                let consonant_attached_adj_single =
+                    is_invalid_typo_single && sp_consonant_attached && n > 6;
+                // 2 字母非法邻键（如 `hs`、`gs`、`ks`、`lr`）与双字母简拼高度重合：
+                // 单字纠错仅允许出现在长串句尾虚词位（如 `chifanlr -> 吃饭了`），句首与句中绝不发孤立单字边去抢占「还是/公司/开始」简拼！
+                let blocked_len2_adj_single =
+                    is_invalid_typo_single && sp_is_len2_adj && !(sp.end == n && origin_start >= 4);
+                let take_limit = if syl_count == 1 {
+                    if adj_valid_used || consonant_attached_adj_single || blocked_len2_adj_single {
+                        0
+                    } else if is_invalid_typo_single {
+                        // 原串本身不是合法音节（如 `tamenfuomeishi` 的 `fuo->duo`、`jintianhso` 的 `hso->hao`、`chifanlr` 的 `lr->le`）：
+                        // 即使在长句中也保留前 3 个高频纠错单字，避免因单字无多字搭配而退化为碎片
+                        3
+                    } else if new_fuzzy > 0.0 {
+                        // 长句中绝不用模糊音单字去拼凑碎片；短输入时最多保留前 3 个高频模糊单字
+                        if n > 6 { 0 } else { 3 }
+                    } else if n > 6 {
+                        // 句中音节保留前 8 个高频单字（覆盖「钱/区/饭/娃/账」等常用字），句首保留前 4 个供整句解码（首音节分步候选由解码器单独补齐）
+                        if origin_start > 0 { 8 } else { 4 }
+                    } else {
+                        24
+                    }
+                } else if adj_valid_used {
+                    2
+                } else if new_fuzzy > 0.0 {
+                    if n > 8 { 2 } else { 4 }
+                } else if n > 8 {
+                    6
                 } else {
-                    24
-                }
-            } else if new_fuzzy > 0.0 {
-                if n > 8 { 2 } else { 4 }
-            } else if n > 8 {
-                6
-            } else {
-                12
-            };
-            // 多音节词条的纠错惩罚校准到 AIMELX03 百万词尺度（`cost < 13.8`，对应 `wt >= ~2500`，涵盖「趁现在」「豪绅」「公家」「分账」）：
-            // 当起始位置已存在精确多音节词条，或同一词累计了 2 次以上模糊音替换时，不给模糊音打折，杜绝「呈现再爱」「辞工甲方的」「骑缝章」反超精确输入
-            let has_common_exact_word_at_origin = new_fuzzy > 0.0
-                && out_edges
-                    .iter()
-                    .any(|e| !e.is_fuzzy && e.syllable_count >= 2 && e.base_cost < 13.6);
-            let effective_fuzzy = if syl_count >= 2 {
-                if new_fuzzy_syls >= 2 {
-                    new_fuzzy * 1.45
-                } else if has_common_exact_word_at_origin || new_fuzzy >= 3.0 {
-                    new_fuzzy * 1.15
+                    12
+                };
+                // 多音节词条的纠错惩罚校准到 AIMELX03 百万词尺度（`cost < 13.8`，对应 `wt >= ~2500`，涵盖「趁现在」「豪绅」「公家」「分账」）：
+                // 当起始位置已存在精确多音节词条，或同一词累计了 2 次以上模糊音替换时，不给模糊音打折，杜绝「呈现再爱」「辞工甲方的」「骑缝章」反超精确输入
+                let has_common_exact_word_at_origin = new_fuzzy > 0.0
+                    && out_edges
+                        .iter()
+                        .any(|e| !e.is_fuzzy && e.syllable_count >= 2 && e.base_cost < 13.6);
+                let has_common_exact_same_span = adj_valid_used
+                    && out_edges.iter().any(|e| {
+                        !e.is_fuzzy && e.end == sp.end && e.syllable_count >= 2
+                    });
+                let has_exact_same_span_for_adj_invalid = new_adj_invalid
+                    && out_edges.iter().any(|e| {
+                        !e.is_fuzzy && e.end == sp.end && e.syllable_count >= 2
+                    });
+                let effective_fuzzy = if adj_valid_used {
+                    ADJ_VALID_PENALTY
+                        + if has_common_exact_same_span {
+                            ADJ_VALID_EXACT_PROTECT
+                        } else {
+                            0.0
+                        }
+                } else if syl_count >= 2 {
+                    let base_eff = if new_fuzzy_syls >= 2 {
+                        new_fuzzy * 1.45
+                    } else if has_common_exact_word_at_origin || new_fuzzy >= 3.0 {
+                        new_fuzzy * 1.15
+                    } else {
+                        new_fuzzy * 0.75
+                    };
+                    base_eff
+                        + if has_exact_same_span_for_adj_invalid {
+                            ADJ_INVALID_EXACT_PROTECT
+                        } else {
+                            0.0
+                        }
+                } else if is_short_single_input {
+                    // 单音节短输入时提高模糊音单字惩罚（约需 36x 以上字频差），确保精确同音常用字（如 `si` 的「四/死/思/似/斯/司」）
+                    // 排在模糊纠错单字（如 `shi` 的「是」）之前，同时仍高于生僻字
+                    if is_invalid_typo_single {
+                        new_fuzzy
+                            + if has_exact_same_span_for_adj_invalid {
+                                ADJ_INVALID_EXACT_PROTECT
+                            } else {
+                                0.0
+                            }
+                    } else {
+                        new_fuzzy * 2.25
+                    }
                 } else {
-                    new_fuzzy * 0.75
-                }
-            } else if is_short_single_input {
-                // 单音节短输入时提高模糊音单字惩罚（约需 36x 以上字频差），确保精确同音常用字（如 `si` 的「四/死/思/似/斯/司」）
-                // 排在模糊纠错单字（如 `shi` 的「是」）之前，同时仍高于生僻字
-                new_fuzzy * 2.25
-            } else {
-                new_fuzzy
-            };
-            let split_penalty = if splits_single_syl {
-                SINGLE_SYLLABLE_SPLIT_PENALTY
-            } else {
-                0.0
-            };
+                    new_fuzzy
+                        + if has_exact_same_span_for_adj_invalid {
+                            ADJ_INVALID_EXACT_PROTECT
+                        } else {
+                            0.0
+                        }
+                };
+                let split_penalty = if splits_single_syl {
+                    SINGLE_SYLLABLE_SPLIT_PENALTY
+                } else {
+                    0.0
+                };
 
-            let scan_cap = hit_ids.len().min(24);
-            for (idx, id) in hit_ids.iter().take(scan_cap).enumerate() {
-                let entry = lexicon.entry(id);
-                if idx >= take_limit {
-                    // 封闭类语法单字（数词/常见度量衡单字，如 `qi` 的第 6 字「七」、`ling` 的第 7 字「零」、`jin` 的「斤」、`mu` 的「亩」）
-                    // 与双音节复合数词（如 `qishi` 的第 7 词「七十」）在长句中不因字频位次被提前剪枝
-                    let keep_closed = new_fuzzy == 0.0
-                        && ((syl_count == 1 && is_closed_numeral_or_measure_char(entry.text()))
-                            || (syl_count == 2 && is_closed_compound_numeral(entry.text())));
-                    if !keep_closed {
+                let scan_cap = hit_ids.len().min(24);
+                let len2_adj_single =
+                    syl_count == 1 && is_adj_invalid && (sp.end - sp.start) == 2;
+                let adj_valid_cost_cap = if syl_count >= 3 { 9.0 } else { 8.4 };
+                for (idx, id) in hit_ids.iter().take(scan_cap).enumerate() {
+                    let entry = lexicon.entry(id);
+                    if adj_valid_used && entry.cost() >= adj_valid_cost_cap {
                         continue;
                     }
-                }
-                let rare_fuzzy_extra =
-                    if has_common_exact_word_at_origin && syl_count >= 3 && entry.cost() >= 14.8 {
+                    if len2_adj_single && entry.cost() >= 7.5 {
+                        continue;
+                    }
+                    if new_adj_len2 && syl_count >= 2 && entry.cost() >= 11.0 {
+                        continue;
+                    }
+                    if new_adj_consonant_attached && n > 6 && entry.cost() >= 12.0 {
+                        continue;
+                    }
+                    if idx >= take_limit {
+                        // 封闭类语法单字（数词/常见度量衡单字，如 `qi` 的第 6 字「七」、`ling` 的第 7 字「零」、`jin` 的「斤」、`mu` 的「亩」）
+                        // 与双音节复合数词（如 `qishi` 的第 7 词「七十」）在长句中不因字频位次被提前剪枝
+                        let keep_closed = new_fuzzy == 0.0
+                            && ((syl_count == 1 && is_closed_numeral_or_measure_char(entry.text()))
+                                || (syl_count == 2 && is_closed_compound_numeral(entry.text())));
+                        if !keep_closed {
+                            continue;
+                        }
+                    }
+                    let rare_fuzzy_extra = if !adj_valid_used
+                        && has_common_exact_word_at_origin
+                        && syl_count >= 3
+                        && entry.cost() >= 14.8
+                    {
                         2.5
                     } else {
                         0.0
                     };
-                out_edges.push(LatticeEdge {
-                    start: origin_start,
-                    end: sp.end,
-                    text: entry.text().to_string(),
-                    code_key: entry.syllable_key().to_string(),
-                    kind: if syl_count >= 2 {
-                        EdgeKind::ChineseWord
-                    } else {
-                        EdgeKind::ChineseChar
-                    },
-                    base_cost: entry.cost() + effective_fuzzy + rare_fuzzy_extra + split_penalty,
-                    domain: entry.domain(),
-                    syllable_count: syl_count,
-                    is_fuzzy: new_fuzzy > 0.0,
-                    pronunciation_hint: None,
-                });
+                    out_edges.push(LatticeEdge {
+                        start: origin_start,
+                        end: sp.end,
+                        text: entry.text().to_string(),
+                        code_key: entry.syllable_key().to_string(),
+                        kind: if syl_count >= 2 {
+                            EdgeKind::ChineseWord
+                        } else {
+                            EdgeKind::ChineseChar
+                        },
+                        base_cost: entry.cost()
+                            + effective_fuzzy
+                            + rare_fuzzy_extra
+                            + split_penalty,
+                        domain: entry.domain(),
+                        syllable_count: syl_count,
+                        is_fuzzy: new_fuzzy > 0.0,
+                        pronunciation_hint: None,
+                    });
+                }
             }
+
+            collect_chinese_edges(
+                origin_start,
+                sp.end,
+                next_node,
+                syl_count,
+                new_fuzzy,
+                new_fuzzy_syls,
+                new_adj_invalid,
+                adj_valid_used,
+                new_adj_consonant_attached,
+                new_adj_len2,
+                typo_correction,
+                in_embedded_english,
+                input,
+                spans_at,
+                lexicon,
+                out_edges,
+            );
         }
 
-        collect_chinese_edges(
-            origin_start,
-            sp.end,
-            next_node,
-            syl_count,
-            new_fuzzy,
-            new_fuzzy_syls,
-            input,
-            spans_at,
-            lexicon,
-            out_edges,
-        );
+        // Class 2: 同行横向邻键误触恰好敲成另一合法音节（如 `womenfoushizhongguoren` 的 `fou->dou`、
+        // `meihuanxi` 的 `huan->guan`、`dianmao` 的 `mao->nao`）：
+        // 仅在 0 先前模糊步、串长 ≥ 6 且目标形成高频多字词（`syl_count >= 2`, `cost < 11.2`）时按需走 Trie 探测，
+        // 既避免在 spans_at 中引入组合爆炸，又对同区间已有常用精确词施加保护惩罚。
+        if typo_correction
+            && !adj_invalid_used
+            && !adj_valid_used
+            && accum_fuzzy == 0.0
+            && sp.origin == SpanOrigin::Exact
+            && (sp.end - sp.start) >= 2
+            && n >= 6
+            && !in_embedded_english
+                .get(sp.start..sp.end)
+                .is_some_and(|sl| sl.iter().any(|&v| v))
+        {
+            for &nb_syl in lookup_adjacent_valid_horizontal(&sp.syllable) {
+                let Some(nb_node) = lexicon.syllable_trie().advance_node(base_node, nb_syl) else {
+                    continue;
+                };
+                if syl_count >= 2 {
+                    let hit_ids = lexicon.syllable_trie().exact_entries(nb_node);
+                    let raw_span = &input[origin_start..sp.end];
+                    let splits_single_syl =
+                        crate::pinyin::is_unapostrophed_single_syllable(raw_span);
+                    if !hit_ids.is_empty() && !splits_single_syl {
+                        let has_common_exact_same_span = out_edges.iter().any(|e| {
+                            !e.is_fuzzy && e.end == sp.end && e.syllable_count >= 2
+                        });
+                        let pen = ADJ_VALID_PENALTY
+                            + if has_common_exact_same_span {
+                                ADJ_VALID_EXACT_PROTECT
+                            } else {
+                                0.0
+                            };
+                        let adj_valid_cost_cap = if syl_count >= 3 { 9.0 } else { 8.4 };
+                        for id in hit_ids.iter().take(2) {
+                            let entry = lexicon.entry(id);
+                            if entry.cost() >= adj_valid_cost_cap {
+                                continue;
+                            }
+                            out_edges.push(LatticeEdge {
+                                start: origin_start,
+                                end: sp.end,
+                                text: entry.text().to_string(),
+                                code_key: entry.syllable_key().to_string(),
+                                kind: EdgeKind::ChineseWord,
+                                base_cost: entry.cost() + pen,
+                                domain: entry.domain(),
+                                syllable_count: syl_count,
+                                is_fuzzy: true,
+                                pronunciation_hint: None,
+                            });
+                        }
+                    }
+                }
+                collect_chinese_edges(
+                    origin_start,
+                    sp.end,
+                    nb_node,
+                    syl_count,
+                    ADJ_VALID_PENALTY,
+                    1,
+                    false,
+                    true,
+                    false,
+                    false,
+                    typo_correction,
+                    in_embedded_english,
+                    input,
+                    spans_at,
+                    lexicon,
+                    out_edges,
+                );
+            }
+        }
     }
 
     // 多音节词末尾不完整音节/声母补全（如 `keyiyouhuadedif` 中的 `di` + `f` -> `地方`，`zenm` -> `怎么`，`weishenm` -> `为什么`，`zenmy` -> `怎么样`）
@@ -1113,6 +1406,12 @@ fn collect_chinese_edges_from_sep<'a>(
                 syl_count,
                 0.0,
                 0,
+                false,
+                false,
+                false,
+                false,
+                false,
+                &[],
                 input,
                 spans_at,
                 lexicon,
@@ -1461,6 +1760,7 @@ fn can_cover_with_full_pinyin(
     spans_at: &[Vec<&SyllableSpan>],
     edges_from: Option<&[Vec<LatticeEdge>]>,
     lexicon: &CompiledLexicon,
+    allow_adjacent_invalid: bool,
 ) -> bool {
     let n = lower_input.len();
     if n == 0 {
@@ -1473,7 +1773,10 @@ fn can_cover_with_full_pinyin(
             continue;
         }
         for sp in &spans_at[pos] {
-            if !sp.is_abbrev && sp.end <= n {
+            if !sp.is_abbrev
+                && (allow_adjacent_invalid || sp.origin != SpanOrigin::AdjacentInvalid)
+                && sp.end <= n
+            {
                 reachable[sp.end] = true;
             }
         }
@@ -1493,7 +1796,9 @@ fn can_cover_with_full_pinyin(
         if !reachable[pos] {
             continue;
         }
-        let tail = &lower_input[pos..n];
+        let Some(tail) = lower_input.get(pos..n) else {
+            continue;
+        };
         if tail.len() <= 4
             && tail.bytes().all(|b| b.is_ascii_lowercase())
             && lexicon.syllable_trie().advance_node(0, tail).is_some()
@@ -1507,6 +1812,7 @@ fn can_cover_with_full_pinyin(
 /// 计算使用「全拼音节（0 代价）+ 简拼词 / 孤立声母单字 / 首声母混拼词」覆盖 `[0..n]` 所需的最少简拼字母数；
 /// 若无法覆盖则返回 `None`。用于判断 `xzdiannaohaogui` 这类简拼+全拼混输句不应退化为 `EnglishRaw`。
 fn min_abbrev_letters_to_cover(
+    has_base_syl_at: &[bool],
     spans_at: &[Vec<&SyllableSpan>],
     edges_from: &[Vec<LatticeEdge>],
     n: usize,
@@ -1522,7 +1828,7 @@ fn min_abbrev_letters_to_cover(
             continue;
         }
         for sp in &spans_at[pos] {
-            if !sp.is_abbrev && sp.end <= n {
+            if !sp.is_abbrev && sp.origin != SpanOrigin::AdjacentInvalid && sp.end <= n {
                 dp[sp.end] = dp[sp.end].min(cur);
             }
         }
@@ -1532,8 +1838,8 @@ fn min_abbrev_letters_to_cover(
             }
             let step_cost = match edge.kind {
                 EdgeKind::AbbrevPinyin if edge.syllable_count >= 2 => Some(edge.end - pos),
-                EdgeKind::ChineseChar if edge.end == pos + 1 && spans_at[pos].is_empty() => Some(1),
-                EdgeKind::ChineseWord if spans_at[pos].is_empty() => Some(1),
+                EdgeKind::ChineseChar if edge.end == pos + 1 && !has_base_syl_at[pos] => Some(1),
+                EdgeKind::ChineseWord if !has_base_syl_at[pos] => Some(1),
                 _ => None,
             };
             if let Some(c) = step_cost {

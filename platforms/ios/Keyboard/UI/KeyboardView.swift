@@ -5,10 +5,19 @@ protocol KeyboardViewDelegate: AnyObject {
     func keyboardView(_ keyboardView: KeyboardView, didTrigger action: KeyAction)
     /// 有键被按下（用于按键音、触感）
     func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView)
+    /// 长按空格进入 / 退出触控板光标控制模式
+    func keyboardView(_ keyboardView: KeyboardView, didChangeTrackpadActive active: Bool)
+    /// 触控板滑动产生的光标步进（负值向左，正值向右）
+    func keyboardView(_ keyboardView: KeyboardView, didMoveCursorBy offset: Int)
+}
+
+extension KeyboardViewDelegate {
+    func keyboardView(_ keyboardView: KeyboardView, didChangeTrackpadActive active: Bool) {}
+    func keyboardView(_ keyboardView: KeyboardView, didMoveCursorBy offset: Int) {}
 }
 
 /// 按键区。所有键是一组复用的 KeyView，排布由 KeyboardGeometry 计算，触摸在这里统一处理：
-/// 支持多指连打（第二指按下时第一指的字立即生效）、在字母键间滑动换键、退格长按连删。
+/// 支持多指连打（第二指按下时第一指的字立即生效）、在字母键间滑动换键、退格长按连删、长按空格移动光标。
 final class KeyboardView: UIView {
     struct Config: Equatable {
         var page: KeyboardPage = .letters
@@ -19,6 +28,7 @@ final class KeyboardView: UIView {
         var showsGlobe = false
         var landscape = false
         var split = false
+        var isComposing = false
     }
 
     weak var delegate: KeyboardViewDelegate?
@@ -60,9 +70,13 @@ final class KeyboardView: UIView {
 
     private var touchTracker = KeyboardTouchTracker()
     private var repeatTimer: Timer?
+    private var spaceTrackpadTimer: Timer?
+    private(set) var isTrackpadActive = false
 
     static let repeatDelay: TimeInterval = 0.45
     static let repeatInterval: TimeInterval = 0.08
+    static let spaceTrackpadDelay: TimeInterval = 0.35
+    static let composingTrackpadStepWidth: CGFloat = 24
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -96,6 +110,9 @@ final class KeyboardView: UIView {
             || (newConfig.page != .letters && newConfig.chineseMode != config.chineseMode)
         isConfigured = true
         config = newConfig
+        touchTracker.trackpadStepWidth = newConfig.isComposing
+            ? Self.composingTrackpadStepWidth
+            : KeyboardTouchTracker.defaultTrackpadStepWidth
         if rowsChanged {
             cancelAllTouches()
             if newConfig.split {
@@ -347,6 +364,21 @@ final class KeyboardView: UIView {
         if outcome.stopBackspaceRepeat {
             stopRepeating()
         }
+        if outcome.startSpaceTrackpad {
+            startSpaceTrackpadTimer()
+        }
+        if outcome.cancelSpaceTrackpad {
+            stopSpaceTrackpadTimer()
+        }
+        if outcome.trackpadActivated {
+            setTrackpadActive(true)
+        }
+        if outcome.trackpadCursorDelta != 0 {
+            delegate?.keyboardView(self, didMoveCursorBy: outcome.trackpadCursorDelta)
+        }
+        if outcome.trackpadEnded {
+            setTrackpadActive(false)
+        }
         for action in outcome.triggered {
             delegate?.keyboardView(self, didTrigger: action)
         }
@@ -365,13 +397,55 @@ final class KeyboardView: UIView {
         }
     }
 
+    /// 供控制器在收起键盘时安全终止长按计时、触控板状态与高亮键帽
+    func cancelActiveTouches() {
+        cancelAllTouches()
+    }
+
     private func cancelAllTouches() {
         stopRepeating()
+        stopSpaceTrackpadTimer()
         touchTracker.cancelAll()
+        setTrackpadActive(false)
         for i in 0..<keyViews.count {
             keyViews[i].isPressed = false
         }
         preview?.hide()
+    }
+
+    // MARK: - 空格触控板光标
+
+    private func startSpaceTrackpadTimer() {
+        stopSpaceTrackpadTimer()
+        let timer = Timer(timeInterval: Self.spaceTrackpadDelay, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            self.spaceTrackpadTimer = nil
+            self.applyOutcome(self.touchTracker.activateSpaceTrackpad(), event: nil)
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        spaceTrackpadTimer = timer
+    }
+
+    private func stopSpaceTrackpadTimer() {
+        spaceTrackpadTimer?.invalidate()
+        spaceTrackpadTimer = nil
+    }
+
+    private func setTrackpadActive(_ active: Bool) {
+        guard isTrackpadActive != active else { return }
+        isTrackpadActive = active
+        globeButton.isUserInteractionEnabled = !active
+        let applyDimming = {
+            for view in self.keyViews {
+                view.isTrackpadDimmed = active
+            }
+        }
+        if window != nil {
+            UIView.animate(withDuration: 0.14, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction], animations: applyDimming)
+        } else {
+            applyDimming()
+        }
+        delegate?.keyboardView(self, didChangeTrackpadActive: active)
     }
 
     private func showPreview(for index: Int, action: KeyAction) {

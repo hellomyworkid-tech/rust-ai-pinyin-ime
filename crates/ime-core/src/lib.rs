@@ -1967,4 +1967,117 @@ mod tests {
             "niwa should keep 泥洼 visible alongside 你娃: {niwa_visible:?}"
         );
     }
+
+    #[test]
+    fn test_qwerty_adjacent_key_typo_correction_and_zero_false_positives() {
+        let mut engine = build_test_engine();
+
+        // 1) 非法音节邻键误触（Class 1）：d/f、a/s、e/r、i/o、g/h、o/p、t/r 等邻键误触均可整句捞回
+        for (py, expected) in [
+            ("renfuomeishi", "人多没事"),
+            ("renfuo", "人多"),
+            ("wozairenfuomeishide", "我在人多没事的"),
+            ("fiannao", "电脑"),
+            ("nihso", "你好"),
+            ("xirxie", "谢谢"),
+            ("zhingguo", "中国"),
+            ("zhonhguo", "中国"),
+            ("weishrnme", "为什么"),
+            ("xisnzai", "现在"),
+            ("prngyou", "朋友"),
+            ("mingtisn", "明天"),
+            ("wosguibuzhao", "我睡不着"),
+            ("jintianhso", "今天好"),
+            ("buhso", "不好"),
+            ("fuoshao", "多少"),
+            ("siannao", "电脑"),
+            ("mingrian", "明天"),
+            ("chifanlr", "吃饭了"),
+            ("gaosuwp", "告诉我"),
+            ("kryi", "可以"),
+            ("shangbsn", "上班"),
+            ("niyso", "你要"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            let top = out
+                .candidates
+                .first()
+                .map(|c| c.text.as_str())
+                .unwrap_or("");
+            assert_eq!(
+                top,
+                expected,
+                "{py}: got {:?}",
+                out.candidates
+                    .iter()
+                    .take(5)
+                    .map(|c| (&c.text, &c.tag))
+                    .collect::<Vec<_>>()
+            );
+        }
+
+        // 2) 合法音节同行邻键误触（Class 2）：无合理精确词且目标为超高频多字词时捞回
+        assert_eq!(
+            engine.decode("womenfoushizhongguoren", AppScene::General, "").candidates[0].text,
+            "我们都是中国人"
+        );
+        assert_eq!(
+            engine.decode("meihuanxi", AppScene::General, "").candidates[0].text,
+            "没关系"
+        );
+
+        // 3) 音节对齐：`renfuomeishi` 的预编辑音节应精确切成 ["ren", "fuo", "mei", "shi"]
+        let rf = engine.decode("renfuomeishi", AppScene::General, "");
+        let rf_codes: Vec<&str> = rf.candidates[0]
+            .syllable_spans
+            .iter()
+            .map(|s| s.code_key.as_str())
+            .collect();
+        assert_eq!(rf_codes, vec!["ren", "fuo", "mei", "shi"]);
+        assert!(rf.candidates[0].tag.starts_with("[纠错"));
+
+        // 4) 零误伤保护：正常合法中文词、句尾未输完前缀、嵌入英文词、双字母简拼混输绝不被邻键纠错劫持
+        for (py, expected) in [
+            ("zhonghuo", "中火"),
+            ("woxiguan", "我习惯"),
+            ("jintianhenkeng", "今天很坑"),
+            ("huangzhou", "黄州"),
+            ("daimingxi", "带明细"),
+            ("chadaoyeyingchains", "查岛夜鹰 chains"),
+            ("gsdiannaohaogui", "公司电脑好贵"),
+            ("ksdiannaohaogui", "开始电脑好贵"),
+        ] {
+            let top = engine.decode(py, AppScene::General, "").candidates[0].text.clone();
+            assert_eq!(top, expected, "clean input {py} must not be hijacked");
+        }
+        let hs_top = engine.decode("hsdiannaohaogui", AppScene::General, "").candidates[0].text.clone();
+        assert!(
+            hs_top == "还是电脑好贵" || hs_top == "函数电脑好贵",
+            "hsdiannaohaogui must decode hs as 2-char abbrev instead of 1-char adj typo, got {hs_top}"
+        );
+        let whs_top = engine.decode("womenhsqu", AppScene::General, "").candidates[0].text.clone();
+        assert!(
+            whs_top == "我们很少去" || whs_top == "我们还是去",
+            "womenhsqu must decode hs as 2-char abbrev instead of 合区, got {whs_top}"
+        );
+        // 多字节 UTF-8 异常串输入安全：绝不越界切分 panic
+        let utf8_safe = engine.decode("a人b中renfuo", AppScene::General, "");
+        assert!(!utf8_safe.candidates.is_empty());
+        let mid_zho = engine
+            .decode("nanjinghangkonghangtiandaxuezho", AppScene::General, "")
+            .candidates[0]
+            .text
+            .clone();
+        assert!(
+            mid_zho.ends_with('中'),
+            "句尾未输完前缀 zho 应补全「中」，got {mid_zho}"
+        );
+
+        // 5) 关闭拼写纠错开关后，邻键纠错随之关闭
+        engine.fuzzy_config.typo_correction = false;
+        assert_ne!(
+            engine.decode("renfuomeishi", AppScene::General, "").candidates[0].text,
+            "人多没事"
+        );
+    }
 }

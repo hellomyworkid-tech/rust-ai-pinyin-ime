@@ -40,6 +40,8 @@ final class InputController {
     /// 网址、邮箱、数字等输入框强制从英文开始
     private var forcedEnglish = false
     private var pendingAIRefresh = false
+    /// 刚刚在中文句内英文词/时间后先输出了 `。`：若紧接着提交纯小写域名/后缀/小数位（如 `com`、`rs`、`500`），后置升级为半角 `.`
+    private var pendingRetroactiveDot = false
     /// 单调时钟（秒），默认取 `KeyboardTrace.now`；单测可替换以验证耗时统计
     var now: () -> TimeInterval = { KeyboardTrace.now }
     private var latencyStats = KeyboardTrace.KeystrokeLatencyStats()
@@ -147,6 +149,7 @@ final class InputController {
     func beginField(_ traits: FieldTraits, restoring snapshot: String? = nil) {
         resetComposition()
         context.invalidate()
+        pendingRetroactiveDot = false
         forcedEnglish = traits.startsInEnglish
         if let snapshot, !snapshot.isEmpty, !forcedEnglish {
             prefersChinese = true
@@ -173,6 +176,7 @@ final class InputController {
     /// 宿主那边的文字或光标变了：本地上文作废，下次开始输入时重读
     func hostTextDidChange() {
         context.invalidate()
+        pendingRetroactiveDot = false
     }
 
     /// 放弃当前输入（键盘收起、换输入框）
@@ -213,17 +217,24 @@ final class InputController {
         apply(result) { insert(String(letter)) }
     }
 
-    /// 数字或标点（ASCII）。中文模式输出中文标点
+    /// 数字或标点（ASCII）。中文模式按光标前上文智能判定全/半角标点
     func typeSymbol(_ ascii: String) {
         let chinese = isChineseMode
+        if chinese, PunctuationMap.usesContext(for: ascii), !context.isFresh {
+            // 在提交当前组合前先同步宿主上文，避免 insertText 后同帧读 documentContextBeforeInput 出现宿主延迟
+            context.refresh(from: output?.documentContextBeforeInput)
+        }
         if let engine, engine.isComposing {
             apply(engine.commitFullSentence())
         }
-        if chinese, ascii == "\"" || ascii == "'", !context.isFresh {
-            // 引号要看上文配对；本地副本不可信时才去读宿主
-            context.refresh(from: output?.documentContextBeforeInput)
-        }
-        insert(PunctuationMap.output(for: ascii, chineseMode: chinese, contextBefore: context.text))
+        let contextBefore = context.text
+        let out = PunctuationMap.output(for: ascii, chineseMode: chinese, contextBefore: contextBefore)
+        let armRetroactiveDot = chinese
+            && ascii == "."
+            && out == "。"
+            && PunctuationMap.canRetroactivelyConvertDot(contextBefore: contextBefore)
+        insert(out)
+        pendingRetroactiveDot = armRetroactiveDot
     }
 
     /// 原样上屏的字符（中英文模式都不经全角转换，如 x 上划输入半角小数点 `.`）
@@ -246,7 +257,48 @@ final class InputController {
         send(.backspace) { deleteBackward() }
     }
 
+    /// 空格触控板左右移动光标：
+    /// - 正在拼音组合时按音节左右移动拼音光标（方便滑动定位要改写的音节），到达首尾边界后立即停止，避免无意义的重复解码与触感抖动；
+    /// - 空闲时直接移动宿主输入框光标，并作废本地上文缓存以便下次输入重新读取新光标处的上文。
+    /// 返回本次调用是否实际产生了光标移动。
+    @discardableResult
+    func moveCursor(byCharacterOffset offset: Int) -> Bool {
+        guard offset != 0 else { return false }
+        if let engine, engine.isComposing {
+            let key: IMEKey = offset < 0 ? .cursorLeft : .cursorRight
+            var moved = false
+            for _ in 0..<abs(offset) {
+                if offset < 0,
+                   view.cursorBytePos == 0,
+                   view.editedByteRange == nil,
+                   view.activeSyllableIndex == 0 || view.syllableSpans.isEmpty {
+                    break
+                }
+                let rightEnd = view.syllableSpans.last?.end ?? view.preeditText.utf8.count
+                if offset > 0,
+                   view.activeSyllableIndex == nil,
+                   view.editedByteRange == nil,
+                   view.cursorBytePos >= rightEnd {
+                    break
+                }
+                let before = (view.activeSyllableIndex, view.cursorBytePos, view.editedByteRange)
+                apply(engine.handle(key))
+                let after = (view.activeSyllableIndex, view.cursorBytePos, view.editedByteRange)
+                if after == before {
+                    break
+                }
+                moved = true
+            }
+            return moved
+        }
+        output?.adjustTextPosition(byCharacterOffset: offset)
+        context.invalidate()
+        pendingRetroactiveDot = false
+        return true
+    }
+
     func toggleLanguage() {
+        pendingRetroactiveDot = false
         let engine = ensureEngine()
         let wasEnglish = engine.isEnglishMode
         apply(engine.handle(.toggleChineseEnglish))
@@ -400,11 +452,21 @@ final class InputController {
 
     private func insert(_ text: String) {
         guard !text.isEmpty else { return }
+        if pendingRetroactiveDot {
+            pendingRetroactiveDot = false
+            if context.text?.last == "。", PunctuationMap.shouldRetroactivelyUpgradeDot(followedBy: text) {
+                output?.deleteBackward()
+                context.didDeleteBackward()
+                output?.insertText(".")
+                context.didInsert(".")
+            }
+        }
         output?.insertText(text)
         context.didInsert(text)
     }
 
     private func deleteBackward() {
+        pendingRetroactiveDot = false
         output?.deleteBackward()
         context.didDeleteBackward()
     }

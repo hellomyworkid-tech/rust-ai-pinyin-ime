@@ -19,4 +19,9 @@ final class ProxyTextOutput: TextOutput {
     func deleteBackward() {
         MainActor.assumeIsolated { controller?.textDocumentProxy.deleteBackward() }
     }
+
+    func adjustTextPosition(byCharacterOffset offset: Int) {
+        guard offset != 0 else { return }
+        MainActor.assumeIsolated { controller?.textDocumentProxy.adjustTextPosition(byCharacterOffset: offset) }
+    }
 }

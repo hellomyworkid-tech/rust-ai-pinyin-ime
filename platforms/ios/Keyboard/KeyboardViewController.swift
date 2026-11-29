@@ -377,6 +377,7 @@ final class KeyboardViewController: UIInputViewController {
         appearSetupPending = false
         resignedWhileVisible = false
         hostInterrupted = true
+        rootView.keyboard.cancelActiveTouches()
         saveCurrentComposition()
         pendingDeferredRestore = nil
         documentID = nil
@@ -575,6 +576,7 @@ final class KeyboardViewController: UIInputViewController {
         config.showsGlobe = needsInputModeSwitchKey
         config.landscape = landscape
         config.split = split
+        config.isComposing = composing
         rootView.keyboard.apply(config)
 
         rootView.isComposing = composing
@@ -601,6 +603,9 @@ final class KeyboardViewController: UIInputViewController {
         let mode = chinese ? "中文" : "英文"
         var status = aiStatus.isEmpty ? mode : "\(mode) · \(aiStatus)"
         if let note = lexiconNote { status = "\(mode) · \(note)" }
+        if rootView.keyboard.isTrackpadActive {
+            status = "左右滑动移动光标"
+        }
         #if DEBUG
         status += Self.memoryStatus
         #endif
@@ -749,6 +754,21 @@ extension KeyboardViewController: KeyboardViewDelegate {
     func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView) {
         ensureSettingsLoaded()
         feedback.keyDown()
+    }
+
+    func keyboardView(_ keyboardView: KeyboardView, didChangeTrackpadActive active: Bool) {
+        ensureSettingsLoaded()
+        if active {
+            feedback.trackpadActivated()
+        }
+        render()
+    }
+
+    func keyboardView(_ keyboardView: KeyboardView, didMoveCursorBy offset: Int) {
+        guard offset != 0 else { return }
+        if input.moveCursor(byCharacterOffset: offset) {
+            feedback.trackpadStep()
+        }
     }
 }
 

@@ -134,6 +134,52 @@ final class InputControllerTests: XCTestCase {
         XCTAssertEqual(output.inserted, ["“", "<ni>", "”"])
     }
 
+    func testSmartPunctuationForTimeDecimalAndHostPortInChineseMode() {
+        // 1. 12:00（空闲直接敲数字与冒号，首次读宿主上文后自动输出半角 :）
+        controller.typeSymbol("1")
+        controller.typeSymbol("2")
+        controller.typeSymbol(":")
+        controller.typeSymbol("0")
+        controller.typeSymbol("0")
+        XCTAssertEqual(output.hostText, "12:00")
+
+        // 2. 3.14
+        output.hostText = "价格"
+        controller.hostTextDidChange()
+        controller.typeSymbol("3")
+        controller.typeSymbol(".")
+        controller.typeSymbol("1")
+        controller.typeSymbol("4")
+        XCTAssertEqual(output.hostText, "价格3.14")
+
+        // 3. localhost:8080（组合态输入英文词后直接按冒号，提交后立即看到 localhost 并输出半角 :）
+        output.hostText = "访问"
+        controller.hostTextDidChange()
+        type("localhost")
+        controller.returnKey() // 提交原文 localhost
+        controller.typeSymbol(":")
+        for d in "8080" { controller.typeSymbol(String(d)) }
+        XCTAssertEqual(output.hostText, "访问localhost:8080")
+
+        // 4. 中文句中英文词后打句号再接纯小写域名后缀：后置将「。」自动升级为「.」
+        output.hostText = "打开GitHub"
+        controller.hostTextDidChange()
+        controller.typeSymbol(".")
+        XCTAssertEqual(output.hostText, "打开GitHub。")
+        type("com")
+        controller.returnKey()
+        XCTAssertEqual(output.hostText, "打开GitHub.com")
+
+        // 5. 中文句中英文词后打句号再接中文句子：保持中文句号「。」
+        output.hostText = "我买了iPhone"
+        controller.hostTextDidChange()
+        controller.typeSymbol(".")
+        XCTAssertEqual(output.hostText, "我买了iPhone。")
+        type("hao")
+        controller.space() // RecordingEngine 提交 "<hao>"（非纯小写英文后缀）
+        XCTAssertEqual(output.hostText, "我买了iPhone。<hao>")
+    }
+
     // MARK: - 上文
 
     func testContextIsReadOncePerCompositionAndTrackedLocally() {
@@ -184,6 +230,45 @@ final class InputControllerTests: XCTestCase {
         type("b")
         XCTAssertEqual(engine.contexts.last, "你好吗<a")
         XCTAssertEqual(output.contextReads, 1)
+    }
+
+    func testMoveCursorWhenIdleAdjustsHostPositionAndInvalidatesContext() {
+        output.hostText = "今天天气很好"
+        type("a")
+        controller.space()
+        XCTAssertEqual(output.contextReads, 1)
+        XCTAssertTrue(controller.context.isFresh)
+
+        controller.moveCursor(byCharacterOffset: -2)
+        controller.moveCursor(byCharacterOffset: 1)
+        XCTAssertEqual(output.operations.suffix(2), [.moveCursor(-2), .moveCursor(1)])
+        XCTAssertFalse(controller.context.isFresh, "移动光标后必须作废本地上文缓存")
+
+        output.hostText = "今天天"
+        type("b")
+        XCTAssertEqual(output.contextReads, 2, "光标移动后下次输入应重新读取宿主上文")
+        XCTAssertEqual(engine.contexts.last, "今天天")
+    }
+
+    func testMoveCursorWhileComposingMovesSyllableCursorInsteadOfHostText() {
+        type("nihao")
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: -2))
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: 1))
+        XCTAssertEqual(engine.handledKeys.suffix(3), [.cursorLeft, .cursorLeft, .cursorRight])
+        XCTAssertTrue(output.operations.isEmpty, "组合态移动光标不应移动宿主输入框光标")
+
+        // 撞到左/右边界后立即停止，不再向引擎重复发送冗余光标键且返回 false
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: -10))
+        XCTAssertEqual(controller.view.cursorBytePos, 0)
+        let callCountAtLeftWall = engine.handledKeys.count
+        XCTAssertFalse(controller.moveCursor(byCharacterOffset: -3))
+        XCTAssertEqual(engine.handledKeys.count, callCountAtLeftWall)
+
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: 10))
+        XCTAssertEqual(controller.view.cursorBytePos, 5)
+        let callCountAtRightWall = engine.handledKeys.count
+        XCTAssertFalse(controller.moveCursor(byCharacterOffset: 1))
+        XCTAssertFalse(controller.moveCursor(byCharacterOffset: 2))
     }
 
     // MARK: - 中英文与输入框

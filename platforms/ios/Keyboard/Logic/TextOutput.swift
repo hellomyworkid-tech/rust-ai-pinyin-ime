@@ -7,4 +7,6 @@ protocol TextOutput: AnyObject {
     var documentContextBeforeInput: String? { get }
     func insertText(_ text: String)
     func deleteBackward()
+    /// 移动宿主输入框光标位置（负值向左，正值向右），用于长按空格触控板
+    func adjustTextPosition(byCharacterOffset offset: Int)
 }

@@ -378,17 +378,6 @@ fn collect_dfs(
 
                 for (rank, &id) in hit_ids.iter().enumerate() {
                     let entry = &MISREAD_ENTRIES[id as usize];
-                    // 若词库本身或模糊音已生成同区间同文本边，直接升级附着正音提示，不重复压入
-                    if let Some(existing) = out_edges.iter_mut().find(|e| {
-                        e.start == origin_start && e.end == sp.end && e.text == entry.text
-                    }) {
-                        existing.pronunciation_hint = Some(entry.hint);
-                        if existing.is_fuzzy {
-                            existing.is_fuzzy = false;
-                            existing.code_key = entry.misread_key.to_string();
-                        }
-                        continue;
-                    }
                     // 若存在常用正音同音词（如 `hundun` 的「混沌」`cost <= 13.5`），保持正音词排第 1，
                     // 易错音词紧随其后；若仅有生僻词或无同音词（如 `jiaose`、`geiyu`、`paoxi`），直接按自身词频排前。
                     let cost = match best_exact_cost {
@@ -397,6 +386,18 @@ fn collect_dfs(
                         }
                         _ => entry.base_cost + rank as f32 * 0.08,
                     };
+                    // 若词库本身或模糊音/邻键纠错已生成同区间同文本边，直接升级附着正音提示并回落到易错音代价，不重复压入
+                    if let Some(existing) = out_edges.iter_mut().find(|e| {
+                        e.start == origin_start && e.end == sp.end && e.text == entry.text
+                    }) {
+                        existing.pronunciation_hint = Some(entry.hint);
+                        if existing.is_fuzzy {
+                            existing.is_fuzzy = false;
+                            existing.code_key = entry.misread_key.to_string();
+                            existing.base_cost = existing.base_cost.min(cost);
+                        }
+                        continue;
+                    }
                     out_edges.push(LatticeEdge {
                         start: origin_start,
                         end: sp.end,
