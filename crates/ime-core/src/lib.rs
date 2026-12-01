@@ -353,6 +353,18 @@ impl ImeCoreEngine {
         preferred_end: usize,
         prev_word: Option<&str>,
     ) -> Vec<Candidate> {
+        self.query_segment_alternatives_with_context(input, start_pos, preferred_end, prev_word, None)
+    }
+
+    /// 查询长句中指定起始字节位置 `start_pos` 的所有可选替换词，支持跨状语前驱词 `earlier_word`（如 `胃部 + 偶尔 + |bu'shi`）
+    pub fn query_segment_alternatives_with_context(
+        &self,
+        input: &str,
+        start_pos: usize,
+        preferred_end: usize,
+        prev_word: Option<&str>,
+        earlier_word: Option<(&str, Option<&str>)>,
+    ) -> Vec<Candidate> {
         if start_pos >= input.len() {
             return Vec::new();
         }
@@ -492,14 +504,49 @@ impl ImeCoreEngine {
         let rank_cost = |e: &LatticeEdge| -> f32 {
             let raw = &input[e.start..e.end.min(n)];
             let ctx_bonus = if let Some(pw) = prev_word {
-                crate::decoder::effective_bigram_bonus(&self.lexicon, pw, &e.text)
+                let direct_bg = crate::decoder::effective_bigram_bonus(&self.lexicon, pw, &e.text);
+                let skip_bg = earlier_word.map_or(0.0, |(ew, ec)| {
+                    (crate::decoder::skip_adverbial_bigram_bonus(&self.lexicon, ew, ec, pw, e)
+                        - direct_bg * 0.70)
+                        .max(0.0)
+                });
+                let copula_adj = if e.end == n
+                    && start_pos > 0
+                    && !e.is_fuzzy
+                    && e.kind == EdgeKind::ChineseWord
+                    && e.code_key == "bu'shi"
+                {
+                    if e.text == "不是" && crate::decoder::is_non_copula_clause_final_modifier(pw) {
+                        -1.45
+                    } else if e.text == "不时" {
+                        if matches!(pw, "偶尔" | "经常" | "常常" | "反复" | "持续" | "不断") {
+                            -4.85
+                        } else {
+                            -1.45
+                        }
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                direct_bg
+                    + skip_bg
+                    + copula_adj
                     + self.user_dict.bigram_boost(pw, &e.text)
                     + crate::decoder::word_pair_collocation_bonus(pw, e)
             } else {
                 0.0
             };
-            e.base_cost - self.user_dict.user_boost(raw, &e.text).min(6.0) - ctx_bonus
-                + if e.is_fuzzy { 1.5 } else { 0.0 }
+            let raw_u_boost = self.user_dict.user_boost(raw, &e.text);
+            let u_boost = if e.start == 0 && e.end == n {
+                raw_u_boost.min(6.0)
+            } else if self.user_dict.explicit_choice_count(raw, &e.text) > 0 {
+                raw_u_boost.min(4.5)
+            } else {
+                (raw_u_boost * 0.20).min(0.85)
+            };
+            e.base_cost - u_boost - ctx_bonus + if e.is_fuzzy { 1.5 } else { 0.0 }
         };
         let is_incomplete_tail = |e: &LatticeEdge| -> bool {
             e.kind == EdgeKind::ChineseWord
@@ -2079,5 +2126,72 @@ mod tests {
             engine.decode("renfuomeishi", AppScene::General, "").candidates[0].text,
             "人多没事"
         );
+    }
+
+    #[test]
+    fn test_skip_adverbial_bigram_and_passive_subsegment_memory_calibration() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
+        let mut engine = ImeCoreEngine::new(lexicon);
+
+        // 1) 跨谓词前状语副词（`S + Adv + P`）二元统计搭配穿透与句末悬空系动词完整性：
+        for (py, expected) in [
+            ("weibuouerbushi", "胃部偶尔不适"),
+            ("shentiouerbushi", "身体偶尔不适"),
+            ("changweiouerbushi", "肠胃偶尔不适"),
+            ("yanbuouerbushi", "眼部偶尔不适"),
+            ("jingbuouerbushi", "颈部偶尔不适"),
+            ("yaobuouerbushi", "腰部偶尔不适"),
+            ("ouerbushi", "偶尔不适"),
+            ("lveyoubushi", "略有不适"),
+            ("shuimianyanzhongbuzu", "睡眠严重不足"),
+            // 合法系动词句式零误伤：
+            ("wodeyisibushi", "我的意思不是"),
+            ("kenengbushi", "可能不是"),
+            ("ouerbushihenhao", "偶尔不是很好"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(out.candidates[0].text, expected, "unexpected top for {py}");
+        }
+
+        // 2) 分步锁定前缀或点选句末音节时，同样能穿透中间状语「偶尔」将「不适」排在「不是」之前
+        let mut pins = HashMap::new();
+        pins.insert(0, (5, "胃部".to_string()));
+        pins.insert(5, (9, "偶尔".to_string()));
+        let pinned_out = engine.decode_with_pins("weibuouerbushi", AppScene::General, "", &pins);
+        assert_eq!(pinned_out.candidates[0].text, "胃部偶尔不适");
+        let seg_alts = engine.query_segment_alternatives_with_context(
+            "weibuouerbushi",
+            9,
+            11,
+            Some("偶尔"),
+            Some(("胃部", Some("wei'bu"))),
+        );
+        assert_eq!(seg_alts[0].text, "不适");
+
+        // 3) 模拟真实日常打字中用户曾多次按空格被动接受高频虚词「不是」或顺手点选过默认两段前缀「尾部偶尔」（`explicit_choice_count == 0`）：
+        //    被动习惯与未改字的四字前缀不得在长句内部暴涨 4.5~16 分而压垮「胃部偶尔不适」或锁死旧分词！
+        for _ in 0..8 {
+            engine.commit_candidate_ex("bushi", "不是", None, false);
+            engine.commit_candidate_ex("weibu", "尾部", None, false);
+            engine.commit_candidate_ex("weibuouer", "尾部偶尔", None, false);
+        }
+        assert!(engine.user_dict.user_boost("bushi", "不是") >= 10.0);
+        assert_eq!(engine.user_dict.explicit_choice_count("bushi", "不是"), 0);
+        assert_eq!(engine.user_dict.explicit_choice_count("weibuouer", "尾部偶尔"), 0);
+        let after_passive = engine.decode("weibuouerbushi", AppScene::General, "");
+        assert_eq!(
+            after_passive.candidates[0].text,
+            "胃部偶尔不适",
+            "passive spacebar/prefix commits of 不是/尾部偶尔 must not hijack multi-segment sentence"
+        );
+        // 4) 单输 `bushi` 即使前文末尾恰好是「偶尔」，仍保持默认词序「不是」第 1（不误触句末孤立系动词惩罚）
+        let standalone_bushi = engine.decode("bushi", AppScene::General, "他偶尔");
+        assert_eq!(standalone_bushi.candidates[0].text, "不是");
     }
 }

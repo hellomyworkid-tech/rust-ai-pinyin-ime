@@ -622,6 +622,13 @@ final class RustEngineTests: XCTestCase {
         XCTAssertEqual(controller.view.activeSyllableIndex, 0, "改写第 2 音节后左滑一步应退到首音节 zai")
         XCTAssertNil(controller.view.editedByteRange)
         controller.resetComposition()
+
+        // 5) 跨状语副词二元穿透与句末同音对比：weibuouerbushi 直接首选「胃部偶尔不适」，点选第 5 音节 bu 首选也是「不适」
+        for ch in "weibuouerbushi" { controller.typeLetter(ch) }
+        XCTAssertEqual(controller.pager.candidates.first?.text, "胃部偶尔不适")
+        controller.tapSyllable(at: 4)
+        XCTAssertEqual(controller.pager.candidates.first?.text, "不适")
+        controller.resetComposition()
     }
 
     /// 一次按键（解码 + JSON + Swift 解码）的耗时。打一句 19 个字母的话再取消，算每键平均

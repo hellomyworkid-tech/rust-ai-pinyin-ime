@@ -548,20 +548,223 @@ impl DualModeAiOrchestrator {
             }
         }
 
+        // 若 AI / 大模型推翻了 L1 首选整句（如将「尾部偶尔不是」逆转为「胃部偶尔不适」），
+        // 同步刷新对应的递进前缀词（如补入「胃部偶尔」并将首段词「胃部」排到同长度前缀词最前），
+        // 避免首选已是「胃部…」但第 3~4 项前缀仍是旧首选留下的「尾部偶尔 / 尾部」。
+        if report.top_changed && report.candidates.len() > 1 {
+            Self::sync_promoted_prefixes(&mut report.candidates);
+        }
+
         // 在完成端侧 AI 与大模型候选池提取后，剔除未夺冠的 `[整句备选]`，
-        // 确保候选框第 2~5 项始终是干净的递进短语与前缀词组（如「现在再研究」「现在在」「现在」「先在」）。
-        // 注意只按标签剔除：若 AI 推翻了 L1 首选整句，被换下来的原首选整句必须保留在第 2 位，
-        // 防止 AI 判断失误时用户再也选不到原本的整句。
+        // 确保候选框前排始终是干净的递进短语与前缀词组（如「现在再研究」「现在在」「现在」「先在」）。
+        // 例外保护：
+        // 1) 若 AI 推翻了 L1 首选整句，被换下来的原首选整句（标签为 `[整句]`）保留在第 2 位；
+        // 2) 若存在与当前首选前半句完全一致、仅末尾多字实词（>=2 字）同音不同的高置信备选整句
+        //    （如「有些不是」下的「有些不适」、「胸口不是」下的「胸口不适」、「胃部偶尔不适」下的「胃部偶尔不是」），
+        //    最多保留 1 条置于多字前缀词之后、单字候选之前，解决「前缀词只能改句首词、无法一键改句末同音词」的盲区。
         if report.candidates.len() > 1 {
+            let tail_contrast = Self::pick_best_tail_contrast_backup(&report.candidates);
             let mut idx = 0usize;
             report.candidates.retain(|c| {
                 let is_first = idx == 0;
                 idx += 1;
                 is_first || c.tag != "[整句备选]"
             });
+            if let Some(mut alt) = tail_contrast {
+                if !report.candidates.iter().any(|c| c.text == alt.text) {
+                    alt.tag = "[整句]".to_string();
+                    let insert_at = report
+                        .candidates
+                        .iter()
+                        .enumerate()
+                        .skip(1)
+                        .find(|(_, c)| {
+                            (c.consumed_len < alt.consumed_len
+                                && !c.text.is_ascii()
+                                && c.text.chars().count() == 1)
+                                || c.tag.starts_with("[纠错")
+                        })
+                        .map(|(i, _)| i)
+                        .unwrap_or(report.candidates.len());
+                    report.candidates.insert(insert_at, alt);
+                }
+            }
         }
 
         report
+    }
+
+    /// 当 AI 置顶了新的多段整句时，确保其递进前缀（前 N-1 段）与首段词排在旧首选同跨度前缀之前
+    fn sync_promoted_prefixes(candidates: &mut Vec<Candidate>) {
+        let Some(top) = candidates.first().cloned() else {
+            return;
+        };
+        if top.text.is_ascii()
+            || top.segment_spans.len() < 2
+            || top.segment_spans.first().map_or(true, |s| s.start != 0)
+        {
+            return;
+        }
+        let max_len = top.consumed_len;
+        // 若当前已有锁定的句首分段（`[前缀选词]` 起点 `> 0`），保持剩余分段候选原样，不回插已锁定的句首前缀
+        if candidates.iter().any(|c| {
+            c.consumed_len < max_len
+                && c.tag == "[前缀选词]"
+                && c.segment_spans.first().is_some_and(|s| s.start > 0)
+        }) {
+            return;
+        }
+
+        // 1) 若首选 >= 3 段（如 `胃部 + 偶尔 + 不适`），补齐前 N-1 段递进前缀（如 `胃部偶尔`）
+        if top.segment_spans.len() >= 3 {
+            let k = top.segment_spans.len() - 1;
+            let slice_segs = top.segment_spans[..k].to_vec();
+            let prog_end = slice_segs.last().map_or(0, |s| s.end);
+            if prog_end > 0 && prog_end < max_len {
+                let mut prog_text = String::new();
+                let mut prev_ascii: Option<bool> = None;
+                for sp in &slice_segs {
+                    let cur_ascii = sp.text.is_ascii();
+                    if let Some(pa) = prev_ascii {
+                        if pa != cur_ascii || (pa && cur_ascii) {
+                            prog_text.push(' ');
+                        }
+                    }
+                    prog_text.push_str(&sp.text);
+                    prev_ascii = Some(cur_ascii);
+                }
+                if !prog_text.is_empty() {
+                    if let Some(existing_pos) = candidates.iter().position(|c| c.text == prog_text) {
+                        if let Some(first_prefix_pos) = candidates
+                            .iter()
+                            .position(|c| c.consumed_len < max_len && c.tag == "[前缀选词]")
+                        {
+                            if existing_pos > first_prefix_pos {
+                                let item = candidates.remove(existing_pos);
+                                candidates.insert(first_prefix_pos, item);
+                            }
+                        }
+                    } else if let Some(first_prefix_pos) = candidates
+                        .iter()
+                        .position(|c| c.consumed_len < max_len && c.tag == "[前缀选词]")
+                    {
+                        let prog_syls: Vec<_> = top
+                            .syllable_spans
+                            .iter()
+                            .filter(|s| s.end <= prog_end)
+                            .cloned()
+                            .collect();
+                        let prog_preedit = prog_syls
+                            .iter()
+                            .map(|s| s.code_key.as_str())
+                            .collect::<Vec<_>>()
+                            .join("'");
+                        candidates.insert(
+                            first_prefix_pos,
+                            Candidate {
+                                text: prog_text,
+                                preedit: prog_preedit,
+                                consumed_len: prog_end,
+                                l1_cost: top.l1_cost + 0.3,
+                                final_score: candidates[first_prefix_pos].final_score + 0.005,
+                                ai_boosted: false,
+                                tag: "[前缀选词]".to_string(),
+                                pronunciation_hint: None,
+                                segments: slice_segs.iter().map(|s| s.text.clone()).collect(),
+                                segment_spans: slice_segs,
+                                syllable_spans: prog_syls,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        // 2) 将首选的首段多字词（如 `胃部`）提到同跨度 `[前缀选词]`（如 `尾部`）之前
+        let first_seg = &top.segment_spans[0];
+        if first_seg.end > 0 && first_seg.end < max_len && first_seg.text.chars().count() >= 2 {
+            if let Some(seg_pos) = candidates.iter().position(|c| {
+                c.consumed_len == first_seg.end && c.text == first_seg.text && c.tag == "[前缀选词]"
+            }) {
+                if let Some(first_same_len_pos) = candidates.iter().position(|c| {
+                    c.consumed_len == first_seg.end && c.tag == "[前缀选词]"
+                }) {
+                    if seg_pos > first_same_len_pos {
+                        let item = candidates.remove(seg_pos);
+                        candidates.insert(first_same_len_pos, item);
+                    }
+                }
+            }
+        }
+    }
+
+    /// 挑选至多 1 条「前半句与当前首选完全相同、仅末尾多字中文词同音不同」的高置信 `[整句备选]`
+    fn pick_best_tail_contrast_backup(candidates: &[Candidate]) -> Option<Candidate> {
+        let top = candidates.first()?;
+        if top.consumed_len < 4 || top.text.is_ascii() || top.tag.starts_with("[纠错") {
+            return None;
+        }
+        if candidates.iter().any(|c| {
+            c.consumed_len < top.consumed_len
+                && c.tag == "[前缀选词]"
+                && c.segment_spans.first().is_some_and(|s| s.start > 0)
+        }) {
+            return None;
+        }
+        let ref_l1_cost = candidates
+            .iter()
+            .filter(|c| c.consumed_len == top.consumed_len && !c.tag.starts_with("[纠错"))
+            .map(|c| c.l1_cost)
+            .fold(top.l1_cost, f32::min);
+
+        let matches_tail_contrast = |c: &Candidate| -> bool {
+            if c.consumed_len != top.consumed_len || c.text.is_ascii() || c.text == top.text {
+                return false;
+            }
+            if !top.syllable_spans.is_empty() && c.syllable_spans.len() != top.syllable_spans.len() {
+                return false;
+            }
+            if c.segment_spans.len() < 2 {
+                return false;
+            }
+            let Some(last_seg) = c.segment_spans.last() else {
+                return false;
+            };
+            if last_seg.end != top.consumed_len
+                || last_seg.text.is_ascii()
+                || last_seg.text.chars().count() < 2
+            {
+                return false;
+            }
+            let last_code_letters = last_seg.code_key.bytes().filter(|&b| b != b'\'').count();
+            if last_code_letters != last_seg.end.saturating_sub(last_seg.start) {
+                return false;
+            }
+            let Some(prefix) = c.text.strip_suffix(last_seg.text.as_str()) else {
+                return false;
+            };
+            if prefix.chars().count() < 2 || !top.text.starts_with(prefix) {
+                return false;
+            }
+            let top_tail = &top.text[prefix.len()..];
+            top_tail != last_seg.text && top_tail.chars().count() >= 2
+        };
+
+        // 若已保留的非 `[整句备选]` 全长候选中已有同前缀末词对比项（如 AI 刚刚把末词同音句置顶，原首选留在第 2 位），无需重复补充
+        if candidates
+            .iter()
+            .skip(1)
+            .any(|c| c.tag != "[整句备选]" && matches_tail_contrast(c))
+        {
+            return None;
+        }
+
+        candidates
+            .iter()
+            .skip(1)
+            .filter(|c| c.tag == "[整句备选]" && c.l1_cost <= ref_l1_cost + 2.35 && matches_tail_contrast(c))
+            .min_by(|a, b| a.l1_cost.total_cmp(&b.l1_cost))
+            .cloned()
     }
 }
 
@@ -1046,5 +1249,62 @@ mod tests {
         assert_eq!(inproc_common.len(), 1, "common word must still block 2-seg noise");
         let http_common = OpenAiCompatibleClient::filter_plausible_candidates(&common_cands);
         assert_eq!(http_common.len(), 1, "common word must still block 2-seg noise in http pool");
+    }
+
+    #[test]
+    fn test_tail_contrast_backup_retained_and_promoted_prefixes_synced() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
+        let core = ImeCoreEngine::new(lexicon);
+        let mut ai = DualModeAiOrchestrator::default();
+
+        // 1) 前半句相同、仅句末多字词同音不同的备选整句（如 `胸口不是 -> 胸口不适`、`有些不是 -> 有些不适`）
+        //    应保留 1 条在多字前缀词之后、单字之前，避免用户无法一键选择句末同音词
+        for (py, expected_alt) in [
+            ("xiongkoubushi", "胸口不适"),
+            ("youxiebushi", "有些不适"),
+            ("mingxianbushi", "明显不适"),
+        ] {
+            let l1 = core.decode(py, AppScene::General, "");
+            let l2 = ai.rerank(py, "", AppScene::General, l1.candidates);
+            let first_single_char = l2
+                .candidates
+                .iter()
+                .position(|c| c.consumed_len < py.len() && c.text.chars().count() == 1)
+                .unwrap_or(l2.candidates.len());
+            let alt_pos = l2
+                .candidates
+                .iter()
+                .position(|c| c.text == expected_alt)
+                .unwrap_or_else(|| panic!("{py} should retain tail contrast {expected_alt}"));
+            assert!(
+                alt_pos < first_single_char,
+                "{py}: {expected_alt} at {alt_pos} should appear before single chars at {first_single_char}"
+            );
+        }
+
+        // 2) 当 AI 将多段备选整句置顶时，递进前缀与首段词同步对齐新首选；
+        //    而当用户已锁定句首分段（`unpinned_start > 0`）时，绝不回插已锁定的句首前缀
+        let l1_wb = core.decode("weibuouerbushi", AppScene::General, "");
+        assert_eq!(l1_wb.candidates[0].text, "胃部偶尔不适");
+        assert_eq!(l1_wb.candidates[1].text, "胃部偶尔");
+
+        let mut pins = std::collections::HashMap::new();
+        pins.insert(0, (5, "胃部".to_string()));
+        let l1_pinned = core.decode_with_pins("weibuouerbushi", AppScene::General, "", &pins);
+        let l2_pinned = ai.rerank("weibuouerbushi", "", AppScene::General, l1_pinned.candidates);
+        assert!(
+            l2_pinned
+                .candidates
+                .iter()
+                .filter(|c| c.tag == "[前缀选词]")
+                .all(|c| c.segment_spans.first().is_some_and(|s| s.start >= 5)),
+            "pinned prefix must not re-appear in unpinned [前缀选词] candidates"
+        );
     }
 }

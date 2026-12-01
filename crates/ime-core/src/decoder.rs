@@ -317,6 +317,11 @@ impl BilingualDecoder {
                         if char_cnt > 4 && !urec.text.is_ascii() {
                             continue;
                         }
+                        // 长句内部（`!is_whole_input`）仅将用户主动改选/自造的词条（`explicit_count > 0`）作为 `base_cost = 4.8` 子词边注入，
+                        // 防止用户仅按默认展示顺手点选过的两段前缀（如 `尾部偶尔`，`explicit_count == 0`）变身 4.8 分超强整词锁死后续长句。
+                        if !is_whole_input && urec.explicit_count == 0 {
+                            continue;
+                        }
                         if urec.dynamic_score >= 4.5
                             || urec.commit_count >= 2
                             || (is_whole_input && urec.code_key != raw_slice && urec.commit_count >= 1)
@@ -382,13 +387,17 @@ impl BilingualDecoder {
 
                 // 个人动态记忆词频加成（Time-Decay User Boost）：
                 // 1) 整串完全匹配的词条（`edge_is_whole`）享受完整个人记忆提权；
-                // 2) 若整串本身已是词库中的精确词组（`has_exact_whole_word`，如 `zenmehuishi` -> `怎么回事`），
-                //    严格限制内部局部子词块（如 `怎么`、`会是`）的历史词频加成，杜绝两个常用 2 字子词拼凑反超完整的 4 字词条；
-                // 3) 任何局部子词块扣减 `user_boost` 后的基础代价均设有正数下界（`>= 1.2`），严禁步长代价变负。
+                // 2) 多段长句内部的局部子词块（`!edge_is_whole`）严格区分「主动改选记忆（`explicit_choice_count > 0`）」与
+                //    「空格被动接受首选（`explicit_choice_count == 0`）」：日常按空格输入高频虚词（如「不是」「没有」「可以」「同时」）
+                //    仅代表未反对默认首选，在长句内部只给温和熟词加权（`<= 0.85`），防止高频虚词凭累积 `4.5` 分被动习惯加成
+                //    压垮语境实词（如「胃部偶尔不适」被压成「胃部偶尔不是」甚至将「不适」挤出大模型候选池）；
+                //    而用户主动点选教过的专名/偏好词（如人名、特定同音词）在长句内部仍享受最高 `4.5` 分提权；
+                // 3) 若整串本身已是词库中的精确词组（`has_exact_whole_word`，如 `zenmehuishi` -> `怎么回事`），
+                //    同样严格限制内部局部子词块的历史词频加成；任何子词块扣减后的基础代价设有正数下界（`>= 1.2`）。
                 let raw_input_slice = &lattice.input[edge.start..edge.end];
-                let code_boost = if edge.code_key.bytes().filter(|&b| b != b'\'').count()
-                    > raw_input_slice.len()
-                {
+                let code_exceeds_raw =
+                    edge.code_key.bytes().filter(|&b| b != b'\'').count() > raw_input_slice.len();
+                let code_boost = if code_exceeds_raw {
                     user_dict.user_boost(&edge.code_key, &edge.text)
                 } else {
                     0.0
@@ -407,7 +416,14 @@ impl BilingualDecoder {
                     let user_boost = (raw_boost * 0.2).min(0.9);
                     edge_step_cost = (edge_step_cost - user_boost).max(2.2);
                 } else {
-                    let user_boost = raw_boost.min(4.5);
+                    let is_explicit = user_dict.explicit_choice_count(raw_input_slice, &edge.text) > 0
+                        || (code_exceeds_raw
+                            && user_dict.explicit_choice_count(&edge.code_key, &edge.text) > 0);
+                    let user_boost = if is_explicit {
+                        raw_boost.min(4.5)
+                    } else {
+                        (raw_boost * 0.20).min(0.85)
+                    };
                     edge_step_cost = (edge_step_cost - user_boost).max(1.2);
                 }
 
@@ -468,10 +484,51 @@ impl BilingualDecoder {
                         user_dict.bigram_boost(prev_word, &edge.text)
                     };
                     let raw_lex_bg = lexicon.bigram_bonus(prev_word, &edge.text);
-                    let mut bg_bonus = effective_bigram_bonus(lexicon, prev_word, &edge.text) + user_bg;
+                    let direct_lex_bg = effective_bigram_bonus(lexicon, prev_word, &edge.text);
+                    let mut bg_bonus = direct_lex_bg + user_bg;
                     if state.edges.is_empty() {
                         for ctx_w in &context_tail {
                             bg_bonus = bg_bonus.max(effective_bigram_bonus(lexicon, ctx_w, &edge.text));
+                        }
+                    } else if !has_common_exact_whole_word && is_prepredicate_modifier_adverb(prev_word) {
+                        // 跨谓词前状语副词（`S + Adv + P`，如「胃部 + 偶尔 + 不适」「身体 + 偶尔 + 不适」「睡眠 + 严重 + 不足」）
+                        // 二元语法与四字复合词穿透：恢复被中间状语副词截断的主谓/偏正强统计搭配 `bg(S, P)`；
+                        // 若相邻 `Adv -> P` 自身已有正二元加成（如 `已经 -> 完成`），按插值扣除重叠部分，杜绝双重计分。
+                        let mut non_empty_rev = state.edges.iter().rev().filter(|e| !e.text.is_empty());
+                        if let Some(adv_e) = non_empty_rev.next() {
+                            let adv_full_pinyin = !adv_e.is_fuzzy
+                                && adv_e.kind == EdgeKind::ChineseWord
+                                && adv_e.code_key.bytes().filter(|&b| b != b'\'').count()
+                                    == adv_e.end.saturating_sub(adv_e.start);
+                            if adv_full_pinyin {
+                                let mut skip_bg = 0.0f32;
+                                if let Some(earlier_e) = non_empty_rev.next() {
+                                    let earlier_full = !earlier_e.is_fuzzy
+                                        && earlier_e.kind == EdgeKind::ChineseWord
+                                        && earlier_e.code_key.bytes().filter(|&b| b != b'\'').count()
+                                            == earlier_e.end.saturating_sub(earlier_e.start);
+                                    if earlier_full {
+                                        skip_bg = skip_adverbial_bigram_bonus(
+                                            lexicon,
+                                            &earlier_e.text,
+                                            Some(&earlier_e.code_key),
+                                            &adv_e.text,
+                                            edge,
+                                        );
+                                    }
+                                } else {
+                                    for ctx_w in &context_tail {
+                                        skip_bg = skip_bg.max(skip_adverbial_bigram_bonus(
+                                            lexicon,
+                                            ctx_w,
+                                            None,
+                                            &adv_e.text,
+                                            edge,
+                                        ));
+                                    }
+                                }
+                                bg_bonus += (skip_bg - direct_lex_bg * 0.70).max(0.0);
+                            }
                         }
                     }
                     // RC2 步长惩罚豁免：
@@ -933,37 +990,92 @@ impl BilingualDecoder {
         const MAX_PREFIX_CHARS: usize = 200;
         /// 拆短前缀音节（如 `jie` 里的 `ji`）的单字另算上限，只在单音节或句末仅剩一个音节时出现
         const MAX_SPLIT_PREFIX_CHARS: usize = 200;
-        let prev_pinned_entry: Option<(&str, &str)> = if unpinned_start > 0 {
+        let prev_pinned_entry: Option<(usize, &str, &str)> = if unpinned_start > 0 {
             pinned_segments
                 .iter()
                 .filter(|(_, (end, _))| *end <= unpinned_start)
                 .max_by_key(|(_, (end, _))| *end)
-                .map(|(&start, &(end, ref txt))| (txt.as_str(), &lattice.input[start..end]))
+                .map(|(&start, &(end, ref txt))| (start, txt.as_str(), &lattice.input[start..end]))
         } else {
-            context_tail.last().map(|s| (s.as_str(), ""))
+            context_tail.last().map(|s| (0usize, s.as_str(), ""))
         };
+        let earlier_pinned_entry: Option<(&str, Option<&str>)> =
+            prev_pinned_entry.and_then(|(p_start, pw, _)| {
+                if !is_prepredicate_modifier_adverb(pw) {
+                    return None;
+                }
+                if p_start > 0 {
+                    pinned_segments
+                        .iter()
+                        .filter(|(_, (end, _))| *end <= p_start)
+                        .max_by_key(|(_, (end, _))| *end)
+                        .map(|(&s, &(e, ref txt))| (txt.as_str(), Some(&lattice.input[s..e])))
+                } else if unpinned_start > 0 {
+                    context_tail.last().map(|s| (s.as_str(), None))
+                } else {
+                    None
+                }
+            });
         let rank_cost = |e: &LatticeEdge| -> f32 {
             let raw = &lattice.input[e.start..e.end];
-            let ctx_bonus = if let Some((pw, pw_raw)) = prev_pinned_entry {
+            let ctx_bonus = if let Some((_, pw, pw_raw)) = prev_pinned_entry {
                 let lex_bg = if unpinned_start == 0 && e.kind == EdgeKind::ChineseChar {
                     // 句首无锁定词时 `pw` 来自上一句上文：对单字前缀只做温和精确正向参考，避免上一句打乱首音节常用字序
                     lexicon.bigram_bonus(pw, &e.text) * 0.35
                 } else {
                     effective_bigram_bonus(lexicon, pw, &e.text)
                 };
+                let skip_bg = earlier_pinned_entry.map_or(0.0, |(ew, ec)| {
+                    (skip_adverbial_bigram_bonus(lexicon, ew, ec, pw, e) - lex_bg * 0.70).max(0.0)
+                });
+                let copula_adj = if e.end == n
+                    && e.start > 0
+                    && !e.is_fuzzy
+                    && e.kind == EdgeKind::ChineseWord
+                    && e.code_key == "bu'shi"
+                {
+                    if e.text == "不是" && is_non_copula_clause_final_modifier(pw) {
+                        -1.45
+                    } else if e.text == "不时" {
+                        if matches!(pw, "偶尔" | "经常" | "常常" | "反复" | "持续" | "不断") {
+                            -4.85
+                        } else {
+                            -1.45
+                        }
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
                 lex_bg
+                    + skip_bg
+                    + copula_adj
                     + user_dict.bigram_boost(pw, &e.text)
                     + word_pair_collocation_bonus(pw, e)
                     + separable_vo_bonus_from_code(lexicon, pw, pw_raw, e)
             } else {
                 0.0
             };
-            let code_boost = if e.code_key.bytes().filter(|&b| b != b'\'').count() > raw.len() {
+            let code_exceeds = e.code_key.bytes().filter(|&b| b != b'\'').count() > raw.len();
+            let code_boost = if code_exceeds {
                 user_dict.user_boost(&e.code_key, &e.text)
             } else {
                 0.0
             };
-            let u_boost = user_dict.user_boost(raw, &e.text).max(code_boost).min(6.0);
+            let raw_u_boost = user_dict.user_boost(raw, &e.text).max(code_boost);
+            let is_whole_seg = e.start == 0 && e.end == n;
+            let u_boost = if is_whole_seg {
+                raw_u_boost.min(6.0)
+            } else {
+                let is_explicit = user_dict.explicit_choice_count(raw, &e.text) > 0
+                    || (code_exceeds && user_dict.explicit_choice_count(&e.code_key, &e.text) > 0);
+                if is_explicit {
+                    raw_u_boost.min(4.5)
+                } else {
+                    (raw_u_boost * 0.20).min(0.85)
+                }
+            };
             e.base_cost - u_boost - ctx_bonus + if e.is_fuzzy { 1.5 } else { 0.0 }
         };
         let prefix_edges = if unpinned_start < n {
@@ -3191,6 +3303,117 @@ fn grammar_transition_bonus(
         bonus += 1.15;
     }
 
+    // 5. 句末悬空系动词「不是」与谓前频率副词「不时」句法完整性约束：
+    //    - 现代汉语中系动词「不是」不受纯程度副词（非常/十分/极度/稍微/略微/轻微/严重）或存现「有/无」词（略有/稍有/如有/伴有）直接修饰，
+    //      且在频率/持续副词（偶尔/经常/常常/反复/持续）之后若处于句末（`is_end`，无后续宾语/表语，区别于 `偶尔不是很好`），孤立「不是」句法残缺；
+    //    - 「不时」为谓词前频率副词（如「不时出现」），不能在多段短语末尾充当不及物谓语（杜绝 `*偶尔不时`、`*胸口不时`）。
+    if is_end
+        && !edge.is_fuzzy
+        && edge.kind == EdgeKind::ChineseWord
+        && edge.code_key == "bu'shi"
+    {
+        if w == "不是" && is_non_copula_clause_final_modifier(prev_word) {
+            bonus -= 1.45;
+        } else if w == "不时" {
+            bonus -= if matches!(prev_word, "偶尔" | "经常" | "常常" | "反复" | "持续" | "不断") {
+                4.85
+            } else {
+                1.45
+            };
+        }
+    }
+
+    bonus
+}
+
+/// 封闭类谓词前状语副词（频率、程度、时间持续、情态方式）：
+/// 用于恢复汉语 `S + Adv + P`（如「胃部 + 偶尔 + 不适」「身体 + 偶尔 + 不适」「睡眠 + 严重 + 不足」）
+/// 被中间状语截断的一阶马尔可夫词库统计搭配 `bg(S, P)`。
+pub fn is_prepredicate_modifier_adverb(word: &str) -> bool {
+    matches!(
+        word,
+        "偶尔" | "经常" | "常常" | "往往" | "总是" | "老是" | "一向" | "一直"
+            | "依然" | "仍然" | "依旧" | "暂时" | "反复" | "持续" | "不断" | "渐渐" | "逐渐"
+            | "稍微" | "稍许" | "略微" | "有点" | "有些" | "略有" | "稍有" | "偶有" | "常有"
+            | "十分" | "非常" | "特别" | "格外" | "极其" | "极度" | "相当"
+            | "明显" | "严重" | "轻微" | "突然" | "忽然" | "已经" | "曾经" | "刚刚"
+    )
+}
+
+/// 句末孤立无宾语时不能直接接系动词「不是」的程度/频率/存现修饰词
+pub(crate) fn is_non_copula_clause_final_modifier(prev_word: &str) -> bool {
+    matches!(
+        prev_word,
+        "非常" | "十分" | "极度" | "极其" | "格外" | "稍微" | "略微" | "轻微" | "严重"
+            | "偶尔" | "经常" | "常常" | "反复" | "持续" | "不断"
+            | "略有" | "稍有" | "偶有" | "常有" | "如有" | "若有" | "伴有" | "伴随" | "毫无" | "并无"
+    )
+}
+
+/// 计算跨谓词前状语副词 `adv_word` 的 `earlier_word -> edge` 二元统计搭配与四字复合词内聚加成
+pub(crate) fn skip_adverbial_bigram_bonus(
+    lexicon: &CompiledLexicon,
+    earlier_word: &str,
+    earlier_code_opt: Option<&str>,
+    adv_word: &str,
+    edge: &LatticeEdge,
+) -> f32 {
+    if earlier_word.is_empty()
+        || !is_prepredicate_modifier_adverb(adv_word)
+        || edge.is_fuzzy
+        || edge.kind != EdgeKind::ChineseWord
+        || edge.syllable_count < 2
+        || edge.text.is_ascii()
+        || earlier_word.is_ascii()
+        || earlier_word.chars().count() < 2
+        || edge.text.chars().count() < 2
+        || earlier_word == edge.text
+    {
+        return 0.0;
+    }
+    let edge_code_letters = edge.code_key.bytes().filter(|&b| b != b'\'').count();
+    if edge_code_letters != edge.end.saturating_sub(edge.start) {
+        return 0.0;
+    }
+    let bg = effective_bigram_bonus(lexicon, earlier_word, &edge.text);
+    let mut bonus = if bg >= 1.8 {
+        (bg * 0.68).min(3.40)
+    } else {
+        0.0
+    };
+    if earlier_word.chars().count() == 2 && edge.text.chars().count() == 2 {
+        if let Some(ec) = earlier_code_opt {
+            let ec_clean = ec.trim_matches('\'');
+            let wc_clean = edge.code_key.trim_matches('\'');
+            let ec_syls = ec_clean.split('\'').count();
+            if !ec_clean.is_empty() && !wc_clean.is_empty() {
+                let keys_to_try = if ec_syls >= 2 {
+                    vec![format!("{ec_clean}'{wc_clean}")]
+                } else {
+                    crate::decoder::split_raw_pinyin_to_char_spans(ec_clean, 0, ec_clean.len(), earlier_word)
+                        .map(|sps| {
+                            let joined = sps
+                                .iter()
+                                .map(|s| s.code_key.as_str())
+                                .collect::<Vec<_>>()
+                                .join("'");
+                            vec![format!("{joined}'{wc_clean}")]
+                        })
+                        .unwrap_or_default()
+                };
+                let compound_text = format!("{earlier_word}{}", edge.text);
+                for compound_key in keys_to_try {
+                    for id in lexicon.syllable_trie().exact_lookup(&compound_key) {
+                        let entry = lexicon.entry(id);
+                        if entry.text() == compound_text && entry.cost() < 15.6 {
+                            bonus = bonus.max(2.45);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
     bonus
 }
 

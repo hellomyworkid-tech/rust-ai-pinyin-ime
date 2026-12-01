@@ -1389,27 +1389,52 @@ impl KeySession {
         // 若光标移动到了某个拼音音节上，则候选词列表自动联动为该音节起始的候选词（与主流输入法一致）
         if let Some(syl_idx) = self.active_syllable_index() {
             if let Some(syl_span) = self.last_syllable_spans.get(syl_idx).cloned() {
-                let prev_word: Option<String> = if syl_span.start > 0 {
+                let prev_entry: Option<(usize, String)> = if syl_span.start > 0 {
                     self.pinned_segments
                         .iter()
                         .filter(|(_, (end, _))| *end <= syl_span.start)
                         .max_by_key(|(_, (end, _))| *end)
-                        .map(|(_, (_, txt))| txt.clone())
+                        .map(|(&s, (_, txt))| (s, txt.clone()))
                         .or_else(|| {
                             self.last_full_segments
                                 .iter()
                                 .filter(|s| s.end <= syl_span.start)
                                 .max_by_key(|s| s.end)
-                                .map(|s| s.text.clone())
+                                .map(|s| (s.start, s.text.clone()))
                         })
                 } else {
                     None
                 };
-                let mut local_cands = self.core.query_segment_alternatives_with_prev(
+                let earlier_entry: Option<(String, String)> = prev_entry
+                    .as_ref()
+                    .filter(|(_, pw)| ime_core::decoder::is_prepredicate_modifier_adverb(pw))
+                    .and_then(|(p_start, _)| {
+                        if *p_start == 0 {
+                            return None;
+                        }
+                        self.pinned_segments
+                            .iter()
+                            .filter(|(_, (end, _))| *end <= *p_start)
+                            .max_by_key(|(_, (end, _))| *end)
+                            .map(|(&s, &(e, ref txt))| {
+                                (txt.clone(), self.input_buffer[s..e].to_string())
+                            })
+                            .or_else(|| {
+                                self.last_full_segments
+                                    .iter()
+                                    .filter(|s| s.end <= *p_start)
+                                    .max_by_key(|s| s.end)
+                                    .map(|s| (s.text.clone(), s.code_key.clone()))
+                            })
+                    });
+                let mut local_cands = self.core.query_segment_alternatives_with_context(
                     &self.input_buffer,
                     syl_span.start,
                     syl_span.end,
-                    prev_word.as_deref(),
+                    prev_entry.as_ref().map(|(_, pw)| pw.as_str()),
+                    earlier_entry
+                        .as_ref()
+                        .map(|(ew, ec)| (ew.as_str(), Some(ec.as_str()))),
                 );
                 if !self.pinned_segments.is_empty() {
                     local_cands.retain(|c| {

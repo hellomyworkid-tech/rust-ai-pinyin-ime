@@ -14,7 +14,7 @@ import os
 ///    可用性探测与会话 `prewarm()` 一律放到后台低优先级任务中完成，主线程只读锁内缓存。
 @MainActor
 final class AppleChoiceModel: ChoiceModel {
-    nonisolated static let instructions = "你是中文拼音输入法的选词助手。根据上文和拼音，从候选里选出用户最可能想输入的那一项，只输出这一项。"
+    nonisolated static let instructions = "你是中文拼音输入法的选词助手。根据上文和拼音，从候选里选出语义最完整、搭配最自然的那一项（避免选句末悬空未完的虚词组合），只输出这一项。"
 
     private final class SendableSessionBox: @unchecked Sendable {
         let raw: AnyObject
