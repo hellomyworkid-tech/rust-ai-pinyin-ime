@@ -2194,4 +2194,98 @@ mod tests {
         let standalone_bushi = engine.decode("bushi", AppScene::General, "他偶尔");
         assert_eq!(standalone_bushi.candidates[0].text, "不是");
     }
+
+    #[test]
+    fn test_scope_adverb_bigram_bridging_and_context_tail_morpheme_guard() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).expect("load lexicon");
+        let engine = ImeCoreEngine::new(lexicon);
+
+        // 1) 范围/类同副词 `也/都` 跨分词粒度桥接：`啥+也行`、`啥+也不要`、`谁+也行`、`怎么+也行`
+        for (ctx, py, expected) in [
+            ("", "shayexing", "啥也行"),
+            ("吃点什么", "shayexing", "啥也行"),
+            // 上文「随便」末尾黏着语素「便」不得误触发古白话 `bg("便","杀")` 单字减免把首选带偏成「杀也行」
+            ("随便", "shayexing", "啥也行"),
+            ("", "shayebuyao", "啥也不要"),
+            ("", "shuiyexing", "谁也行"),
+            ("", "zenmeyexing", "怎么也行"),
+            ("", "nayexing", "那也行"),
+            ("", "shadouxing", "啥都行"),
+            ("", "luodijigui", "落地机柜"),
+            ("买个", "luodijigui", "落地机柜"),
+            ("", "luodishugui", "落地书柜"),
+            ("", "luodidianshigui", "落地电视柜"),
+            // 把字句处置/致使构式句法约束与口语轻动词 `{弄, 搞} -> 整` 分布同义桥接：
+            ("", "nibawozhenghutule", "你把我整糊涂了"),
+            ("", "bawozhenghutule", "把我整糊涂了"),
+            ("", "zhenghutule", "整糊涂了"),
+            ("", "zhenghutu", "整糊涂"),
+            ("", "nibawogaohutule", "你把我搞糊涂了"),
+            ("", "nibawononghutule", "你把我弄糊涂了"),
+            ("", "nibawozhengbuhuile", "你把我整不会了"),
+            ("", "nibawozhengwuyule", "你把我整无语了"),
+            ("", "nibawozhengxiaole", "你把我整笑了"),
+            ("", "bawozhengmihule", "把我整迷糊了"),
+            ("", "bashiqingzhengmingbaile", "把事情整明白了"),
+            ("", "bayaoshizhengdiule", "把钥匙整丢了"),
+            ("", "bashoujizhenghuaile", "把手机整坏了"),
+            // 常规双字及物动词对照组零误伤：
+            ("", "bashiqingzhengmingle", "把事情证明了"),
+            ("", "batazhengfule", "把他征服了"),
+            ("", "bafangjianzhengliyixia", "把房间整理一下"),
+            // 二次全盘审计对抗边界用例（复数/泛指代词 NP、动量词/局数词 `*把`、未完结定语 `把*`、动词 `把握好`、跨上文 `把`）：
+            ("", "nibawoliawangle", "你把我俩忘了"),
+            ("", "batarendangshazi", "把他人当傻子"),
+            ("", "shangbawojiuyingle", "上把我就赢了"),
+            ("上把", "wojiuyingle", "我就赢了"),
+            ("", "dayibawoxianzoule", "打一把我先走了"),
+            ("打一把", "woxianzoule", "我先走了"),
+            ("", "bazhegezhenxinhuashuole", "把这个真心话说了"),
+            ("", "banidezhenxinhuashuole", "把你的真心话说了"),
+            ("", "nibawohaofencun", "你把握好分寸"),
+            ("老师把", "wozhenghutule", "我整糊涂了"),
+        ] {
+            let out = engine.decode(py, AppScene::General, ctx);
+            assert_eq!(
+                out.candidates[0].text, expected,
+                "unexpected top candidate for ctx={ctx:?} py={py}"
+            );
+        }
+
+        // 2) `shayexing` 经 `bg("啥","也")+bg("也","行")` 桥接、`luodijigui` 经右向中心语复合词 `落地柜` 缩合验证后，
+        //    「傻也行」「杀也行」与音译人名拼凑项「罗迪机柜」「落第机柜」整句代价差均超过 4.5 nat，
+        //    不应再混入整句备选池干扰端侧选词模型
+        for ctx in ["", "吃点什么", "随便"] {
+            let out = engine.decode("shayexing", AppScene::General, ctx);
+            let full_texts: Vec<&str> = out
+                .candidates
+                .iter()
+                .filter(|c| c.consumed_len == "shayexing".len())
+                .map(|c| c.text.as_str())
+                .collect();
+            assert!(
+                !full_texts.contains(&"傻也行") && !full_texts.contains(&"杀也行"),
+                "ctx={ctx:?}: implausible homophone leaked into full-length candidates: {full_texts:?}"
+            );
+        }
+        for ctx in ["", "买个", "机房里放一个"] {
+            let out = engine.decode("luodijigui", AppScene::General, ctx);
+            let full_texts: Vec<&str> = out
+                .candidates
+                .iter()
+                .filter(|c| c.consumed_len == "luodijigui".len())
+                .map(|c| c.text.as_str())
+                .collect();
+            assert!(
+                !full_texts.contains(&"罗迪机柜") && !full_texts.contains(&"落第机柜"),
+                "ctx={ctx:?}: transliterated name leaked into full-length candidates: {full_texts:?}"
+            );
+        }
+    }
 }

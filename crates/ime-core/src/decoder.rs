@@ -484,11 +484,28 @@ impl BilingualDecoder {
                         user_dict.bigram_boost(prev_word, &edge.text)
                     };
                     let raw_lex_bg = lexicon.bigram_bonus(prev_word, &edge.text);
-                    let direct_lex_bg = effective_bigram_bonus(lexicon, prev_word, &edge.text);
+                    let direct_lex_bg = if state.edges.is_empty() {
+                        0.0
+                    } else {
+                        effective_bigram_bonus(lexicon, prev_word, &edge.text)
+                    };
                     let mut bg_bonus = direct_lex_bg + user_bg;
                     if state.edges.is_empty() {
                         for ctx_w in &context_tail {
-                            bg_bonus = bg_bonus.max(effective_bigram_bonus(lexicon, ctx_w, &edge.text));
+                            let raw_ctx_bg = effective_bigram_bonus(lexicon, ctx_w, &edge.text);
+                            // 当上文长度 >= 2 字时，1 字窗口 `ctx_w` 可能是从双字词末尾撕裂出的黏着语素
+                            // （如上文「随便」切出单字「便」撞上古白话 `bg("便", "杀") = 1.266`）：
+                            // 对「撕裂单字尾 -> 句首单字边」做温和折减，避免越过 1.2 阈值误触发单字步长减免，
+                            // 同时保留「尾款 -> 付」（2 字窗口）与「晚饭吃 -> 菜花」（双字词边）的完整加成。
+                            let ctx_bg = if edge.kind == EdgeKind::ChineseChar
+                                && ctx_w.chars().count() == 1
+                                && context_tail.len() >= 2
+                            {
+                                raw_ctx_bg * 0.45
+                            } else {
+                                raw_ctx_bg
+                            };
+                            bg_bonus = bg_bonus.max(ctx_bg);
                         }
                     } else if !has_common_exact_whole_word && is_prepredicate_modifier_adverb(prev_word) {
                         // 跨谓词前状语副词（`S + Adv + P`，如「胃部 + 偶尔 + 不适」「身体 + 偶尔 + 不适」「睡眠 + 严重 + 不足」）
@@ -578,9 +595,7 @@ impl BilingualDecoder {
                             }
                         }
                     }
-                    let context_has_ba = context_tail
-                        .last()
-                        .is_some_and(|w| w == "把" || w.ends_with('把'));
+                    let context_has_ba = context_ends_with_ba_preposition(&context_tail);
                     bg_bonus += grammar_transition_bonus(
                         lexicon,
                         state,
@@ -798,7 +813,7 @@ impl BilingualDecoder {
                 if let Some(best_lead_cost) = lead_edges.first().map(|e| e.base_cost) {
                     let top_first_text = best_seg_spans.first().map(|s| s.text.as_str()).unwrap_or("");
                     for e in lead_edges {
-                        if e.base_cost > best_lead_cost + 3.0 {
+                        if e.base_cost > best_lead_cost + 2.5 {
                             break;
                         }
                         if e.text == top_first_text
@@ -855,7 +870,7 @@ impl BilingualDecoder {
                 // 检查该精确整句是否命中某个次优高频首词的保底锚点
                 if is_pure_full_pinyin_cn
                     && c.segments.len() <= best_seg_cnt + 1
-                    && c.l1_cost <= best_cost + 6.5
+                    && c.l1_cost <= best_cost + 4.5
                 {
                     if let Some(first_sp) = c.segment_spans.first() {
                         if let Some(ai) = leading_anchors.iter().position(|(end, txt)| {
@@ -2620,12 +2635,23 @@ pub(crate) fn effective_bigram_bonus(
         return best;
     }
 
-    // (a) 后词为双字动体词 `V + 了/过/完/着` 的词干回退（如「作业+交了」->「作业+交」）
+    // (a) 后词为 2~3 字动体/状态变化词 `V/Adj + 了/过/完/着` 的词干回退
+    //     （如「作业+交了」->「作业+交」、「搞+糊涂了」->「搞+糊涂」；排除「受不了/吃得了」等可能补语 `X不/得了`）
     let next_aspect_stem: Option<&str> = if next_chars == 2 {
         let mut it = next_word.chars();
         match (it.next(), it.next()) {
             (Some(v), Some(suf)) if matches!(suf, '了' | '过' | '完' | '着') => {
                 Some(&next_word[..v.len_utf8()])
+            }
+            _ => None,
+        }
+    } else if next_chars == 3 {
+        let mut it = next_word.chars();
+        match (it.next(), it.next(), it.next()) {
+            (Some(c1), Some(c2), Some(suf))
+                if matches!(suf, '了' | '过' | '完' | '着') && !matches!(c2, '不' | '得') =>
+            {
+                Some(&next_word[..c1.len_utf8() + c2.len_utf8()])
             }
             _ => None,
         }
@@ -2639,20 +2665,92 @@ pub(crate) fn effective_bigram_bonus(
         }
     }
 
-    // (b) 指示/数词+量词短语或「代词+程度副词」双字前词尾字回退（如「这只+猫」->「只+猫」、「这把+伞」->「把+伞」、「我很+饥饿」->「很+饥饿」）
+    // (a2) 口语致使/处置轻动词分布同义三元组 `{弄, 搞} -> 整` 二元语法投射：
+    //      书面语料充分统计了 `弄/搞 + 补语`（如 `弄糊涂=4.07, 搞糊涂=3.71`、`弄清楚/搞清楚`、`弄明白/搞明白`、`弄到手/搞到手`），
+    //      而口语同义轻动词「整」在书面语中多作定语「整个/整箱」。取 `min(bg(弄, R), bg(搞, R))` 交集可无噪音提取纯致使补语分布。
+    if prev_word == "整" {
+        let shared_direct = lexicon
+            .bigram_bonus("弄", next_word)
+            .min(lexicon.bigram_bonus("搞", next_word));
+        if shared_direct > 0.0 {
+            let b = if next_chars >= 2 {
+                shared_direct * 0.95 + 1.45
+            } else {
+                shared_direct * 0.85
+            };
+            if b > best {
+                best = b;
+            }
+        }
+        if let Some(stem) = next_aspect_stem {
+            let shared_stem = lexicon
+                .bigram_bonus("弄", stem)
+                .min(lexicon.bigram_bonus("搞", stem));
+            if shared_stem > 0.0 {
+                let b = shared_stem * 0.78;
+                if b > best {
+                    best = b;
+                }
+            }
+        }
+    }
+
+    // (b) 指示/数词+量词短语或「代词/疑问词+程度/范围副词」双字前词尾字回退
+    //     （如「这只+猫」->「只+猫」、「这把+伞」->「把+伞」、「我很+饥饿」->「很+饥饿」、「啥也+不要」->「也+不要」）
     if prev_chars == 2 {
         let mut it = prev_word.chars();
         if let (Some(head), Some(tail)) = (it.next(), it.next()) {
-            let is_det_or_num = matches!(
+            let is_det_or_num = (matches!(
                 head,
                 '这' | '那' | '哪' | '每' | '某' | '各' | '另' | '同' | '单' | '首'
-            ) || crate::lattice::is_pure_numeral_char(head);
+            ) || crate::lattice::is_pure_numeral_char(head))
+                && !(head == '首' && tail == '都');
             let is_degree_tail = matches!(tail, '很' | '太' | '真' | '最' | '更' | '挺' | '蛮' | '超');
-            if is_det_or_num || is_degree_tail {
-                let tail_str = &prev_word[head.len_utf8()..];
+            let head_str = &prev_word[..head.len_utf8()];
+            let tail_str = &prev_word[head.len_utf8()..];
+            let is_scope_adverb_tail = matches!(tail, '也' | '都')
+                && (matches!(
+                    head,
+                    '我' | '你' | '他' | '她' | '它' | '咱' | '您' | '谁' | '啥' | '哪'
+                        | '那' | '这' | '再' | '总' | '倒' | '却' | '全' | '各' | '每' | '也'
+                ) || lexicon.bigram_bonus(head_str, tail_str) >= 1.0)
+                && !(next_chars == 1
+                    && matches!(
+                        (tail, next_word),
+                        ('也', "许" | "门" | "先") | ('都', "督" | "市" | "城")
+                    ));
+            if is_det_or_num || is_degree_tail || is_scope_adverb_tail {
                 let b = lexicon.bigram_bonus(tail_str, next_word) * 0.78;
                 if b > best {
                     best = b;
+                }
+            }
+        }
+    }
+
+    // (b2) 范围/类同副词后词 `也X / 都X`（2~3 字，如「也行/都行/也好/也是/也不要/也可以」）跨分词粒度桥接：
+    //      统计语料将副词「也/都」切为独立单字词（`啥 | 也 | 行`、`啥 | 也 | 不要`），而词典预组了 `也X/都X` 导致直接查 `bg(啥, 也行) == 0`。
+    //      仅当语料真实存在 `bg(prev, 也/都) > 0`（3 字后词同时要求 `bg(也/都, tail) > 0`）时才桥接，
+    //      故「傻+也行」「水+也行」「杀+也行」「傻+也不要」均为 0，并排除非副词专名/词汇化词条。
+    if (2..=3).contains(&next_chars)
+        && !matches!(
+            next_word,
+            "也许" | "也门" | "也先" | "都督" | "都市" | "都城" | "都会" | "都尉"
+                | "都护" | "都统" | "都灵" | "都德" | "都铎"
+        )
+    {
+        let mut it = next_word.chars();
+        if let Some(head) = it.next() {
+            if matches!(head, '也' | '都') {
+                let head_str = &next_word[..head.len_utf8()];
+                let tail_str = &next_word[head.len_utf8()..];
+                let b1 = lexicon.bigram_bonus(prev_word, head_str);
+                let b2 = lexicon.bigram_bonus(head_str, tail_str);
+                if b1 > 0.0 && (next_chars == 2 || b2 > 0.0) {
+                    let b = (b1 * 0.85 + b2 * 0.50).min(2.40);
+                    if b > best {
+                        best = b;
+                    }
                 }
             }
         }
@@ -2671,6 +2769,20 @@ pub(crate) fn effective_bigram_bonus(
         let b = b_head.max(b_tail);
         if b > best {
             best = b;
+        }
+    }
+
+    // (c2) 双字修饰词 + 3~4 字偏正复合名词双字中心语回退（如「无线+蓝牙[耳机]」->「无线+耳机」）：
+    //      仅回退到完整双字中心语（不把「电脑」等双字合成词拆成单字「脑」，避免「改善+脑」误匹配「改善+电脑」）。
+    if prev_chars == 2 && (3..=4).contains(&next_chars) {
+        let tail2_start: usize = next_word
+            .chars()
+            .take(next_chars - 2)
+            .map(char::len_utf8)
+            .sum();
+        let b_tail2 = lexicon.bigram_bonus(prev_word, &next_word[tail2_start..]) * 0.82;
+        if b_tail2 > best {
+            best = b_tail2;
         }
     }
 
@@ -2704,6 +2816,131 @@ pub(crate) fn effective_bigram_bonus(
     best
 }
 
+/// 判断词块是否为「把」字处置介词或「主语/副词 + 把」融合前导块（如「把」「你把」「他把」「别把」「先把」），
+/// 严格排除量词（「一把/这把/打一把/买把」）、局数时间词（「上把/下把/把把」）与器物/动词（「火把/扫把/严把」）。
+#[inline]
+fn is_ba_preposition_chunk(s: &str) -> bool {
+    if s == "把" {
+        return true;
+    }
+    let mut chars = s.chars();
+    let Some(c1) = chars.next() else {
+        return false;
+    };
+    let Some(c2) = chars.next() else {
+        return false;
+    };
+    match chars.next() {
+        None => {
+            c2 == '把'
+                && matches!(
+                    c1,
+                    '我' | '你' | '他' | '她' | '它' | '咱' | '您' | '谁' | '别' | '不' | '没'
+                        | '未' | '莫' | '勿' | '先' | '再' | '又' | '还' | '就' | '才' | '都'
+                        | '也' | '只' | '仅' | '总' | '常' | '早' | '已' | '刚' | '快' | '真'
+                        | '直' | '却' | '反' | '竟' | '便' | '即' | '则' | '而' | '并' | '或'
+                        | '若' | '宁' | '非' | '误' | '错' | '该' | '应' | '必' | '可' | '能'
+                        | '会' | '要' | '想' | '去' | '请' | '让' | '得' | '曾' | '更' | '为'
+                        | '忙' | '将'
+                )
+        }
+        Some(c3) => {
+            chars.next().is_none()
+                && c3 == '把'
+                && !crate::lattice::is_pure_numeral_char(c1)
+                && !crate::lattice::is_pure_numeral_char(c2)
+                && !matches!(c1, '这' | '那' | '哪' | '每' | '第')
+                && !matches!(
+                    c2,
+                    '几' | '多' | '半' | '大' | '小' | '数' | '撒' | '手' | '把' | '个'
+                )
+        }
+    }
+}
+
+/// 判断光标前上文末尾是否为处置介词「把」（排除「打一把」「上把」「这把」「火把」「拖把」等量词/局数词/器物词尾）
+#[inline]
+fn context_ends_with_ba_preposition(context_tail: &[String]) -> bool {
+    if context_tail.last().map(String::as_str) != Some("把") {
+        return false;
+    }
+    if context_tail.len() == 1 {
+        return true;
+    }
+    let tail2 = &context_tail[context_tail.len() - 2];
+    if is_ba_preposition_chunk(tail2) {
+        return true;
+    }
+    let Some(c1) = tail2.chars().next() else {
+        return false;
+    };
+    !crate::lattice::is_pure_numeral_char(c1)
+        && !matches!(
+            c1,
+            '这' | '那' | '哪' | '每' | '各' | '某' | '另' | '上' | '下' | '前' | '后' | '头'
+                | '同' | '单' | '首' | '个' | '把' | '几' | '多' | '大' | '小' | '整' | '满'
+                | '火' | '扫' | '拖' | '车' | '门' | '刀' | '枪' | '挡' | '伞' | '壶' | '刹'
+                | '手' | '握' | '扶' | '摇' | '严' | '倒' | '拜' | '撒' | '过' | '玩' | '来'
+                | '买' | '拿' | '洗' | '打' | '带' | '抓' | '捏' | '攥' | '推' | '拉'
+        )
+}
+
+/// 判断以「把」开头的 2~3 字词是否为已完结的「把 + 受事宾语 NP」（如「把我」「把他」「把门」「把事情」「把手机」），
+/// 严格排除未完结的指示/数量/领属定语块（如「把这」「把这个」「把一个」「把所有」「把你的」）以及动词/名词性「把*」词条（如「把握」「把握好」「把手」「把关」）。
+#[inline]
+fn is_fused_ba_object_np(s: &str) -> bool {
+    if s.ends_with('的') {
+        return false;
+    }
+    let mut chars = s.chars();
+    if chars.next() != Some('把') {
+        return false;
+    }
+    let Some(c2) = chars.next() else {
+        return false;
+    };
+    match chars.next() {
+        None => !matches!(
+            c2,
+            '这' | '那' | '哪' | '此' | '该' | '其' | '每' | '有' | '在' | '由' | '与' | '手'
+                | '柄' | '握' | '戏' | '关' | '脉' | '持' | '守' | '控' | '玩' | '捉' | '女'
+                | '头' | '式' | '子' | '儿' | '总' | '酒' | '盏' | '风' | '斋' | '妹' | '尿'
+                | '稳' | '牢' | '住' | '好' | '着' | '弄' | '揽' | '舵' | '位' | '字' | '把'
+                | '角' | '口'
+        ),
+        Some(_c3) => {
+            chars.next().is_none()
+                && (matches!(s, "把大家" | "把大伙")
+                    || (!crate::lattice::is_pure_numeral_char(c2)
+                        && !matches!(
+                            c2,
+                            '这' | '那' | '哪' | '此' | '该' | '其' | '每' | '各' | '某' | '几'
+                                | '多' | '半' | '所' | '全' | '整' | '部' | '大' | '许' | '很'
+                                | '更' | '不' | '相' | '原' | '已' | '应' | '只' | '好' | '握'
+                                | '持' | '玩' | '弄' | '住' | '着' | '妹' | '角' | '口' | '门'
+                                | '交' | '兄'
+                        )))
+        }
+    }
+}
+
+/// 排除方位词、动态助词、语气助词、虚词、性质形容词及抽象派生词缀，仅允许实体中心语单字参与偏正复合词中心语投射
+#[inline]
+fn is_non_head_nominal_tail_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '的' | '了' | '着' | '过' | '得' | '地' | '们' | '子' | '儿' | '头'
+            | '吧' | '吗' | '呢' | '啊' | '呀' | '啦' | '嘛' | '哦' | '噢' | '呗' | '哈' | '呐'
+            | '里' | '上' | '下' | '中' | '内' | '外' | '前' | '后' | '时'
+            | '间' | '性' | '化' | '度' | '率' | '感' | '力' | '人' | '员'
+            | '者' | '家' | '师' | '生' | '没' | '有' | '是' | '在' | '去'
+            | '来' | '法' | '方' | '面' | '点' | '处' | '次' | '个' | '些'
+            | '大' | '小' | '多' | '少' | '高' | '低' | '长' | '短' | '快'
+            | '慢' | '好' | '坏' | '早' | '晚' | '新' | '旧' | '真' | '假'
+            | '深' | '浅' | '美'
+    )
+}
+
 /// 现代汉语语法结构与虚词同音搭配奖励（在 Beam Search 转移时实时消歧「再/在」「吧/把」「的/地/得」「了/乐」）
 fn grammar_transition_bonus(
     lexicon: &CompiledLexicon,
@@ -2717,6 +2954,87 @@ fn grammar_transition_bonus(
     let mut bonus = word_pair_collocation_bonus(prev_word, edge);
     let w = edge.text.as_str();
     let is_end = edge.end == n && edge.start > 0;
+
+    // 0a2. 汉语右向中心语复合名词缩合验证（`[双字修饰词 M] + [2~3字下位名词 XH]` ← 词库三字复合词 `MH`，
+    //      如「落地+机柜/衣柜/书柜/电视柜」←「落地柜」、「折叠+餐桌」←「折叠桌」、「落地+台灯」←「落地灯」）：
+    //      直接在零拷贝音节 Trie 上验证缩合词 `MH` 是否真实收录于词库（零堆内存分配），
+    //      自动拉开真实定中复合词对同音音译人名/生僻词（如 `*罗迪机柜`、`*落第机柜`）的统计差距。
+    if !has_common_exact_whole_word
+        && !edge.is_fuzzy
+        && edge.kind == EdgeKind::ChineseWord
+        && (2..=3).contains(&edge.syllable_count)
+        && !w.is_ascii()
+        && !w.starts_with([
+            '不', '没', '很', '太', '更', '最', '也', '都', '已', '正', '在', '再', '又', '还', '就', '才',
+            '各', '每', '某', '这', '那', '哪',
+        ])
+        && !w.chars().next().is_some_and(crate::lattice::is_pure_numeral_char)
+        && edge.code_key.bytes().filter(|&b| b != b'\'').count() == edge.end.saturating_sub(edge.start)
+    {
+        if let Some(last_char) = w.chars().next_back() {
+            if !is_non_head_nominal_tail_char(last_char) {
+                if let Some(prev_e) = state.edges.iter().rev().find(|e| !e.text.is_empty()) {
+                    if !prev_e.is_fuzzy
+                        && prev_e.kind == EdgeKind::ChineseWord
+                        && prev_e.syllable_count == 2
+                        && prev_e.text.chars().count() == 2
+                        && !prev_e.text.is_ascii()
+                        && !prev_e.text.starts_with([
+                            '第', '不', '没', '无', '非', '别', '莫', '勿', '我', '你', '他', '她',
+                            '它', '咱', '这', '那', '哪', '每', '各', '某', '什', '怎', '如', '多',
+                        ])
+                        && !prev_e
+                            .text
+                            .chars()
+                            .next()
+                            .is_some_and(crate::lattice::is_pure_numeral_char)
+                        && !prev_e.text.ends_with(['了', '着', '过', '完', '的', '得', '个', '不'])
+                        && !(prev_e.text.ends_with('地') && prev_e.code_key.ends_with("'de"))
+                        && !is_prepredicate_modifier_adverb(&prev_e.text)
+                        && !matches!(
+                            prev_e.text.as_str(),
+                            "可以" | "能够" | "应该" | "应当" | "需要" | "必须" | "可能" | "愿意"
+                                | "希望" | "决定" | "准备" | "开始" | "继续" | "一起" | "一同"
+                                | "一块" | "比较" | "超级" | "随便" | "如果" | "因为" | "所以"
+                                | "虽然" | "但是" | "而且" | "或者" | "欧阳" | "司马" | "上官"
+                                | "诸葛" | "东方" | "皇甫" | "慕容" | "宇文" | "长孙" | "令狐"
+                        )
+                        && prev_e.code_key.bytes().filter(|&b| b != b'\'').count()
+                            == prev_e.end.saturating_sub(prev_e.start)
+                        && effective_bigram_bonus(lexicon, &prev_e.text, w) == 0.0
+                    {
+                        let prev_code = prev_e.code_key.trim_matches('\'');
+                        let last_syl = edge
+                            .code_key
+                            .trim_matches('\'')
+                            .rsplit('\'')
+                            .next()
+                            .unwrap_or("");
+                        if !prev_code.is_empty() && !last_syl.is_empty() {
+                            let syl_trie = lexicon.syllable_trie();
+                            if let Some(nd1) = syl_trie.advance_node(0, prev_code) {
+                                if let Some(nd2) = syl_trie.advance_node(nd1, "'") {
+                                    if let Some(nd3) = syl_trie.advance_node(nd2, last_syl) {
+                                        let target_len = prev_e.text.len() + last_char.len_utf8();
+                                        for id in syl_trie.exact_entries(nd3) {
+                                            let et = lexicon.entry(id).text();
+                                            if et.len() == target_len
+                                                && et.starts_with(&prev_e.text)
+                                                && et.ends_with(last_char)
+                                            {
+                                                bonus += 1.75;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     // 0a. 动宾离合词拆插（`V了/V过/V完/V个 + [可选数量/时量补语] + O` 或 `V + 数量/时量补语 + O`，
     //     如「交了+税」「请了+三天+假」「请+一个+假」「休两天+假」「开了+一下午+会」「洗了+个+澡」「睡了+一+觉」）
@@ -2922,6 +3240,144 @@ fn grammar_transition_bonus(
                 if best_vo_cost.is_finite() {
                     // 统一给予温和的话题前置动宾补偿（不按 VO 静态词频拉大「借款(名词高词频)」与「结款(动词)」的差距）
                     bonus += 2.35;
+                }
+            }
+        }
+    }
+
+    // 0d. 现代汉语「把字句」处置/致使构式句法约束与轻动词词库三元组校验（如「你把我整糊涂了」「你把我整无语了」「把事情整复杂了」）：
+    //     1) 禁止跨语块破句粘连：`把 / 你把 / 他把` 之后紧接的代词必然充当 `把` 的受事宾语，绝不能越界与后方动词/副词粘连成主谓块
+    //        （如 `*你把 + [我正]`、`*你把 + [我真(纠错)]`、`*你把 + [我告]`）；仅保留复数/领属/机构亲属定中块（`我们/我的/我家/我国`）；
+    //     2) `[把 + 受事NP]` 之后的谓语中心槽位禁止纯进行副词「正」与感叹程度副词「真」占位（杜绝 `*把我正糊涂了`、`*把我真无语了`），
+    //        并为口语致使轻动词 `整/搞/弄` 补偿孤立单字步长税；
+    //     3) 当词库同时收录 `弄R` 与 `搞R`（如 `弄复杂/搞复杂`、`弄丢了/搞丢了`）时，零拷贝赋予口语同义致使结构 `整 + R` 同等组合支撑。
+    if !has_common_exact_whole_word {
+        let prev_is_ba_prep = if state.edges.is_empty() {
+            context_has_ba
+        } else {
+            is_ba_preposition_chunk(prev_word)
+        };
+        if prev_is_ba_prep
+            && edge.kind == EdgeKind::ChineseWord
+            && w.chars().count() == 2
+        {
+            let mut wc = w.chars();
+            if let (Some(p), Some(second)) = (wc.next(), wc.next()) {
+                let valid_pronoun_np_tail = if edge.is_fuzzy {
+                    matches!(second, '们' | '的' | '家' | '俩' | '人')
+                } else {
+                    matches!(
+                        second,
+                        '们' | '的' | '家' | '俩' | '人' | '我' | '你' | '乡' | '心' | '手' | '物'
+                            | '等' | '辈' | '党' | '州' | '系' | '方' | '处' | '国' | '校' | '司'
+                            | '院' | '店' | '厂' | '军' | '队' | '部' | '组' | '班' | '省' | '市'
+                            | '县' | '村' | '镇' | '妈' | '爸' | '哥' | '姐' | '弟' | '妹' | '叔'
+                            | '姨' | '爷' | '奶' | '娃' | '儿' | '女' | '妻' | '夫'
+                    )
+                };
+                if matches!(p, '我' | '你' | '他' | '她' | '它' | '咱') && !valid_pronoun_np_tail {
+                    bonus -= 5.40;
+                }
+            }
+        }
+
+        let mut rev_non_empty = state.edges.iter().rev().filter(|e| !e.text.is_empty());
+        let prev_e_opt = rev_non_empty.next();
+        let prev2_e_opt = rev_non_empty.next();
+        if let Some(prev_e) = prev_e_opt {
+            // 对齐 `单字主语/副词 + 融合把字宾语`（如 `你+把我`、`他+把我`、`我+把你`）与预组双字词的步长标尺：
+            // 统计语料切分为 `你 | 把 | 我`，而词表融合了 `把我` 导致 `bg("你", "把我") == 0`，使首字 `你` 多背孤立单字税而被 `泥巴+我正` 压过。
+            let curr_is_fused_ba_np = !edge.is_fuzzy
+                && edge.kind == EdgeKind::ChineseWord
+                && is_fused_ba_object_np(w);
+            if curr_is_fused_ba_np
+                && !prev_e.is_fuzzy
+                && prev_e.kind == EdgeKind::ChineseChar
+                && matches!(
+                    prev_e.text.as_str(),
+                    "你" | "我" | "他" | "她" | "它" | "咱" | "您" | "谁" | "别" | "先" | "快"
+                )
+            {
+                bonus += 1.75;
+            }
+
+            let prev_is_fused_ba_np = !prev_e.is_fuzzy
+                && prev_e.kind == EdgeKind::ChineseWord
+                && is_fused_ba_object_np(&prev_e.text);
+            let prev_is_split_ba_np = !prev_e.is_fuzzy
+                && !prev_e.text.is_ascii()
+                && !prev_e.text.ends_with(['了', '着', '过', '完', '的'])
+                && !is_numeral_measure_phrase(&prev_e.text)
+                && !prev_e
+                    .text
+                    .starts_with(['这', '那', '哪', '每', '各', '某', '一', '两', '几', '不', '没', '所', '全', '整'])
+                && (prev2_e_opt.is_some_and(|p2| is_ba_preposition_chunk(&p2.text))
+                    || (prev2_e_opt.is_none() && context_has_ba));
+            if prev_is_fused_ba_np || prev_is_split_ba_np {
+                if w == "真" || (w.starts_with('真') && edge.is_fuzzy) {
+                    bonus -= 3.60;
+                } else if !edge.is_fuzzy && edge.end < n {
+                    if w == "正" {
+                        bonus -= 2.65;
+                    } else if matches!(w, "整" | "搞" | "弄")
+                        && edge.code_key.len() == edge.end.saturating_sub(edge.start)
+                    {
+                        bonus += 3.35;
+                    }
+                }
+            }
+
+            if !edge.is_fuzzy
+                && prev_e.text == "整"
+                && !prev_e.is_fuzzy
+                && prev_e.code_key == "zheng"
+                && !w.is_ascii()
+                && edge.code_key.bytes().filter(|&b| b != b'\'').count()
+                    == edge.end.saturating_sub(edge.start)
+                && effective_bigram_bonus(lexicon, "整", w) == 0.0
+            {
+                let (stem_txt, stem_code) = if w.chars().count() >= 2
+                    && w.ends_with('了')
+                    && edge.code_key.ends_with("'le")
+                    && !w.ends_with("不了")
+                    && !w.ends_with("得了")
+                {
+                    (
+                        &w[..w.len() - '了'.len_utf8()],
+                        edge.code_key
+                            .trim_matches('\'')
+                            .strip_suffix("'le")
+                            .unwrap_or(""),
+                    )
+                } else {
+                    (w, edge.code_key.trim_matches('\''))
+                };
+                if !stem_code.is_empty()
+                    && (stem_txt.chars().count() >= 2 || w.ends_with('了'))
+                    && !matches!(stem_txt, "权" | "钱" | "鬼" | "卫生")
+                {
+                    let syl_trie = lexicon.syllable_trie();
+                    let has_prefixed = |verb_py: &str, verb_ch: char| -> bool {
+                        let Some(n1) = syl_trie.advance_node(0, verb_py) else {
+                            return false;
+                        };
+                        let Some(n2) = syl_trie.advance_node(n1, "'") else {
+                            return false;
+                        };
+                        let Some(n3) = syl_trie.advance_node(n2, stem_code) else {
+                            return false;
+                        };
+                        let want_len = verb_ch.len_utf8() + stem_txt.len();
+                        syl_trie.exact_entries(n3).iter().any(|id| {
+                            let et = lexicon.entry(id).text();
+                            et.len() == want_len
+                                && et.starts_with(verb_ch)
+                                && et.ends_with(stem_txt)
+                        })
+                    };
+                    if has_prefixed("nong", '弄') && has_prefixed("gao", '搞') {
+                        bonus += 4.85;
+                    }
                 }
             }
         }

@@ -413,8 +413,28 @@ impl DualModeAiOrchestrator {
             .candidates
             .first()
             .is_some_and(|c| c.text.chars().count() <= 1 && !c.text.is_ascii());
-        let has_context_or_clause =
-            !surrounding_context.trim().is_empty() || pinyin_input.len() > 8;
+        let has_context = !surrounding_context.trim().is_empty();
+        let has_lexical_context = surrounding_context.chars().any(char::is_alphabetic);
+        let is_chooser = self.inprocess.chooser_is_active();
+        let top_is_fuzzy_l1 = report.candidates.first().is_some_and(|c| {
+            c.tag.starts_with("[纠错") || c.tag.starts_with("[错音·近义")
+        });
+        let top_seg_cnt = report.candidates.first().map_or(0, |c| c.segments.len());
+        let top_char_cnt = report
+            .candidates
+            .first()
+            .map_or(0, |c| c.text.chars().count());
+        let has_context_or_clause = if is_chooser {
+            // 宿主选词器（如 iOS 端侧引导生成模型）只返回贪心选项、无对数似然差值门槛（margin = 0）：
+            // 1) 仅含列表序号或左引号的上文（如 `"1. "`、`"“`）无实质语义上下文，按无上文处理；
+            // 2) 无实质上文时，单段整词或短双段词组（如 `shayexing` -> `啥+也行`、`luodijigui` -> `落地+机柜`）
+            //    已由 L1 词频与统计二元语法精确消歧，仅在首选为纠错项或构成长句（>= 12 字母且 >= 3 段或 >= 5 字）时请求选词器。
+            has_lexical_context
+                || top_is_fuzzy_l1
+                || (pinyin_input.len() >= 12 && (top_seg_cnt >= 3 || top_char_cnt >= 5))
+        } else {
+            has_context || pinyin_input.len() > 8
+        };
 
         // 个人记忆首选默认不让大模型覆盖。例外（都要求有上文，且调用方给得出首选的记忆强度）：
         // - 进程内打分器给的是精确分数，把记忆强度当先验一起裁决（`memory_blocks_scorer` 关掉这个例外）；
@@ -424,7 +444,6 @@ impl DualModeAiOrchestrator {
             .candidates
             .first()
             .is_some_and(|c| c.tag.starts_with("[记忆·上文"));
-        let has_context = !surrounding_context.trim().is_empty();
         // 首选带着个人记忆标签，调用方给的记忆强度却是 0：旧入口 `rerank` 不提供记忆，或者这条记忆来自调用方
         // 查不到的记录。这时先验是 0、也数不出争议，放行就等于让模型无视用户的记忆，所以照旧挡住
         let top_memory_unseen = || {
@@ -481,6 +500,16 @@ impl DualModeAiOrchestrator {
             let mut pool = Vec::new();
             if llm_wanted {
                 pool = select_scoring_pool(&report.candidates);
+                if is_chooser && !has_lexical_context && !top_is_fuzzy_l1 {
+                    if let Some(best_cost) = pool.first().map(|c| c.l1_cost) {
+                        let mut idx = 0usize;
+                        pool.retain(|c| {
+                            let keep = idx == 0 || c.l1_cost <= best_cost + 3.8;
+                            idx += 1;
+                            keep
+                        });
+                    }
+                }
                 if pool.len() >= 2 {
                     let pool_texts: Vec<String> = pool.iter().map(|c| c.text.clone()).collect();
                     // 候选池的指纹也是键的一部分：同一上文 + 拼音下，池会随固定分段（选了前缀候选、再撤销）而变，
@@ -1305,6 +1334,85 @@ mod tests {
                 .filter(|c| c.tag == "[前缀选词]")
                 .all(|c| c.segment_spans.first().is_some_and(|s| s.start >= 5)),
             "pinned prefix must not re-appear in unpinned [前缀选词] candidates"
+        );
+    }
+
+    #[test]
+    fn test_host_chooser_skips_nocontext_short_phrases_and_keeps_long_clauses() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
+        let core = ImeCoreEngine::new(lexicon);
+        let mut ai = DualModeAiOrchestrator::default();
+        ai.cloud_client.config.enabled = true;
+
+        let seen: Arc<Mutex<Vec<ChooserRequest>>> = Arc::default();
+        let seen_clone = Arc::clone(&seen);
+        ai.set_host_chooser(Some(HostChooser::new(
+            "apple-mock",
+            "端侧AI",
+            Arc::new(move |ev| {
+                if let ChooserEvent::Request(req) = ev {
+                    seen_clone.lock().unwrap().push(req);
+                }
+            }),
+        )));
+
+        // 1) 无上文（及纯标点/序号列表上文 `"1. "`、`"“`）+ 2 段短语 `shayexing`（9 字母）：
+        //    L1 已精确给出「啥也行」，零差值门槛的宿主选词器不应被调用
+        for non_lex_ctx in ["", "1. ", "“"] {
+            let l1_sha = core.decode("shayexing", AppScene::General, non_lex_ctx);
+            let rep_sha = ai.rerank("shayexing", non_lex_ctx, AppScene::General, l1_sha.candidates);
+            assert_eq!(rep_sha.candidates[0].text, "啥也行");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "no-context or punctuation-only 2-segment short phrase should not query zero-margin HostChooser"
+        );
+
+        // 2) 有上文时正常调用宿主选词器，且候选池中不含已被解码器剪枝的「傻也行」
+        let l1_ctx = core.decode("shayexing", AppScene::General, "吃点什么");
+        let _ = ai.rerank("shayexing", "吃点什么", AppScene::General, l1_ctx.candidates);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while seen.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        {
+            let reqs = seen.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(reqs[0].candidates[0], "啥也行");
+            assert!(!reqs[0].candidates.contains(&"傻也行".to_string()));
+        }
+        seen.lock().unwrap().clear();
+
+        // 3) 无上文但构成 >= 12 字母且 >= 5 字的双段长分句（如 `huiyiguoquderizi`：`会议/回忆 + 过去的日子`）时，仍正常请求选词器消歧
+        let l1_long2 = core.decode("huiyiguoquderizi", AppScene::General, "");
+        let _ = ai.rerank("huiyiguoquderizi", "", AppScene::General, l1_long2.candidates);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while seen.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !seen.lock().unwrap().is_empty(),
+            "long >=12-letter >=5-char 2-segment clause should still query HostChooser"
+        );
+        seen.lock().unwrap().clear();
+
+        // 4) 无上文但首选为纠错项（如邻键误触 `renfuomeishi`）时，仍可请求选词器
+        let l1_typo = core.decode("renfuomeishi", AppScene::General, "");
+        let _ = ai.rerank("renfuomeishi", "", AppScene::General, l1_typo.candidates);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while seen.lock().unwrap().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert!(
+            !seen.lock().unwrap().is_empty(),
+            "fuzzy typo input without context should still allow HostChooser disambiguation"
         );
     }
 }

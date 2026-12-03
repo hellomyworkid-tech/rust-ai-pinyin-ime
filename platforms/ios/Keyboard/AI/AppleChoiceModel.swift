@@ -14,7 +14,7 @@ import os
 ///    可用性探测与会话 `prewarm()` 一律放到后台低优先级任务中完成，主线程只读锁内缓存。
 @MainActor
 final class AppleChoiceModel: ChoiceModel {
-    nonisolated static let instructions = "你是中文拼音输入法的选词助手。根据上文和拼音，从候选里选出语义最完整、搭配最自然的那一项（避免选句末悬空未完的虚词组合），只输出这一项。"
+    nonisolated static let instructions = "你是中文输入法的语境选词助手。候选已匹配读音并按词频与统计搭配从高到低排列（第1项为词频首选）。请结合上文选出语义最完整、搭配最自然的一项：避免句末悬空未完的虚词组合；保留「啥」「咋」「咱」等自然日常口语词；无明确专名语境时勿将常用词替换为低频音译人名或生僻词。若第1项在当前上文下已通顺自然，优先选第1项；若其他候选在语境搭配上明显更合适则选该项，只输出选中的候选词本身。"
 
     private final class SendableSessionBox: @unchecked Sendable {
         let raw: AnyObject
@@ -148,7 +148,15 @@ final class AppleChoiceModel: ChoiceModel {
     }
 
     static func prompt(for request: IMEChoiceRequest, options: [String]) -> String {
-        "上文：\(request.context)\n拼音：\(request.pinyin)\n候选：\(options.joined(separator: " / "))"
+        let ctx = request.context
+            .components(separatedBy: .newlines)
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let list = options.joined(separator: " / ")
+        if ctx.isEmpty {
+            return "候选（按词频排列）：\(list)"
+        }
+        return "上文：\(ctx)\n候选（按词频排列）：\(list)"
     }
 
     private func takeSession() -> AnyObject? {

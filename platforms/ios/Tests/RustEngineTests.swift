@@ -629,6 +629,35 @@ final class RustEngineTests: XCTestCase {
         controller.tapSyllable(at: 4)
         XCTAssertEqual(controller.pager.candidates.first?.text, "不适")
         controller.resetComposition()
+
+        // 6) 范围副词「也/都」跨粒度桥接与上文末尾黏着语素防护：shayexing 在无上文与「随便」上文下均稳定首选「啥也行」
+        for ch in "shayexing" { controller.typeLetter(ch) }
+        XCTAssertEqual(controller.pager.candidates.first?.text, "啥也行")
+        controller.resetComposition()
+        output.hostText = "随便"
+        controller.hostTextDidChange()
+        for ch in "shayexing" { controller.typeLetter(ch) }
+        XCTAssertEqual(controller.pager.candidates.first?.text, "啥也行")
+        controller.resetComposition()
+
+        // 7) 右向中心语复合词缩合验证（落地+[机]柜 ← 落地柜）：luodijigui 在无上文与「买个」上文下均稳定首选「落地机柜」
+        output.hostText = ""
+        controller.hostTextDidChange()
+        for ch in "luodijigui" { controller.typeLetter(ch) }
+        XCTAssertEqual(controller.pager.candidates.first?.text, "落地机柜")
+        controller.resetComposition()
+        output.hostText = "买个"
+        controller.hostTextDidChange()
+        for ch in "luodijigui" { controller.typeLetter(ch) }
+        XCTAssertEqual(controller.pager.candidates.first?.text, "落地机柜")
+        controller.resetComposition()
+
+        // 8) 把字句处置/致使构式句法约束与轻动词分布同义桥接：nibawozhenghutule 直接首选「你把我整糊涂了」
+        output.hostText = ""
+        controller.hostTextDidChange()
+        for ch in "nibawozhenghutule" { controller.typeLetter(ch) }
+        XCTAssertEqual(controller.pager.candidates.first?.text, "你把我整糊涂了")
+        controller.resetComposition()
     }
 
     /// 一次按键（解码 + JSON + Swift 解码）的耗时。打一句 19 个字母的话再取消，算每键平均

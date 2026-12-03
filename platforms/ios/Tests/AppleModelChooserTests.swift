@@ -175,7 +175,16 @@ final class AppleModelChooserTests: XCTestCase {
 
     func testAppleModelPromptFormat() {
         let prompt = AppleChoiceModel.prompt(for: request(1), options: ["你好", "拟好"])
-        XCTAssertEqual(prompt, "上文：上文\n拼音：ni'hao\n候选：你好 / 拟好")
+        XCTAssertEqual(prompt, "上文：上文\n候选（按词频排列）：你好 / 拟好")
+        let multilineReq = IMEChoiceRequest(id: 3, context: "第一行\n第二行", pinyin: "shi'yan", candidates: ["实验", "誓言"])
+        XCTAssertEqual(
+            AppleChoiceModel.prompt(for: multilineReq, options: ["实验", "誓言"]),
+            "上文：第一行 第二行\n候选（按词频排列）：实验 / 誓言"
+        )
+        let emptyCtxReq = IMEChoiceRequest(id: 2, context: " \n ", pinyin: "luodijigui", candidates: ["落地机柜", "罗迪机柜"])
+        let emptyPrompt = AppleChoiceModel.prompt(for: emptyCtxReq, options: ["落地机柜", "罗迪机柜"])
+        XCTAssertEqual(emptyPrompt, "候选（按词频排列）：落地机柜 / 罗迪机柜")
+        XCTAssertFalse(emptyPrompt.contains("luodijigui"), "候选已由引擎完成音节匹配，不应向端侧小模型暴露拉丁拼音以免触发音译专名偏置")
     }
 
     func testRealAppleModelNeverCrashesWhenUnavailable() async throws {

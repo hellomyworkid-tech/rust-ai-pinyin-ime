@@ -1730,10 +1730,15 @@ pub(crate) fn rescue_start_edges_with_context(
             {
                 continue;
             }
-            if context_tail
-                .iter()
-                .any(|ctx| crate::decoder::effective_bigram_bonus(lexicon, ctx, text) >= 0.90)
-            {
+            if context_tail.iter().any(|ctx| {
+                let bg = crate::decoder::effective_bigram_bonus(lexicon, ctx, text);
+                let eff = if ctx.chars().count() == 1 && context_tail.len() >= 2 {
+                    bg * 0.45
+                } else {
+                    bg
+                };
+                eff >= 0.90
+            }) {
                 to_add.push(LatticeEdge {
                     start: 0,
                     end: sp.end,

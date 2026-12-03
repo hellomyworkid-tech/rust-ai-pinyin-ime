@@ -230,9 +230,47 @@ final class RustEngineAITests: XCTestCase {
         XCTAssertEqual(controller.pager.candidates.first?.text, "实验")
         controller.resetComposition()
 
-        // 再打开：模型的答案回来后按空格上屏的就是它
+        // 无上文时敲 9 字母口语短语 shayexing：L1 已锁定「啥也行」，零差值门槛的 Apple 选词器不应无上下文强行介入覆盖
+        output.hostText = ""
+        controller.hostTextDidChange()
         settings.aiMode = .apple
         ai.apply(settings)
+        model.behavior = .answer("傻也行")
+        let beforeNoCtx = model.requests.count
+        "shayexing".forEach { controller.typeLetter($0) }
+        try? await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(model.requests.count, beforeNoCtx, "无上文短双段词组不应触发 Apple 选词器")
+        XCTAssertEqual(controller.pager.candidates.first?.text, "啥也行")
+        controller.resetComposition()
+
+        // 有上文时（如「随便」），选词器正常收到请求，但「傻也行」已被统计桥接剪枝出候选池，不会顶掉「啥也行」
+        output.hostText = "随便"
+        controller.hostTextDidChange()
+        "shayexing".forEach { controller.typeLetter($0) }
+        for _ in 0..<40 where model.requests.last?.context != "随便" {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.requests.last?.context, "随便")
+        XCTAssertFalse(model.requests.last?.candidates.contains("傻也行") ?? true)
+        XCTAssertEqual(controller.pager.candidates.first?.text, "啥也行")
+        controller.resetComposition()
+
+        // 即使有上文（如「买个」），luodijigui 经右向中心语「落地柜」缩合验证后只剩唯一合理整句「落地机柜」，
+        // 音译人名拼凑项「罗迪机柜」已被剪枝，不会向端侧选词器发起多余请求，更不会被改选为「罗迪机柜」
+        output.hostText = "买个"
+        controller.hostTextDidChange()
+        model.behavior = .answer("罗迪机柜")
+        let beforeLuodi = model.requests.count
+        "luodijigui".forEach { controller.typeLetter($0) }
+        try? await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(model.requests.count, beforeLuodi)
+        XCTAssertEqual(controller.pager.candidates.first?.text, "落地机柜")
+        controller.resetComposition()
+
+        // 再换回明确上文：模型的答案回来后按空格上屏的就是它
+        output.hostText = context
+        controller.hostTextDidChange()
+        model.behavior = .answer("誓言")
         let again = expectation(description: "重新打开后模型的答案再次排到首位")
         again.assertForOverFulfill = false
         controller.onChange = {
