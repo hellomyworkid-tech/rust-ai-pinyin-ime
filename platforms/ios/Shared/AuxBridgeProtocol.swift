@@ -80,6 +80,7 @@ public protocol AuxBridgeProviding: AnyObject {
     /// 用 Apple 端侧模型最小改动整理语音口语文本，返回可取消句柄
     func polishWithAppleModel(text: String,
                               instructions: String,
+                              prewarmedSession: AnyObject?,
                               completion: @escaping @Sendable (String?, NSError?) -> Void) -> AuxCancellable
 }
 

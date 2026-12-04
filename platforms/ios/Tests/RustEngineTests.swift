@@ -660,6 +660,54 @@ final class RustEngineTests: XCTestCase {
         controller.resetComposition()
     }
 
+    func testVoiceVocabularyAndSyllableAlignedHomophoneCorrection() throws {
+        // 模拟用户首次逐字组词输入词库外三字人名「武增吉」（explicit_count = 1）
+        _ = type("wuzengji")
+        for targetChar in ["武", "增", "吉"] {
+            let all = engine.candidates(from: 0, count: 150)
+            let idx = try XCTUnwrap(all.firstIndex { $0.text == targetChar }, "未找到候选字 \(targetChar)")
+            _ = engine.selectCandidate(at: idx)
+        }
+        XCTAssertFalse(engine.isComposing)
+
+        // 模拟用户选词输入「王方」与「晓彤」
+        _ = type("wangfang")
+        for targetChar in ["王", "方"] {
+            let all = engine.candidates(from: 0, count: 120)
+            let idx = try XCTUnwrap(all.firstIndex { $0.text == targetChar }, "未找到候选字 \(targetChar)")
+            _ = engine.selectCandidate(at: idx)
+        }
+        _ = type("xiaotong")
+        for targetChar in ["晓", "彤"] {
+            let all = engine.candidates(from: 0, count: 120)
+            let idx = try XCTUnwrap(all.firstIndex { $0.text == targetChar }, "未找到候选字 \(targetChar)")
+            _ = engine.selectCandidate(at: idx)
+        }
+
+        let vocab = engine.voiceVocabulary(limit: 50)
+        XCTAssertTrue(vocab.contains("武增吉"), "首次显式自造词应立即进入第 1 层语音偏置词表：\(vocab)")
+        XCTAssertTrue(vocab.contains("王方") && vocab.contains("晓彤"), "\(vocab)")
+
+        // 仅上屏 1 次时第 2 层文本纠错保持保守（防单次误选污染）
+        XCTAssertEqual(engine.correctVoiceTranscript("我跟王芳说了"), "我跟王芳说了")
+
+        // 再正常空格上屏 2 次（累计 3 次）确认为稳定个人用词后，第 2 层激活逐字对齐同音纠错
+        for py in ["wuzengji", "wuzengji", "wangfang", "wangfang", "xiaotong", "xiaotong"] {
+            _ = type(py)
+            _ = engine.handle(.space)
+        }
+
+        // 单字散落同音与三字人名纠错命中
+        XCTAssertEqual(
+            engine.correctVoiceTranscript("我刚给王芳、小彤和伍增及发了消息"),
+            "我刚给王方、晓彤和武增吉发了消息"
+        )
+        // 跨词边界零误伤保护
+        XCTAssertEqual(engine.correctVoiceTranscript("希望方法可行"), "希望方法可行")
+        XCTAssertEqual(engine.correctVoiceTranscript("学校通知明天放假"), "学校通知明天放假")
+        XCTAssertEqual(engine.correctVoiceTranscript("老王方才来过"), "老王方才来过")
+    }
+
     /// 一次按键（解码 + JSON + Swift 解码）的耗时。打一句 19 个字母的话再取消，算每键平均
     func testKeystrokeLatency() {
         let letters = Array("jintiantianqihenhao")

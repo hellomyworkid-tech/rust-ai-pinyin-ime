@@ -24,10 +24,6 @@ enum VoicePolishGuard {
         if p.count > o.count + 2 {
             return nil
         }
-        let minAllowed = max(1, Int(Double(o.count) * 0.5))
-        if p.count < minAllowed {
-            return nil
-        }
 
         var remainingCounts: [UnicodeScalar: Int] = [:]
         remainingCounts.reserveCapacity(o.count)
@@ -42,12 +38,20 @@ enum VoicePolishGuard {
                 extraCount += 1
             }
         }
-        if extraCount > max(2, p.count / 8) {
+        if extraCount > max(2, p.count / 6) {
             return nil
         }
 
         let lcs = lcsLength(o, p)
-        if Double(lcs) / Double(p.count) < 0.8 {
+        // 若整理结果完全是原句的保序子序列（零新增字，纯去口头禅/长改口），允许保留至原长 25%（至少 2 字）；
+        // 含同音改字时仍要求保留原长 50% 且保序重合度 >= 75%。
+        let isPureDeletion = extraCount == 0 && lcs == p.count
+        let minRatio = isPureDeletion ? 0.25 : 0.50
+        let minAllowed = max(isPureDeletion ? 2 : 1, Int(Double(o.count) * minRatio))
+        if p.count < minAllowed {
+            return nil
+        }
+        if Double(lcs) / Double(p.count) < 0.75 {
             return nil
         }
 

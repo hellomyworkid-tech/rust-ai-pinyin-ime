@@ -286,6 +286,7 @@ final class OnDeviceTranscriber {
     func finish() async -> String {
         guard !isFinished else { return finalized + volatile }
         isFinished = true
+        flushConverterAndAppendTrailingSilence()
         continuation.finish()
         try? await analyzer.finalizeAndFinishThroughEndOfInput()
         if let task = resultsTask {
@@ -293,6 +294,31 @@ final class OnDeviceTranscriber {
             resultsTask = nil
         }
         return finalized + volatile
+    }
+
+    private func flushConverterAndAppendTrailingSilence() {
+        if let converter,
+           let drainBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 256) {
+            var error: NSError?
+            let status = converter.convert(to: drainBuffer, error: &error) { _, outStatus in
+                outStatus.pointee = .endOfStream
+                return nil
+            }
+            if status != .error && drainBuffer.frameLength > 0 {
+                continuation.yield(AnalyzerInput(buffer: drainBuffer))
+            }
+        }
+        // 补 120ms 静音帧，让端侧声学解码器充分收束句末音节
+        let silenceFrames = AVAudioFrameCount(max(1, Int(targetFormat.sampleRate * 0.12)))
+        if let silence = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: silenceFrames) {
+            silence.frameLength = silenceFrames
+            if let ch = silence.int16ChannelData?[0] {
+                memset(ch, 0, Int(silenceFrames) * MemoryLayout<Int16>.size)
+            } else if let ch = silence.floatChannelData?[0] {
+                memset(ch, 0, Int(silenceFrames) * MemoryLayout<Float>.size)
+            }
+            continuation.yield(AnalyzerInput(buffer: silence))
+        }
     }
 
     func cancel() async {

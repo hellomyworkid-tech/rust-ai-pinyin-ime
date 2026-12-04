@@ -178,6 +178,14 @@ final class InputControllerTests: XCTestCase {
         type("hao")
         controller.space() // RecordingEngine 提交 "<hao>"（非纯小写英文后缀）
         XCTAssertEqual(output.hostText, "我买了iPhone。<hao>")
+
+        // 6. 英文词后打中文句号「。」，随后用语音上屏纯小写英文（如 ok / com）：绝不把上一句的「。」回溯改成「.」
+        output.hostText = "打开GitHub"
+        controller.hostTextDidChange()
+        controller.typeSymbol(".")
+        XCTAssertEqual(output.hostText, "打开GitHub。")
+        controller.commitVoiceTranscript("ok")
+        XCTAssertEqual(output.hostText, "打开GitHub。ok")
     }
 
     // MARK: - 上文

@@ -48,10 +48,15 @@ final class KeyboardViewController: UIInputViewController {
                 }
             },
             vocabulary: { [weak self] in
-                self?.input.engine?.voiceVocabulary(limit: 100) ?? []
+                guard let self else { return [] }
+                let engine = self.input.ensureEngine()
+                _ = engine.reloadUserDictionaryIfChanged()
+                return engine.voiceVocabulary(limit: 100)
             },
             correct: { [weak self] text in
-                self?.input.engine?.correctVoiceTranscript(text) ?? text
+                guard let self else { return text }
+                let engine = self.input.ensureEngine()
+                return engine.correctVoiceTranscript(text)
             },
             polisher: voicePolisher,
             polishEnabled: { [weak self] in
@@ -60,7 +65,7 @@ final class KeyboardViewController: UIInputViewController {
         )
         created.onChange = { [weak self] in self?.render() }
         created.onLevel = { [weak self] level in self?.rootView.voicePanelIfLoaded?.setLevel(level) }
-        created.onCommit = { [weak self] text in self?.input.typeLiteral(text) }
+        created.onCommit = { [weak self] text in self?.input.commitVoiceTranscript(text) }
         voiceStorage = created
         return created
     }
@@ -259,27 +264,37 @@ final class KeyboardViewController: UIInputViewController {
         let center = NotificationCenter.default
         lifecycleObservers = [
             center.addObserver(forName: .NSExtensionHostWillResignActive, object: nil, queue: .main) { [weak self] note in
-                guard let self, self.matchesExtensionContext(note) else { return }
-                KeyboardTrace.event("host.willResignActive", "visible=\(self.isVisible)")
-                if self.isVisible {
-                    self.resignedWhileVisible = true
-                }
-                self.hostInterrupted = true
-                self.voiceStorage?.cancel()
-                self.saveCurrentComposition()
-                if self.rootView.isSettingsExpanded {
-                    self.setSettingsExpanded(false)
-                    self.render()
-                }
-                if self.didRegisterWithCoordinator {
-                    LocalModelCoordinator.shared.controllerDidDisappear(ObjectIdentifier(self))
+                let sender = note.object as AnyObject?
+                MainActor.assumeIsolated {
+                    guard let self, self.matchesExtensionContext(sender: sender) else { return }
+                    KeyboardTrace.event("host.willResignActive", "visible=\(self.isVisible)")
+                    if self.isVisible {
+                        self.resignedWhileVisible = true
+                    }
+                    self.hostInterrupted = true
+                    // 首次请求麦克风权限弹出系统授权框时也会触发 willResignActive：
+                    // 保留 .preparing 阶段等待用户授权返回；已处于收音/识别/整理态时立即中止
+                    if let vc = self.voiceStorage, vc.isActive, vc.phase != .preparing {
+                        vc.cancel()
+                    }
+                    self.saveCurrentComposition()
+                    if self.rootView.isSettingsExpanded {
+                        self.setSettingsExpanded(false)
+                        self.render()
+                    }
+                    if self.didRegisterWithCoordinator {
+                        LocalModelCoordinator.shared.controllerDidDisappear(ObjectIdentifier(self))
+                    }
                 }
             },
             center.addObserver(forName: .NSExtensionHostDidBecomeActive, object: nil, queue: .main) { [weak self] note in
-                guard let self, self.matchesExtensionContext(note) else { return }
-                KeyboardTrace.event("host.didBecomeActive",
-                                    "visible=\(self.isVisible) resigned=\(self.resignedWhileVisible) pending=\(self.appearSetupPending)")
-                self.hostDidBecomeActive()
+                let sender = note.object as AnyObject?
+                MainActor.assumeIsolated {
+                    guard let self, self.matchesExtensionContext(sender: sender) else { return }
+                    KeyboardTrace.event("host.didBecomeActive",
+                                        "visible=\(self.isVisible) resigned=\(self.resignedWhileVisible) pending=\(self.appearSetupPending)")
+                    self.hostDidBecomeActive()
+                }
             }
         ]
 
@@ -289,8 +304,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     /// 同一键盘扩展进程会同时驻留多个宿主应用的控制器，只响应属于自己宿主会话（extensionContext）的通知
-    private func matchesExtensionContext(_ note: Notification) -> Bool {
-        if let expected = extensionContext, let sender = note.object as AnyObject? {
+    private func matchesExtensionContext(sender: AnyObject?) -> Bool {
+        if let expected = extensionContext, let sender {
             return sender === expected
         }
         return true
@@ -683,6 +698,7 @@ final class KeyboardViewController: UIInputViewController {
                 cap.removeFromSuperview()
                 cap.frame = panel.captureContainer.bounds
                 panel.captureContainer.addSubview(cap)
+                rootView.layoutIfNeeded()
             }
         }
         #if DEBUG

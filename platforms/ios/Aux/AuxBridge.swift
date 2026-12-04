@@ -171,10 +171,13 @@ public final class AuxBridge: NSObject, AuxBridgeProviding {
 
     public func polishWithAppleModel(text: String,
                                      instructions: String,
+                                     prewarmedSession: AnyObject?,
                                      completion: @escaping @Sendable (String?, NSError?) -> Void) -> AuxCancellable {
+        let sessionBox = prewarmedSession as? PrewarmedSessionBox
         let task = Task {
             do {
-                let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: instructions)
+                let session = sessionBox?.session
+                    ?? LanguageModelSession(model: SystemLanguageModel.default, instructions: instructions)
                 let maxTokens = min(512, text.count * 2 + 32)
                 let response = try await session.respond(
                     to: text,

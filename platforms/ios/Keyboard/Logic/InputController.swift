@@ -245,6 +245,15 @@ final class InputController {
         insert(text)
     }
 
+    /// 语音识别结果上屏（不触发上一句句号 `。` 的半角回溯升级）
+    func commitVoiceTranscript(_ text: String) {
+        if let engine, engine.isComposing {
+            apply(engine.commitFullSentence())
+        }
+        pendingRetroactiveDot = false
+        insert(text)
+    }
+
     func space() {
         send(.space) { insert(" ") }
     }

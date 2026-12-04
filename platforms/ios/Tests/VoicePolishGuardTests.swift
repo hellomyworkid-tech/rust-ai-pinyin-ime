@@ -55,4 +55,30 @@ final class VoicePolishGuardTests: XCTestCase {
             )
         )
     }
+
+    func testAcceptsLongFillerAndSelfRepairPureDeletion() {
+        XCTAssertEqual(
+            VoicePolishGuard.accept(
+                original: "嗯那个明天下午，不对不对，改成周五开会",
+                polished: "改成周五开会。"
+            ),
+            "改成周五开会。"
+        )
+    }
+
+    func testAcceptsTwoCharHomophoneFixWhileStillBlockingHallucinatedAnswer() {
+        XCTAssertEqual(
+            VoicePolishGuard.accept(
+                original: "你把罗迪机柜发过来",
+                polished: "你把落地机柜发过来。"
+            ),
+            "你把落地机柜发过来。"
+        )
+        XCTAssertNil(
+            VoicePolishGuard.accept(
+                original: "明天天气怎么样",
+                polished: "明天天气晴朗。"
+            )
+        )
+    }
 }

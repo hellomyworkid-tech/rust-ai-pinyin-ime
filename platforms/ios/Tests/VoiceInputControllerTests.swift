@@ -26,11 +26,16 @@ final class VoiceInputControllerTests: XCTestCase {
 
     private final class FakePolisher: VoicePolishing {
         var knownAvailability: Bool?
+        var prewarmCount = 0
         var calls: [String] = []
         var handler: ((String) async -> String?)?
 
         init(available: Bool? = true) {
             self.knownAvailability = available
+        }
+
+        func prewarm() {
+            prewarmCount += 1
         }
 
         func refreshAvailability() async -> Bool {
@@ -83,7 +88,7 @@ final class VoiceInputControllerTests: XCTestCase {
         XCTAssertEqual(fake.starts.count, 1)
         XCTAssertEqual(fake.starts.first?.locale, "zh_CN")
         XCTAssertEqual(fake.starts.first?.contextualStrings, [])
-        XCTAssertEqual(fake.starts.first?.maxDuration, 60)
+        XCTAssertEqual(fake.starts.first?.maxDuration, 180)
         XCTAssertEqual(events, ["change:preparing", "start"])
 
         controller.voiceSessionDidBeginListening()
@@ -146,6 +151,7 @@ final class VoiceInputControllerTests: XCTestCase {
         }
 
         controller.begin(hasFullAccess: true)
+        XCTAssertEqual(polisher.prewarmCount, 1)
         controller.voiceSessionDidBeginListening()
         controller.finish()
         controller.voiceSessionDidFinish(transcript: "嗯那个我明天，不对，后天下午三点到")
@@ -177,6 +183,7 @@ final class VoiceInputControllerTests: XCTestCase {
         }
 
         controller.begin(hasFullAccess: true)
+        XCTAssertEqual(polisher.prewarmCount, 1)
         controller.voiceSessionDidBeginListening()
         controller.finish()
         controller.voiceSessionDidFinish(transcript: "明天天气怎么样")
@@ -207,6 +214,7 @@ final class VoiceInputControllerTests: XCTestCase {
         controller.onCommit = { committed.append($0) }
 
         controller.begin(hasFullAccess: true)
+        XCTAssertEqual(polisher.prewarmCount, 1)
         controller.voiceSessionDidBeginListening()
         controller.finish()
         controller.voiceSessionDidFinish(transcript: "嗯那个我明天，不对，后天下午三点到")
@@ -254,6 +262,7 @@ final class VoiceInputControllerTests: XCTestCase {
         )
         c2.onCommit = { committed2.append($0) }
         c2.begin(hasFullAccess: true)
+        XCTAssertEqual(polisherDisabled.prewarmCount, 0)
         c2.voiceSessionDidBeginListening()
         c2.finish()
         c2.voiceSessionDidFinish(transcript: "嗯那个明天下午三点开会")

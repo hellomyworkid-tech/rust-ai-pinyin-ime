@@ -51,7 +51,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     private static let evictThresholdBytes = 48 * 1024 * 1024
     private static let minRequiredBytes = 24 * 1024 * 1024
     private static let defaultLocaleIdentifier = "zh_CN"
-    private static let defaultMaxDuration: TimeInterval = 60
+    private static let defaultMaxDuration: TimeInterval = 180
     private static let polishLengthRange = 6...400
 
     private let makeSession: @MainActor (AuxVoiceSessionDelegate) -> AuxVoiceSession?
@@ -127,8 +127,11 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             return
         }
 
-        if polishEnabled(), let polisher, polisher.knownAvailability == nil {
-            Task { _ = await polisher.refreshAvailability() }
+        if polishEnabled(), let polisher {
+            polisher.prewarm()
+            if polisher.knownAvailability == nil {
+                Task { _ = await polisher.refreshAvailability() }
+            }
         }
 
         transcript = ""

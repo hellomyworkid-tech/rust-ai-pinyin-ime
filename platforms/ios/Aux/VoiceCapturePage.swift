@@ -28,7 +28,38 @@ enum VoiceCapturePage {
       let ctx = null;
       let source = null;
       let processor = null;
+      let wakeLock = null;
       let active = false;
+
+      async function acquireWakeLock() {
+        if (!active || wakeLock) return;
+        try {
+          if (navigator.wakeLock && navigator.wakeLock.request) {
+            const sentinel = await navigator.wakeLock.request('screen');
+            if (!active) {
+              try { await sentinel.release(); } catch (_) {}
+              return;
+            }
+            wakeLock = sentinel;
+            sentinel.addEventListener('release', () => {
+              if (wakeLock === sentinel) wakeLock = null;
+            });
+          }
+        } catch (_) {}
+      }
+
+      function releaseWakeLock() {
+        if (!wakeLock) return;
+        const holding = wakeLock;
+        wakeLock = null;
+        try { holding.release().catch(() => {}); } catch (_) {}
+      }
+
+      document.addEventListener('visibilitychange', () => {
+        if (active && document.visibilityState === 'visible') {
+          acquireWakeLock();
+        }
+      });
 
       function encodeBase64(bytes) {
         const chunkSize = 0x8000;
@@ -42,6 +73,7 @@ enum VoiceCapturePage {
 
       function cleanup() {
         active = false;
+        releaseWakeLock();
         if (processor) {
           try { processor.onaudioprocess = null; } catch (_) {}
           try { processor.disconnect(); } catch (_) {}
@@ -82,14 +114,23 @@ enum VoiceCapturePage {
             },
             video: false
           });
+          stream.getAudioTracks().forEach((t) => {
+            t.onended = function() {
+              if (active) {
+                cleanup();
+                post({ t: 'ended' });
+              }
+            };
+          });
           const AudioCtx = window.AudioContext || window.webkitAudioContext;
           ctx = new AudioCtx();
           if (ctx.state !== 'running') {
             await ctx.resume();
           }
           source = ctx.createMediaStreamSource(stream);
-          processor = ctx.createScriptProcessor(4096, 1, 1);
+          processor = ctx.createScriptProcessor(2048, 1, 1);
           active = true;
+          acquireWakeLock();
           processor.onaudioprocess = function(e) {
             if (!active || !ctx) return;
             const input = e.inputBuffer.getChannelData(0);
