@@ -1,0 +1,371 @@
+import UIKit
+import XCTest
+
+@MainActor
+final class VoiceInputControllerTests: XCTestCase {
+    private final class FakeVoiceSession: NSObject, AuxVoiceSession {
+        let captureView = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
+        var starts: [(locale: String, contextualStrings: [String], maxDuration: TimeInterval)] = []
+        var finishCount = 0
+        var cancelCount = 0
+        var onStart: (() -> Void)?
+
+        func start(localeIdentifier: String, contextualStrings: [String], maxDuration: TimeInterval) {
+            starts.append((localeIdentifier, contextualStrings, maxDuration))
+            onStart?()
+        }
+
+        func finish() {
+            finishCount += 1
+        }
+
+        func cancel() {
+            cancelCount += 1
+        }
+    }
+
+    private final class FakePolisher: VoicePolishing {
+        var knownAvailability: Bool?
+        var calls: [String] = []
+        var handler: ((String) async -> String?)?
+
+        init(available: Bool? = true) {
+            self.knownAvailability = available
+        }
+
+        func refreshAvailability() async -> Bool {
+            knownAvailability ?? false
+        }
+
+        func polish(_ text: String) async -> String? {
+            calls.append(text)
+            if let handler {
+                return await handler(text)
+            }
+            return nil
+        }
+    }
+
+    func testNoFullAccessDoesNotCreateSession() {
+        var sessionCreated = false
+        let controller = VoiceInputController(
+            makeSession: { _ in
+                sessionCreated = true
+                return FakeVoiceSession()
+            },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {}
+        )
+
+        controller.begin(hasFullAccess: false)
+
+        XCTAssertFalse(sessionCreated)
+        XCTAssertEqual(controller.phase, .failed(.noFullAccess))
+        XCTAssertFalse(VoiceInputController.VoiceFailure.noFullAccess.showsOpenAppLink)
+    }
+
+    func testNormalFlowNotifiesChangeBeforeStartAndNormalizesCommit() {
+        let fake = FakeVoiceSession()
+        var events: [String] = []
+        var committed: [String] = []
+
+        let controller = VoiceInputController(
+            makeSession: { _ in fake },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {}
+        )
+        controller.onChange = { events.append("change:\(controller.phase)") }
+        controller.onCommit = { committed.append($0) }
+        fake.onStart = { events.append("start") }
+
+        controller.begin(hasFullAccess: true)
+
+        XCTAssertEqual(fake.starts.count, 1)
+        XCTAssertEqual(fake.starts.first?.locale, "zh_CN")
+        XCTAssertEqual(fake.starts.first?.contextualStrings, [])
+        XCTAssertEqual(fake.starts.first?.maxDuration, 60)
+        XCTAssertEqual(events, ["change:preparing", "start"])
+
+        controller.voiceSessionDidBeginListening()
+        XCTAssertEqual(controller.phase, .listening)
+
+        controller.voiceSessionDidUpdateTranscript("你好 ，")
+        XCTAssertEqual(controller.transcript, "你好，")
+
+        controller.finish()
+        XCTAssertEqual(controller.phase, .finalizing)
+        XCTAssertEqual(fake.finishCount, 1)
+
+        controller.voiceSessionDidFinish(transcript: "你好 ，世界")
+        XCTAssertEqual(committed, ["你好，世界"])
+        XCTAssertEqual(controller.phase, .idle)
+        XCTAssertEqual(controller.transcript, "")
+    }
+
+    func testVocabularyForwardedAndCorrectionAppliedBeforeCommit() {
+        let fake = FakeVoiceSession()
+        var committed: [String] = []
+
+        let controller = VoiceInputController(
+            makeSession: { _ in fake },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {},
+            vocabulary: { ["王方", "晓彤"] },
+            correct: { $0.replacingOccurrences(of: "王芳", with: "王方") }
+        )
+        controller.onCommit = { committed.append($0) }
+
+        controller.begin(hasFullAccess: true)
+        XCTAssertEqual(fake.starts.first?.contextualStrings, ["王方", "晓彤"])
+
+        controller.voiceSessionDidBeginListening()
+        controller.finish()
+        controller.voiceSessionDidFinish(transcript: "我跟王芳说了")
+
+        XCTAssertEqual(committed, ["我跟王方说了"])
+        XCTAssertEqual(controller.phase, .idle)
+    }
+
+    func testPolishFlowCommitsAcceptedResult() async {
+        let fake = FakeVoiceSession()
+        let polisher = FakePolisher(available: true)
+        polisher.handler = { _ in "我后天下午三点到。" }
+
+        var committed: [String] = []
+        let done = expectation(description: "polished commit")
+        let controller = VoiceInputController(
+            makeSession: { _ in fake },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {},
+            polisher: polisher,
+            polishEnabled: { true }
+        )
+        controller.onCommit = {
+            committed.append($0)
+            done.fulfill()
+        }
+
+        controller.begin(hasFullAccess: true)
+        controller.voiceSessionDidBeginListening()
+        controller.finish()
+        controller.voiceSessionDidFinish(transcript: "嗯那个我明天，不对，后天下午三点到")
+
+        XCTAssertEqual(controller.phase, .polishing)
+        await fulfillment(of: [done], timeout: 2)
+        XCTAssertEqual(polisher.calls, ["嗯那个我明天，不对，后天下午三点到"])
+        XCTAssertEqual(committed, ["我后天下午三点到。"])
+        XCTAssertEqual(controller.phase, .idle)
+    }
+
+    func testPolishRejectedByGuardFallsBackToBaseText() async {
+        let fake = FakeVoiceSession()
+        let polisher = FakePolisher(available: true)
+        polisher.handler = { _ in "明天天气晴，气温十五度。" }
+
+        var committed: [String] = []
+        let done = expectation(description: "fallback commit")
+        let controller = VoiceInputController(
+            makeSession: { _ in fake },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {},
+            polisher: polisher,
+            polishEnabled: { true }
+        )
+        controller.onCommit = {
+            committed.append($0)
+            done.fulfill()
+        }
+
+        controller.begin(hasFullAccess: true)
+        controller.voiceSessionDidBeginListening()
+        controller.finish()
+        controller.voiceSessionDidFinish(transcript: "明天天气怎么样")
+
+        await fulfillment(of: [done], timeout: 2)
+        XCTAssertEqual(committed, ["明天天气怎么样"])
+        XCTAssertEqual(controller.phase, .idle)
+    }
+
+    func testFinishDuringPolishingImmediatelyCommitsBaseAndIgnoresLatePolish() async {
+        let fake = FakeVoiceSession()
+        let polisher = FakePolisher(available: true)
+        var resumePolish: CheckedContinuation<String?, Never>?
+        polisher.handler = { _ in
+            await withCheckedContinuation { cont in
+                resumePolish = cont
+            }
+        }
+
+        var committed: [String] = []
+        let controller = VoiceInputController(
+            makeSession: { _ in fake },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {},
+            polisher: polisher,
+            polishEnabled: { true }
+        )
+        controller.onCommit = { committed.append($0) }
+
+        controller.begin(hasFullAccess: true)
+        controller.voiceSessionDidBeginListening()
+        controller.finish()
+        controller.voiceSessionDidFinish(transcript: "嗯那个我明天，不对，后天下午三点到")
+
+        XCTAssertEqual(controller.phase, .polishing)
+        await Task.yield()
+
+        controller.finish()
+        XCTAssertEqual(committed, ["嗯那个我明天，不对，后天下午三点到"])
+        XCTAssertEqual(controller.phase, .idle)
+
+        resumePolish?.resume(returning: "我后天下午三点到。")
+        for _ in 0..<5 { await Task.yield() }
+        XCTAssertEqual(committed, ["嗯那个我明天，不对，后天下午三点到"])
+    }
+
+    func testPolishSkippedWhenDisabledUnavailableOrTooShort() {
+        let fake1 = FakeVoiceSession()
+        let polisherUnavailable = FakePolisher(available: false)
+        var committed1: [String] = []
+        let c1 = VoiceInputController(
+            makeSession: { _ in fake1 },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {},
+            polisher: polisherUnavailable,
+            polishEnabled: { true }
+        )
+        c1.onCommit = { committed1.append($0) }
+        c1.begin(hasFullAccess: true)
+        c1.voiceSessionDidBeginListening()
+        c1.finish()
+        c1.voiceSessionDidFinish(transcript: "嗯那个明天下午三点开会")
+        XCTAssertEqual(committed1, ["嗯那个明天下午三点开会"])
+        XCTAssertTrue(polisherUnavailable.calls.isEmpty)
+
+        let fake2 = FakeVoiceSession()
+        let polisherDisabled = FakePolisher(available: true)
+        var committed2: [String] = []
+        let c2 = VoiceInputController(
+            makeSession: { _ in fake2 },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {},
+            polisher: polisherDisabled,
+            polishEnabled: { false }
+        )
+        c2.onCommit = { committed2.append($0) }
+        c2.begin(hasFullAccess: true)
+        c2.voiceSessionDidBeginListening()
+        c2.finish()
+        c2.voiceSessionDidFinish(transcript: "嗯那个明天下午三点开会")
+        XCTAssertEqual(committed2, ["嗯那个明天下午三点开会"])
+        XCTAssertTrue(polisherDisabled.calls.isEmpty)
+
+        let fake3 = FakeVoiceSession()
+        let polisherShort = FakePolisher(available: true)
+        var committed3: [String] = []
+        let c3 = VoiceInputController(
+            makeSession: { _ in fake3 },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {},
+            polisher: polisherShort,
+            polishEnabled: { true }
+        )
+        c3.onCommit = { committed3.append($0) }
+        c3.begin(hasFullAccess: true)
+        c3.voiceSessionDidBeginListening()
+        c3.finish()
+        c3.voiceSessionDidFinish(transcript: "好的收到")
+        XCTAssertEqual(committed3, ["好的收到"])
+        XCTAssertTrue(polisherShort.calls.isEmpty)
+    }
+
+    func testModelNotInstalledFailureShowsOpenAppLink() {
+        let fake = FakeVoiceSession()
+        let controller = VoiceInputController(
+            makeSession: { _ in fake },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {}
+        )
+
+        controller.begin(hasFullAccess: true)
+        controller.voiceSessionDidFail(code: VoiceErrorCode.modelNotInstalled.rawValue, message: "missing")
+
+        XCTAssertEqual(controller.phase, .failed(.modelNotInstalled))
+        XCTAssertTrue(VoiceInputController.VoiceFailure.modelNotInstalled.showsOpenAppLink)
+        XCTAssertTrue(VoiceInputController.VoiceFailure.microphoneDenied.showsOpenAppLink)
+    }
+
+    func testCallbacksAfterCancelAreIgnored() {
+        let fake = FakeVoiceSession()
+        var committed: [String] = []
+        let controller = VoiceInputController(
+            makeSession: { _ in fake },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {}
+        )
+        controller.onCommit = { committed.append($0) }
+
+        controller.begin(hasFullAccess: true)
+        controller.voiceSessionDidBeginListening()
+        controller.cancel()
+
+        XCTAssertEqual(fake.cancelCount, 1)
+        XCTAssertEqual(controller.phase, .idle)
+
+        controller.voiceSessionDidUpdateTranscript("不应该出现")
+        controller.voiceSessionDidFinish(transcript: "不应该提交")
+
+        XCTAssertEqual(controller.transcript, "")
+        XCTAssertTrue(committed.isEmpty)
+        XCTAssertEqual(controller.phase, .idle)
+    }
+
+    func testWhitespaceOnlyResultIsNotCommitted() {
+        let fake = FakeVoiceSession()
+        var committed: [String] = []
+        let controller = VoiceInputController(
+            makeSession: { _ in fake },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {}
+        )
+        controller.onCommit = { committed.append($0) }
+
+        controller.begin(hasFullAccess: true)
+        controller.voiceSessionDidBeginListening()
+        controller.finish()
+        controller.voiceSessionDidFinish(transcript: "   \n\t  ")
+
+        XCTAssertTrue(committed.isEmpty)
+        XCTAssertEqual(controller.phase, .idle)
+    }
+
+    func testLowMemoryEvictsAndFailsWhileZeroMeansUnlimited() {
+        var evictCount = 0
+        var sessionCreated = false
+        let lowMem = VoiceInputController(
+            makeSession: { _ in
+                sessionCreated = true
+                return FakeVoiceSession()
+            },
+            availableMemory: { 10 * 1024 * 1024 },
+            evictHeavyModels: { evictCount += 1 }
+        )
+
+        lowMem.begin(hasFullAccess: true)
+        XCTAssertEqual(evictCount, 1)
+        XCTAssertFalse(sessionCreated)
+        XCTAssertEqual(lowMem.phase, .failed(.lowMemory))
+
+        let fake = FakeVoiceSession()
+        var unlimitedEvicts = 0
+        let unlimited = VoiceInputController(
+            makeSession: { _ in fake },
+            availableMemory: { 0 },
+            evictHeavyModels: { unlimitedEvicts += 1 }
+        )
+        unlimited.begin(hasFullAccess: true)
+        XCTAssertEqual(unlimitedEvicts, 0)
+        XCTAssertEqual(fake.starts.count, 1)
+        XCTAssertEqual(unlimited.phase, .preparing)
+    }
+}

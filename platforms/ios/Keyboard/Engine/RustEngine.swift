@@ -194,6 +194,24 @@ final class RustEngine: IMEEngine {
         ime_engine_reload_user_dict(handle) == 1
     }
 
+    func voiceVocabulary(limit: Int) -> [String] {
+        guard limit > 0,
+              let data = take(ime_engine_voice_vocabulary(handle, UInt32(clamping: limit))),
+              let words = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return words
+    }
+
+    func correctVoiceTranscript(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        let data = text.withCString { take(ime_engine_correct_voice_text(handle, $0)) }
+        guard let data, let corrected = String(data: data, encoding: .utf8) else {
+            return text
+        }
+        return corrected
+    }
+
     /// 这个构建是否带本地模型支持（Rust 库编译时是否启用了 llama）
     static var supportsLocalModel: Bool { ime_llm_supported() }
 

@@ -23,6 +23,7 @@ struct AIPinyinApp: App {
             .environmentObject(model.downloads)
             .environmentObject(model.lexicon)
             .environmentObject(model.apple)
+            .environmentObject(model.voice)
             .environmentObject(model.keyboard)
             .environmentObject(model.network)
             // 第一次打开时下载完整词库，失败了下次打开、回到前台时再试

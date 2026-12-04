@@ -3918,7 +3918,7 @@ fn extract_context_tail_words(context: &str) -> Vec<String> {
 }
 
 /// 将无 `'` 分隔符的用户词条原始拼音区间 `[start..end]` 按汉字个数拆分为逐字对应的 `SegmentSpan`
-fn split_raw_pinyin_to_char_spans(
+pub(crate) fn split_raw_pinyin_to_char_spans(
     input: &str,
     start: usize,
     end: usize,

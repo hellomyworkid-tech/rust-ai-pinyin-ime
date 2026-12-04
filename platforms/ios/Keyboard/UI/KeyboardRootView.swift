@@ -17,12 +17,14 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     private(set) var gridIfLoaded: CandidateGridView?
     private(set) var symbolPanelIfLoaded: SymbolPanelView?
     private(set) var settingsPanelIfLoaded: QuickSettingsPanelView?
+    private(set) var voicePanelIfLoaded: VoiceInputPanelView?
 
     var onCreateStrip: ((CompositionStripView) -> Void)?
     var onCreateBar: ((CandidateBarView) -> Void)?
     var onCreateGrid: ((CandidateGridView) -> Void)?
     var onCreateSymbolPanel: ((SymbolPanelView) -> Void)?
     var onCreateSettingsPanel: ((QuickSettingsPanelView) -> Void)?
+    var onCreateVoicePanel: ((VoiceInputPanelView) -> Void)?
 
     var strip: CompositionStripView {
         if let existing = stripIfLoaded { return existing }
@@ -75,6 +77,16 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         return created
     }
 
+    var voicePanel: VoiceInputPanelView {
+        if let existing = voicePanelIfLoaded { return existing }
+        let created = VoiceInputPanelView()
+        voicePanelIfLoaded = created
+        insertSubview(created, belowSubview: preview)
+        onCreateVoicePanel?(created)
+        setNeedsLayout()
+        return created
+    }
+
     /// 撑出键盘高度的隐形视图
     private let heightSpacer = UIView()
     private let heightConstraint: NSLayoutConstraint
@@ -105,6 +117,14 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var isSymbolPanelVisible = false {
         didSet {
             guard isSymbolPanelVisible != oldValue else { return }
+            updateVisibility()
+            setNeedsLayout()
+        }
+    }
+
+    var isVoiceActive = false {
+        didSet {
+            guard isVoiceActive != oldValue else { return }
             updateVisibility()
             setNeedsLayout()
         }
@@ -198,12 +218,14 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         gridIfLoaded?.frame = keysFrame
         symbolPanelIfLoaded?.frame = isComposing ? keysFrame : bounds
         settingsPanelIfLoaded?.frame = keysFrame
+        voicePanelIfLoaded?.frame = keysFrame
         toolbar.horizontalInset = barInset
         stripIfLoaded?.horizontalInset = barInset
         barIfLoaded?.horizontalInset = barInset
         gridIfLoaded?.horizontalInset = barInset
         symbolPanelIfLoaded?.horizontalInset = barInset
         settingsPanelIfLoaded?.horizontalInset = barInset
+        voicePanelIfLoaded?.horizontalInset = barInset
         if unfolded && !landscape {
             keyboard.horizontalInset = 0
             keyboard.leftSafeInset = safeAreaInsets.left
@@ -217,8 +239,9 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
 
     private func updateVisibility() {
         let showGrid = isComposing && isGridExpanded
-        let showSettings = !isComposing && isSettingsExpanded
-        let showSymbols = isSymbolPanelVisible && !showSettings && !showGrid
+        let showVoice = isVoiceActive && !isComposing
+        let showSettings = !isComposing && isSettingsExpanded && !showVoice
+        let showSymbols = isSymbolPanelVisible && !showSettings && !showGrid && !showVoice
         toolbar.isHidden = isComposing || showSymbols
         if isComposing {
             _ = strip
@@ -229,10 +252,12 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         if showGrid { _ = grid }
         if showSymbols { _ = symbolPanel }
         if showSettings { _ = settingsPanel }
+        if showVoice { _ = voicePanel }
         gridIfLoaded?.isHidden = !showGrid
         symbolPanelIfLoaded?.isHidden = !showSymbols
         settingsPanelIfLoaded?.isHidden = !showSettings
-        keyboard.isHidden = showGrid || showSettings || showSymbols
+        voicePanelIfLoaded?.isHidden = !showVoice
+        keyboard.isHidden = showGrid || showSettings || showSymbols || showVoice
         if keyboard.isHidden { preview.hide() }
     }
 
@@ -250,6 +275,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             existing.removeLinkHosts()
             existing.removeFromSuperview()
             settingsPanelIfLoaded = nil
+        }
+        if let existing = voicePanelIfLoaded, existing.isHidden {
+            existing.removeLinkHost()
+            existing.removeFromSuperview()
+            voicePanelIfLoaded = nil
         }
     }
 }

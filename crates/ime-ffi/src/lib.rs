@@ -52,7 +52,8 @@ use std::time::{Duration, Instant, SystemTime};
 /// 接口版本。2：新增 `ime_engine_candidates`、`ime_engine_reload_user_dict`；空格与
 /// `ime_engine_refresh_after_ai` 先回到第 0 页；正在输入时整句上屏 / 空格 / 光标键不再出现
 /// 「什么也没做」或 pass；`ime_engine_load_llm` 先卸载已有模型；拼音串有长度上限
-pub const IME_FFI_ABI_VERSION: i32 = 2;
+/// 3：新增 `ime_engine_voice_vocabulary`、`ime_engine_correct_voice_text`
+pub const IME_FFI_ABI_VERSION: i32 = 3;
 
 pub const IME_KEY_CHAR: i32 = 0;
 pub const IME_KEY_SPACE: i32 = 1;
@@ -512,6 +513,17 @@ impl ImeEngine {
             self.sync_flags(&session);
         }
         Ok(reloaded)
+    }
+
+    /// 导出用于端侧语音识别偏置的个人词表 JSON 数组（如 `["王方","晓彤"]`）
+    pub fn voice_vocabulary(&self, max: usize) -> String {
+        let words = self.session().core.voice_vocabulary(max);
+        serde_json::to_string(&words).unwrap_or_else(|_| "[]".to_string())
+    }
+
+    /// 用个人词库与系统词库对端侧语音识别结果做保守同音词纠错
+    pub fn correct_voice_text(&self, text: &str) -> String {
+        self.session().core.correct_voice_transcript(text)
     }
 
     /// 宿主输入框里光标前的文本；`None` 表示拿不到
@@ -1229,6 +1241,46 @@ pub unsafe extern "C" fn ime_engine_reload_user_dict(engine: *mut ime_engine) ->
         Ok(Ok(false)) => 0,
         _ => -1,
     }
+}
+
+fn empty_array_json() -> String {
+    "[]".to_string()
+}
+
+/// 导出用于语音识别偏置的个人词表 JSON 数组（用 `ime_string_free` 释放）；`engine` 为 NULL 时返回 NULL
+///
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_voice_vocabulary(
+    engine: *const ime_engine,
+    max_words: u32,
+) -> *mut c_char {
+    let limit = (max_words as usize).min(500);
+    // SAFETY: 调用方保证指针有效
+    unsafe { call_json(engine, empty_array_json, |e| e.voice_vocabulary(limit)) }
+}
+
+/// 用个人词库与系统词库对语音识别结果做同音词纠错，返回纠错后的 UTF-8 字符串（用 `ime_string_free` 释放）；
+/// `engine` 或 `text` 为 NULL，或 `text` 不是合法 UTF-8 时返回 NULL
+///
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针；`text` 必须是 NULL 或以 NUL 结尾的字符串
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_correct_voice_text(
+    engine: *const ime_engine,
+    text: *const c_char,
+) -> *mut c_char {
+    // SAFETY: 调用方保证指针有效
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(raw) = (unsafe { borrow_str(text) }) else {
+        return std::ptr::null_mut();
+    };
+    let corrected = catch_unwind(AssertUnwindSafe(|| engine.correct_voice_text(raw)))
+        .unwrap_or_else(|_| raw.to_string());
+    into_c_string(corrected)
 }
 
 /// # Safety

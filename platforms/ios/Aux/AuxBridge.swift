@@ -2,6 +2,7 @@ import Foundation
 import FoundationModels
 import SwiftUI
 import UIKit
+import WebKit
 
 private final class TaskCancellableBox: NSObject, AuxCancellable, @unchecked Sendable {
     private let cancelClosure: @Sendable () -> Void
@@ -161,5 +162,32 @@ public final class AuxBridge: NSObject, AuxBridgeProviding {
             accessibilityValue: accessibilityValue,
             onPressChanged: onPressChanged
         )
+    }
+
+    @MainActor
+    public func makeVoiceSession(delegate: AuxVoiceSessionDelegate) -> AuxVoiceSession {
+        WebVoiceSession(delegate: delegate)
+    }
+
+    public func polishWithAppleModel(text: String,
+                                     instructions: String,
+                                     completion: @escaping @Sendable (String?, NSError?) -> Void) -> AuxCancellable {
+        let task = Task {
+            do {
+                let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: instructions)
+                let maxTokens = min(512, text.count * 2 + 32)
+                let response = try await session.respond(
+                    to: text,
+                    options: GenerationOptions(samplingMode: .greedy, temperature: nil, maximumResponseTokens: maxTokens)
+                )
+                try Task.checkCancellation()
+                completion(response.content, nil)
+            } catch {
+                completion(nil, error as NSError)
+            }
+        }
+        return TaskCancellableBox {
+            task.cancel()
+        }
     }
 }

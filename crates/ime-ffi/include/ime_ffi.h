@@ -29,7 +29,8 @@ extern "C" {
 
 // 2：新增 ime_engine_candidates、ime_engine_reload_user_dict；空格和 refresh_after_ai 先回到第 0 页；
 //    正在输入时整句上屏一定上屏、光标键不再 pass；load_llm 先卸载已有模型；拼音串有长度上限
-#define IME_FFI_ABI_VERSION 2
+// 3：新增 ime_engine_voice_vocabulary、ime_engine_correct_voice_text
+#define IME_FFI_ABI_VERSION 3
 
 typedef struct ime_engine ime_engine;
 
@@ -130,6 +131,14 @@ int32_t ime_engine_configure(ime_engine *engine, const char *settings_json);
 // 本引擎已经交给后台线程的写入会先写完再比较；文件被删掉按「变成空词库」重新读入（返回 1）；
 // 正在输入时按新词库重算候选（之后用 ime_engine_view 取视图）。engine 为 NULL 返回 -1。
 int32_t ime_engine_reload_user_dict(ime_engine *engine);
+
+// 导出个人词库中用于语音识别偏置的词表 JSON 数组（如 ["王方","晓彤"]），max_words 上限 500；
+// 返回的字符串用 ime_string_free 释放；engine 为 NULL 时返回 NULL。
+char *ime_engine_voice_vocabulary(const ime_engine *engine, uint32_t max_words);
+
+// 用个人词库与系统词库对语音识别结果做保守同音词纠错，返回纠错后的 UTF-8 字符串（用 ime_string_free 释放）；
+// engine 或 text 为 NULL，或 text 不是合法 UTF-8 时返回 NULL。
+char *ime_engine_correct_voice_text(const ime_engine *engine, const char *text);
 
 // ---------------------------------------------------------------------------
 // AI 选词。规则重排始终开启、同步完成；下面两种「大模型」后端的结果异步到达，二选一：

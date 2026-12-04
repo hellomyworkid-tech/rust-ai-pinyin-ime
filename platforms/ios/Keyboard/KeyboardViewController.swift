@@ -31,6 +31,40 @@ final class KeyboardViewController: UIInputViewController {
         return created
     }
 
+    private var voiceStorage: VoiceInputController?
+    private lazy var voicePolisher = AppleVoicePolisher()
+    private var voice: VoiceInputController {
+        if let existing = voiceStorage { return existing }
+        let created = VoiceInputController(
+            makeSession: { delegate in
+                AuxBridgeLoader.shared()?.makeVoiceSession(delegate: delegate)
+            },
+            availableMemory: { Int(os_proc_available_memory()) },
+            evictHeavyModels: { [weak self] in
+                if let ai = self?.aiStorage {
+                    ai.didReceiveMemoryWarning()
+                } else {
+                    LocalModelCoordinator.shared.evictAllForMemoryWarning()
+                }
+            },
+            vocabulary: { [weak self] in
+                self?.input.engine?.voiceVocabulary(limit: 100) ?? []
+            },
+            correct: { [weak self] text in
+                self?.input.engine?.correctVoiceTranscript(text) ?? text
+            },
+            polisher: voicePolisher,
+            polishEnabled: { [weak self] in
+                self?.settings.voicePolish ?? false
+            }
+        )
+        created.onChange = { [weak self] in self?.render() }
+        created.onLevel = { [weak self] level in self?.rootView.voicePanelIfLoaded?.setLevel(level) }
+        created.onCommit = { [weak self] text in self?.input.typeLiteral(text) }
+        voiceStorage = created
+        return created
+    }
+
     private let pendingCompositions = PendingCompositionStore(fileURL: EngineFactory.pendingCompositionsURL)
     private var lifecycleObservers: [NSObjectProtocol] = []
     /// 宿主曾失活或收起过：下一次重连即使用新 documentIdentifier 也允许回退恢复原输入框的组合
@@ -160,11 +194,38 @@ final class KeyboardViewController: UIInputViewController {
             panel.delegate = self
             panel.installLinkHosts(in: self)
         }
+        rootView.onCreateVoicePanel = { [weak self] panel in
+            guard let self else { return }
+            panel.installLinkHost(in: self)
+            panel.onFinish = { [weak self] in
+                guard let self else { return }
+                self.feedback.keyDown()
+                self.voiceStorage?.finish()
+            }
+            panel.onCancel = { [weak self] in
+                guard let self else { return }
+                self.feedback.keyDown()
+                self.voiceStorage?.cancel()
+            }
+        }
         rootView.toolbar.onToggleSettings = { [weak self] in
             guard let self else { return }
             self.ensureSettingsLoaded()
             self.feedback.keyDown()
+            self.voiceStorage?.cancel()
             self.setSettingsExpanded(!self.rootView.isSettingsExpanded)
+            self.render()
+        }
+        rootView.toolbar.onToggleVoice = { [weak self] in
+            guard let self else { return }
+            self.ensureSettingsLoaded()
+            self.feedback.keyDown()
+            if self.voiceStorage?.isActive == true {
+                self.voiceStorage?.finish()
+            } else {
+                self.setSettingsExpanded(false)
+                self.voice.begin(hasFullAccess: self.effectiveHasFullAccess)
+            }
             self.render()
         }
         rootView.toolbar.onToggleSplit = { [weak self] in
@@ -204,6 +265,7 @@ final class KeyboardViewController: UIInputViewController {
                     self.resignedWhileVisible = true
                 }
                 self.hostInterrupted = true
+                self.voiceStorage?.cancel()
                 self.saveCurrentComposition()
                 if self.rootView.isSettingsExpanded {
                     self.setSettingsExpanded(false)
@@ -377,6 +439,7 @@ final class KeyboardViewController: UIInputViewController {
         appearSetupPending = false
         resignedWhileVisible = false
         hostInterrupted = true
+        voiceStorage?.cancel()
         rootView.keyboard.cancelActiveTouches()
         saveCurrentComposition()
         pendingDeferredRestore = nil
@@ -418,6 +481,9 @@ final class KeyboardViewController: UIInputViewController {
             ai.didReceiveMemoryWarning()
         } else {
             LocalModelCoordinator.shared.evictAllForMemoryWarning()
+        }
+        if voiceStorage?.isActive != true {
+            voiceStorage?.releaseSession()
         }
         if isViewLoaded {
             rootView.releaseHiddenPanels()
@@ -489,6 +555,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func syncField(policy: RestorePolicy = .immediate) {
+        voiceStorage?.cancel()
         pendingDeferredRestore = nil
         let previousDocID = documentID
         let wasInterrupted = hostInterrupted
@@ -606,12 +673,25 @@ final class KeyboardViewController: UIInputViewController {
         if rootView.keyboard.isTrackpadActive {
             status = "左右滑动移动光标"
         }
+        let voiceActive = voiceStorage?.isActive == true && !composing
+        rootView.isVoiceActive = voiceActive
+        if voiceActive, let vc = voiceStorage {
+            status = "语音输入中"
+            let panel = rootView.voicePanel
+            panel.apply(.init(phase: vc.phase, transcript: vc.transcript, landscape: landscape))
+            if let cap = vc.captureView, cap.superview !== panel.captureContainer {
+                cap.removeFromSuperview()
+                cap.frame = panel.captureContainer.bounds
+                panel.captureContainer.addSubview(cap)
+            }
+        }
         #if DEBUG
         status += Self.memoryStatus
         #endif
         rootView.toolbar.setStatus(status)
+        rootView.toolbar.setVoiceControl(visible: settings.voiceInput && !composing, active: voiceActive)
         rootView.toolbar.setSplitControl(visible: unfolded, isSplit: split)
-        let showSettings = !composing && rootView.isSettingsExpanded
+        let showSettings = !composing && !voiceActive && rootView.isSettingsExpanded
         rootView.toolbar.setPanelOpen(showSettings, notice: panelNotice)
         if showSettings {
             rootView.settingsPanel.apply(makeSettingsPanelState(landscape: landscape, isUnfolded: unfolded))

@@ -9,6 +9,7 @@ final class AppModel: ObservableObject {
     let downloads: ModelDownloadManager
     let lexicon: LexiconDownloadManager
     let apple: AppleModelMonitor
+    let voice: VoiceModelMonitor
     let keyboard: KeyboardInstallMonitor
     let network: NetworkMonitor
     /// 不自动下载完整词库（调试构建的键盘包里自带完整词库时，见 live()）
@@ -16,12 +17,14 @@ final class AppModel: ObservableObject {
     private var networkCancellable: AnyCancellable?
 
     init(settings: SettingsStore, downloads: ModelDownloadManager, lexicon: LexiconDownloadManager,
-         apple: AppleModelMonitor, keyboard: KeyboardInstallMonitor, network: NetworkMonitor,
+         apple: AppleModelMonitor, voice: VoiceModelMonitor? = nil,
+         keyboard: KeyboardInstallMonitor, network: NetworkMonitor,
          skipsLexiconAutoDownload: Bool = false) {
         self.settings = settings
         self.downloads = downloads
         self.lexicon = lexicon
         self.apple = apple
+        self.voice = voice ?? VoiceModelMonitor()
         self.keyboard = keyboard
         self.network = network
         self.skipsLexiconAutoDownload = skipsLexiconAutoDownload
@@ -113,7 +116,7 @@ final class AppModel: ObservableObject {
         #endif
         let model = AppModel(settings: SettingsStore(), downloads: downloads,
                              lexicon: lexiconDownloads(release, network: network, freeSpace: freeSpace),
-                             apple: .live(), keyboard: KeyboardInstallMonitor(), network: network,
+                             apple: .live(), voice: .live(), keyboard: KeyboardInstallMonitor(), network: network,
                              skipsLexiconAutoDownload: skipsLexicon)
         // 自动下载词库由 AIPinyinApp 的 .task 和回到前台时触发（ensureLexicon 会等传输层查完后台任务）
         return model

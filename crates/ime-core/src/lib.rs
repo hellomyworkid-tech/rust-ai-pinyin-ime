@@ -6,6 +6,7 @@ pub mod lattice;
 pub mod pinyin;
 pub mod supplement;
 pub mod user_dict;
+pub mod voice;
 
 pub use decoder::{
     is_classifier_phrase, is_countable_single_noun, is_ungrammatical_after_classifier, AppScene,

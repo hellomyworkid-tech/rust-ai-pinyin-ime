@@ -55,6 +55,10 @@ struct IMESettings: Codable, Equatable {
     var emojiCandidates = true
     /// 折叠屏展开内屏（如 iPhone Duo）时自动采用左右两侧分离式键盘，方便双手拇指输入
     var splitUnfoldedKeyboard = true
+    /// 在键盘顶部工具栏显示离线语音输入麦克风按钮
+    var voiceInput = true
+    /// 使用 Apple 端侧模型最小改动整理语音结果（默认关闭：多等约 1 秒且仅支持 Apple 智能的设备生效）
+    var voicePolish = false
 
     init() {}
 
@@ -70,6 +74,8 @@ struct IMESettings: Codable, Equatable {
         haptics = c.value(.haptics) ?? d.haptics
         emojiCandidates = c.value(.emojiCandidates) ?? d.emojiCandidates
         splitUnfoldedKeyboard = c.value(.splitUnfoldedKeyboard) ?? d.splitUnfoldedKeyboard
+        voiceInput = c.value(.voiceInput) ?? d.voiceInput
+        voicePolish = c.value(.voicePolish) ?? d.voicePolish
     }
 
     static func load() -> IMESettings {

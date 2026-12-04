@@ -8,6 +8,7 @@ struct RootView: View {
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var downloads: ModelDownloadManager
     @EnvironmentObject private var apple: AppleModelMonitor
+    @EnvironmentObject private var voice: VoiceModelMonitor
     @EnvironmentObject private var keyboard: KeyboardInstallMonitor
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab: SectionTab = .home
@@ -32,7 +33,7 @@ struct RootView: View {
             switch url.host?.lowercased() {
             case "ai":
                 selectedTab = .ai
-            case "settings", "input":
+            case "settings", "input", "voice":
                 selectedTab = .input
             case "about":
                 selectedTab = .about
@@ -46,6 +47,7 @@ struct RootView: View {
             settings.reload()
             keyboard.refresh()
             apple.refresh()
+            voice.refresh()
             downloads.refresh()
         }
         .alert("设置没有保存", isPresented: Binding(

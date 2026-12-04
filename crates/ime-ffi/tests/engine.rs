@@ -854,6 +854,9 @@ fn c_abi_tolerates_null_and_bad_arguments() {
         let null: *mut ime_engine = std::ptr::null_mut();
         assert!(ime_engine_key(null, IME_KEY_CHAR, 'a' as u32).is_null());
         assert!(ime_engine_view(null).is_null());
+        assert!(ime_engine_voice_vocabulary(null, 50).is_null());
+        let sample = CString::new("你好世界").unwrap();
+        assert!(ime_engine_correct_voice_text(null, sample.as_ptr()).is_null());
         assert!(!ime_engine_is_composing(null));
         assert!(!ime_engine_is_english(null));
         ime_engine_set_context(null, std::ptr::null());
@@ -2369,5 +2372,25 @@ fn colloquial_sile_phrases_rank_first_with_and_without_local_llm() {
             }
             engine.unload_llm();
         }
+    }
+}
+
+#[test]
+fn c_abi_voice_vocabulary_and_correction_smoke() {
+    unsafe {
+        let lexicon = CString::new(lexicon_path().to_str().unwrap()).unwrap();
+        let engine = ime_engine_new(lexicon.as_ptr(), std::ptr::null(), std::ptr::null_mut());
+        assert!(!engine.is_null());
+
+        assert_eq!(take(ime_engine_voice_vocabulary(engine, 100)), "[]");
+
+        let text = CString::new("你好世界").unwrap();
+        assert_eq!(take(ime_engine_correct_voice_text(engine, text.as_ptr())), "你好世界");
+
+        assert!(ime_engine_correct_voice_text(engine, std::ptr::null()).is_null());
+        let bad_utf8 = CString::new(vec![0xFF, 0xFE]).unwrap();
+        assert!(ime_engine_correct_voice_text(engine, bad_utf8.as_ptr()).is_null());
+
+        ime_engine_free(engine);
     }
 }

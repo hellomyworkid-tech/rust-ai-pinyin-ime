@@ -21,7 +21,39 @@ public protocol AuxLinkHostControlling: AnyObject {
                            onPressChanged: @escaping (Bool) -> Void)
 }
 
-/// `AIPinyinAux.framework` 提供的重型系统框架桥接入口（封装 `FoundationModels` 与 `SwiftUI`）
+/// 语音输入失败码（键盘与 Aux 共用）
+enum VoiceErrorCode: Int {
+    case unsupported = 1
+    case modelNotInstalled = 2
+    case microphoneDenied = 3
+    case captureFailed = 4
+    case recognitionFailed = 5
+    case webContentTerminated = 6
+}
+
+/// 键盘扩展侧接收 Aux 语音会话状态与实时转写的回调协议
+@objc(AIPinyinAuxVoiceSessionDelegate)
+public protocol AuxVoiceSessionDelegate: AnyObject {
+    @MainActor func voiceSessionDidBeginListening()
+    @MainActor func voiceSessionDidUpdateTranscript(_ text: String)
+    @MainActor func voiceSessionDidUpdateLevel(_ level: Float)
+    @MainActor func voiceSessionDidFinish(transcript: String)
+    @MainActor func voiceSessionDidFail(code: Int, message: String)
+}
+
+/// 封装隐藏 WKWebView 收音 + Apple Speech 端侧识别的跨模块语音会话接口
+@objc(AIPinyinAuxVoiceSession)
+public protocol AuxVoiceSession: AnyObject {
+    /// 1×1 容器视图，内含隐藏 WKWebView；start 之前必须已挂进可见窗口
+    @MainActor var captureView: UIView { get }
+    @MainActor func start(localeIdentifier: String, contextualStrings: [String], maxDuration: TimeInterval)
+    /// 停止收音 → 定稿 → 回调 voiceSessionDidFinish
+    @MainActor func finish()
+    /// 停止并丢弃，不回调 finish
+    @MainActor func cancel()
+}
+
+/// `AIPinyinAux.framework` 提供的重型系统框架桥接入口（封装 `FoundationModels`、`SwiftUI`、`WebKit` 与 `Speech`）
 @objc(AIPinyinAuxBridgeProtocol)
 public protocol AuxBridgeProviding: AnyObject {
     init()
@@ -42,6 +74,13 @@ public protocol AuxBridgeProviding: AnyObject {
                       accessibilityLabel: String,
                       accessibilityValue: String,
                       onPressChanged: @escaping (Bool) -> Void) -> AuxLinkHostControlling
+    /// 创建语音输入会话（内含隐藏 WKWebView 与端侧语音识别管线）
+    @MainActor
+    func makeVoiceSession(delegate: AuxVoiceSessionDelegate) -> AuxVoiceSession
+    /// 用 Apple 端侧模型最小改动整理语音口语文本，返回可取消句柄
+    func polishWithAppleModel(text: String,
+                              instructions: String,
+                              completion: @escaping @Sendable (String?, NSError?) -> Void) -> AuxCancellable
 }
 
 /// 按需加载 `AIPinyin.app/Frameworks/AIPinyinAux.framework` 并缓存桥接单例。

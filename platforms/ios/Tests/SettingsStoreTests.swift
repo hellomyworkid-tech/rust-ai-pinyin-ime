@@ -35,6 +35,12 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(loaded.aiMode, .local)
     }
 
+    func testVoiceInputDefaultsToTrueWhenDecodingEmptyObject() throws {
+        let decoded = try JSONDecoder().decode(IMESettings.self, from: Data("{}".utf8))
+        XCTAssertTrue(decoded.voiceInput)
+        XCTAssertFalse(decoded.voicePolish)
+    }
+
     func testMissingOrBrokenFileGivesDefaults() throws {
         XCTAssertEqual(IMESettings.load(from: fileURL), IMESettings())
         try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)

@@ -188,6 +188,10 @@ protocol IMEEngine: AnyObject {
     /// 在调用线程上做文件 I/O（通常只是一次 stat）
     @discardableResult
     func reloadUserDictionaryIfChanged() -> Bool
+    /// 导出个人词库中用于端侧语音识别偏置的词表
+    func voiceVocabulary(limit: Int) -> [String]
+    /// 用个人词库与系统词库对端侧语音识别结果做保守同音词纠错
+    func correctVoiceTranscript(_ text: String) -> String
     /// 加载 / 卸载进程内的本地模型。加载可能耗时数百毫秒，调用方放到后台队列
     func loadLocalModel(at url: URL) throws
     func unloadLocalModel()
@@ -200,6 +204,8 @@ extension IMEEngine {
     var aiPending: Bool { false }
     func compositionSnapshot() -> String? { nil }
     func restoreComposition(_ snapshot: String) -> IMEResult { .passThrough }
+    func voiceVocabulary(limit: Int) -> [String] { [] }
+    func correctVoiceTranscript(_ text: String) -> String { text }
     /// 将引擎移交后台线程异步销毁前，在主线程提前摘除回调与引用
     func prepareForAsyncDispose() {}
 }

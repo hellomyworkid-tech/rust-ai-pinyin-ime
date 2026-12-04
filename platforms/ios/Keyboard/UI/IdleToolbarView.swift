@@ -6,14 +6,18 @@ import UIKit
 final class IdleToolbarView: UIView {
     private let settingsButton = SafeHitButton(type: .system)
     private let statusLabel = UILabel()
+    private let voiceButton = SafeHitButton(type: .system)
     private let splitButton = SafeHitButton(type: .system)
     private let dismissButton = UIButton(type: .system)
 
     var onToggleSettings: (() -> Void)?
+    var onToggleVoice: (() -> Void)?
     var onToggleSplit: (() -> Void)?
     var onDismiss: (() -> Void)?
 
     private var isPanelOpen = false
+    private var showsVoiceButton = false
+    private var isVoiceActive = false
     private var showsSplitToggle = false
     private var isSplitActive = false
     private var normalStatus = ""
@@ -35,6 +39,9 @@ final class IdleToolbarView: UIView {
         statusLabel.adjustsFontSizeToFitWidth = true
         statusLabel.minimumScaleFactor = 0.8
         addSubview(statusLabel)
+
+        voiceButton.addAction(UIAction { [weak self] _ in self?.onToggleVoice?() }, for: .touchUpInside)
+        addSubview(voiceButton)
 
         splitButton.addAction(UIAction { [weak self] _ in self?.onToggleSplit?() }, for: .touchUpInside)
         addSubview(splitButton)
@@ -71,6 +78,13 @@ final class IdleToolbarView: UIView {
         applyAppearance()
     }
 
+    func setVoiceControl(visible: Bool, active: Bool) {
+        guard visible != showsVoiceButton || active != isVoiceActive else { return }
+        showsVoiceButton = visible
+        isVoiceActive = active
+        applyAppearance()
+    }
+
     func setPanelOpen(_ open: Bool, notice: String? = nil) {
         guard open != isPanelOpen || notice != panelNotice else {
             if !open { statusLabel.text = normalStatus }
@@ -86,6 +100,7 @@ final class IdleToolbarView: UIView {
             settingsButton.setImage(KeyboardSymbolCache.image(named: "chevron.left", pointSize: 16), for: .normal)
             settingsButton.accessibilityLabel = "返回键盘"
 
+            voiceButton.isHidden = true
             splitButton.isHidden = true
 
             dismissButton.setImage(KeyboardSymbolCache.image(named: "xmark.circle", pointSize: 17), for: .normal)
@@ -103,6 +118,14 @@ final class IdleToolbarView: UIView {
         } else {
             settingsButton.setImage(KeyboardSymbolCache.image(named: "gearshape", pointSize: 16), for: .normal)
             settingsButton.accessibilityLabel = "快捷设置"
+
+            voiceButton.isHidden = !showsVoiceButton
+            if showsVoiceButton {
+                let symbol = isVoiceActive ? "mic.fill" : "mic"
+                voiceButton.setImage(KeyboardSymbolCache.image(named: symbol, pointSize: 15.5), for: .normal)
+                voiceButton.tintColor = isVoiceActive ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
+                voiceButton.accessibilityLabel = isVoiceActive ? "完成语音输入" : "语音输入"
+            }
 
             splitButton.isHidden = !showsSplitToggle
             if showsSplitToggle {
@@ -127,10 +150,12 @@ final class IdleToolbarView: UIView {
         super.layoutSubviews()
         let rightWidth: CGFloat = 48
         let splitWidth: CGFloat = 42
+        let voiceWidth: CGFloat = 42
         let leftWidth: CGFloat = 42
         let deadZone: CGFloat = isPanelOpen ? 0 : (bounds.height >= 46 ? 6 : 3)
         // 视觉上与文字、右侧收起按钮严格同高垂直居中；未展开面板时底部留出 6pt 防误触死区，避免敲击正下方首行键时误触
         settingsButton.bottomDeadZone = deadZone
+        voiceButton.bottomDeadZone = deadZone
         splitButton.bottomDeadZone = deadZone
         settingsButton.frame = CGRect(
             x: horizontalInset + 4,
@@ -144,10 +169,10 @@ final class IdleToolbarView: UIView {
             width: rightWidth,
             height: bounds.height
         )
-        let trailingLimitX: CGFloat
+        var trailingLimitX = dismissButton.frame.minX
         if !splitButton.isHidden {
             splitButton.frame = CGRect(
-                x: dismissButton.frame.minX - splitWidth,
+                x: trailingLimitX - splitWidth,
                 y: 0,
                 width: splitWidth,
                 height: bounds.height
@@ -155,7 +180,17 @@ final class IdleToolbarView: UIView {
             trailingLimitX = splitButton.frame.minX
         } else {
             splitButton.frame = .zero
-            trailingLimitX = dismissButton.frame.minX
+        }
+        if !voiceButton.isHidden {
+            voiceButton.frame = CGRect(
+                x: trailingLimitX - voiceWidth,
+                y: 0,
+                width: voiceWidth,
+                height: bounds.height
+            )
+            trailingLimitX = voiceButton.frame.minX
+        } else {
+            voiceButton.frame = .zero
         }
         let labelX = settingsButton.frame.maxX + 4
         statusLabel.frame = CGRect(
