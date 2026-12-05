@@ -335,6 +335,10 @@ impl DualModeAiOrchestrator {
                 picked.tag = tag;
                 report.candidates.insert(0, picked);
                 report.top_changed = true;
+                let top_text = report.candidates[0].text.clone();
+                report
+                    .candidates
+                    .retain(|c| c.tag != "[联想补全]" || c.text.starts_with(&top_text));
             } else {
                 report.candidates[0].ai_boosted = true;
                 report.candidates[0].tag = tag;

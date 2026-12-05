@@ -76,7 +76,7 @@ done
 for up in "$ROOT"/data/upstream/*.dict.yaml(N); do
     cp "$up" "$SOURCES/data/upstream/"
 done
-for py in arpa_to_bigrams.py arpa_char_calib.py rime_encode.py; do
+for py in arpa_to_bigrams.py arpa_char_calib.py arpa_paradigm.py rime_encode.py; do
     if [[ -f "$ROOT/tools/lexicon/$py" ]]; then
         cp "$ROOT/tools/lexicon/$py" "$SOURCES/tools/lexicon/"
     fi
@@ -119,8 +119,8 @@ $NAME（AI 拼音 iOS 键盘的完整词库，AIMELX03 格式）由这里的词�
   取自雾凇拼音上游提交 d7f7ea50e0e8037a00924f482ae114534180583f（GPL-3.0-only），由 tools/lexicon/rime_encode.py
   按 Rime ScriptEncoder 兼容规则（字表/词表 5% 读音比例阈值、最长匹配 DFS 自动注音）与 Fcitx5 libime ARPA 1-gram 回归校准权重生成；
   编译时先冻结基线词表归一化参数，再以 SUPPLEMENT_SOURCE_SCALE=0.5 加载补充词表
-- data/raw/libime_sc.bigram.tsv 与 data/raw/libime_sc.char_calib.tsv：
-  分别由 tools/lexicon/arpa_to_bigrams.py 与 tools/lexicon/arpa_char_calib.py 从 Fcitx5 libime 官方语言模型
+- data/raw/libime_sc.bigram.tsv、data/raw/libime_sc.char_calib.tsv、data/raw/libime_sc.paradigm.supplement.dict.yaml 与 data/raw/libime_sc.paradigm.bigram.tsv：
+  分别由 tools/lexicon/arpa_to_bigrams.py、tools/lexicon/arpa_char_calib.py 与 tools/lexicon/arpa_paradigm.py 从 Fcitx5 libime 官方语言模型
   lm_sc.arpa-20260629.tar.zst
   （SHA-256: 06808333b9173e5374cf2cb5afc12d08f5625bf9abb536489cac376fc05f2e7f，
   https://github.com/fcitx/libime ，Copyright (C) 2022-2026 CSSlayer，LGPL-2.1-or-later，协议全文见

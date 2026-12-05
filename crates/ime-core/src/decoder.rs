@@ -2036,6 +2036,68 @@ impl BilingualDecoder {
             }
         }
 
+        // 数据驱动的「限定词 + 量词」1 席高频搭配联想补全（例如 `zhedan` -> `这单生意`）：
+        // 置于个人记忆晋升之后，使：
+        // 1) 用户若将 `zhedan` 主动教会为非量词短语（如 `折单`），不再残留与首选无关的 `这单生意`；
+        // 2) 用户若将次选量词短语（如 `zhebi -> 这笔`）教成首选，也能自然获得 `这笔交易` 补全。
+        // 仅在最终首选是词库精确 2 字限定词量词短语、且 `bigram_bonus(W, N) >= 4.0` 时触发。
+        if pinned_segments.is_empty()
+            && (4..=12).contains(&n)
+            && lattice.input.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            let completion = candidates
+                .first()
+                .filter(|top| top.consumed_len == n && !is_fuzzy_cand(top))
+                .and_then(|top| {
+                    find_determiner_classifier_completion(lexicon, top)
+                        .map(|(text, preedit)| (text, preedit, top.syllable_spans.clone()))
+                });
+            if let Some((colloc_text, colloc_preedit, base_syls)) = completion {
+                if !candidates.iter().any(|c| c.text == colloc_text) {
+                    let limit = 3.min(candidates.len());
+                    let exact_full_end = candidates[..limit]
+                        .iter()
+                        .take_while(|c| {
+                            c.consumed_len == n && !is_fuzzy_cand(c) && c.segments.len() == 1
+                        })
+                        .count();
+                    let insert_pos = exact_full_end.clamp(1, limit);
+                    let prev_score = candidates[insert_pos - 1].final_score;
+                    let colloc_score = if let Some(next) = candidates.get(insert_pos) {
+                        let mid = (prev_score + next.final_score) * 0.5;
+                        if next.final_score < 90.0 {
+                            mid.min(89.95)
+                        } else {
+                            mid
+                        }
+                    } else {
+                        prev_score - 0.005
+                    };
+                    candidates.insert(
+                        insert_pos,
+                        Candidate {
+                            text: colloc_text.clone(),
+                            preedit: colloc_preedit.clone(),
+                            consumed_len: n,
+                            l1_cost: max_beam_cost + 0.35,
+                            final_score: colloc_score,
+                            ai_boosted: false,
+                            tag: "[联想补全]".to_string(),
+                            pronunciation_hint: None,
+                            segments: vec![colloc_text.clone()],
+                            segment_spans: vec![SegmentSpan {
+                                start: 0,
+                                end: n,
+                                text: colloc_text,
+                                code_key: colloc_preedit,
+                            }],
+                            syllable_spans: base_syls,
+                        },
+                    );
+                }
+            }
+        }
+
         candidates
     }
 }
@@ -4290,5 +4352,125 @@ fn align_edge_syllables(
     } else {
         None
     }
+}
+
+/// 当首选为词库中精确 2 字「限定词（这/那/哪/每）+ 量词」词条时，沿零拷贝 `syllable_trie`
+/// 检索其 1~2 音节延续词条，仅按词库自身统计搭配强度 `bigram_bonus(W, N) >= 4.0` 选取最高分补全。
+fn find_determiner_classifier_completion(
+    lexicon: &CompiledLexicon,
+    top: &Candidate,
+) -> Option<(String, String)> {
+    if !(top.tag == "[词库]" || top.tag.starts_with("[记忆"))
+        || top.segments.len() != 1
+        || top.syllable_spans.len() != 2
+    {
+        return None;
+    }
+    let mut chars = top.text.chars();
+    let (Some(det_c), Some(clf_c), None) = (chars.next(), chars.next(), chars.next()) else {
+        return None;
+    };
+    if !matches!(det_c, '这' | '那' | '哪' | '每') || crate::lattice::is_pure_numeral_char(clf_c) {
+        return None;
+    }
+
+    let syl_trie = lexicon.syllable_trie();
+    let det_syl = top.syllable_spans[0].code_key.as_str();
+    let clf_syl = top.syllable_spans[1].code_key.as_str();
+    let has_num_clf = |num_syl: &str, num_c: char| -> bool {
+        let Some(p1) = syl_trie.advance_node(0, num_syl) else {
+            return false;
+        };
+        let Some(p2) = syl_trie.advance_node(p1, "'") else {
+            return false;
+        };
+        let Some(nd) = syl_trie.advance_node(p2, clf_syl) else {
+            return false;
+        };
+        for id in syl_trie.exact_entries(nd) {
+            let mut it = lexicon.entry(id).text().chars();
+            if matches!((it.next(), it.next(), it.next()), (Some(a), Some(b), None) if a == num_c && b == clf_c)
+            {
+                return true;
+            }
+        }
+        false
+    };
+    if !has_num_clf("yi", '一') || !(has_num_clf("liang", '两') || has_num_clf("ji", '几')) {
+        return None;
+    }
+
+    let d1 = syl_trie.advance_node(0, det_syl)?;
+    let d2 = syl_trie.advance_node(d1, "'")?;
+    let w_node = syl_trie.advance_node(d2, clf_syl)?;
+    if !syl_trie
+        .exact_entries(w_node)
+        .into_iter()
+        .any(|id| lexicon.entry(id).text() == top.text)
+    {
+        return None;
+    }
+    let sep_node = syl_trie.advance_node(w_node, "'")?;
+
+    let mut stack: Vec<(u32, u8, u8)> = vec![(sep_node, 0, 1)];
+    let mut visited = 0usize;
+    let mut best: Option<(f32, f32, String, String)> = None;
+
+    while let Some((node_idx, byte_depth, tail_syls)) = stack.pop() {
+        visited += 1;
+        if visited > 2048 {
+            break;
+        }
+        let node = syl_trie.node(node_idx);
+        if byte_depth > 0 {
+            for id in node.exact_entries() {
+                let entry = lexicon.entry(id);
+                if entry.is_english() {
+                    continue;
+                }
+                let et = entry.text();
+                if !et.starts_with(&top.text) {
+                    continue;
+                }
+                let noun = &et[top.text.len()..];
+                if noun.chars().count() != tail_syls as usize {
+                    continue;
+                }
+                let bonus = lexicon.bigram_bonus(&top.text, noun);
+                if bonus < 4.0 {
+                    continue;
+                }
+                let cost = entry.cost();
+                let is_better = match &best {
+                    None => true,
+                    Some((b_bonus, b_cost, b_text, _)) => {
+                        bonus > *b_bonus
+                            || (bonus == *b_bonus
+                                && (cost < *b_cost
+                                    || (cost == *b_cost && et < b_text.as_str())))
+                    }
+                };
+                if is_better {
+                    best = Some((
+                        bonus,
+                        cost,
+                        et.to_string(),
+                        entry.syllable_key().to_string(),
+                    ));
+                }
+            }
+        }
+        if byte_depth < 14 {
+            for (ch, child_idx) in node.transitions() {
+                if ch.is_ascii_lowercase() {
+                    stack.push((child_idx, byte_depth + 1, tail_syls));
+                } else if ch == b'\'' && tail_syls == 1 && byte_depth > 0 {
+                    stack.push((child_idx, byte_depth + 1, 2));
+                }
+            }
+        }
+    }
+
+    best.map(|(_, _, text, key)| (text, key))
 }
 

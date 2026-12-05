@@ -59,6 +59,7 @@ pub fn insert_emoji_candidates(candidates: &mut Vec<Candidate>, input_len: usize
             candidate.tag.starts_with("[纠错") || candidate.tag.starts_with("[错音");
         if candidate.consumed_len != input_len
             || is_fuzzy_or_misread
+            || candidate.tag == "[联想补全]"
             || (english && candidate.tag != ENGLISH_TAG)
         {
             i += 1;

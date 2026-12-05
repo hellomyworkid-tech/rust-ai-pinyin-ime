@@ -2289,4 +2289,119 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_arpa_paradigm_completion_and_regression_guards() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(&root).expect("load lexicon");
+        let engine = ImeCoreEngine::new(lexicon);
+
+        // 1) 构建期 ARPA 补齐的「限定词 + 量词」范式空缺与量名搭配首选
+        for (py, expected) in [
+            ("zhedan", "这单"),
+            ("nadan", "那单"),
+            ("zhezhuo", "这桌"),
+            ("zhece", "这册"),
+            ("zhejuan", "这卷"),
+            ("zhecan", "这餐"),
+            ("zhedanshengyi", "这单生意"),
+            ("nadanshengyi", "那单生意"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(
+                out.candidates[0].text, expected,
+                "unexpected top1 for {py}: {:?}",
+                out.candidates.iter().take(5).map(|c| (&c.text, &c.tag)).collect::<Vec<_>>()
+            );
+        }
+
+        // `zhedai` 既有常用词「这代」保持首选，且前 3 候选中包含新补齐的「这袋」
+        let zhedai = engine.decode("zhedai", AppScene::General, "");
+        assert_eq!(zhedai.candidates[0].text, "这代");
+        assert!(
+            zhedai.candidates.iter().take(3).any(|c| c.text == "这袋"),
+            "zhedai top3 should contain 这袋: {:?}",
+            zhedai.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // `zhedan` 前 4 候选包含数据驱动的 `[联想补全]`「这单生意」
+        let zhedan = engine.decode("zhedan", AppScene::General, "");
+        assert!(
+            zhedan
+                .candidates
+                .iter()
+                .take(4)
+                .any(|c| c.text == "这单生意" && c.tag == "[联想补全]"),
+            "zhedan top4 should contain [联想补全] 这单生意: {:?}",
+            zhedan.candidates.iter().take(6).map(|c| (&c.text, &c.tag)).collect::<Vec<_>>()
+        );
+
+        // 2) 同音既有词、动宾搭配与口语连词回归守卫
+        for (py, expected) in [
+            ("napiao", "拿票"),
+            ("nabao", "拿包"),
+            ("meipiao", "没票"),
+            ("meitang", "没糖"),
+            ("nadi", "拿地"),
+            ("qunatang", "去拿糖"),
+            ("naliang", "那辆"),
+            ("naruguo", "那如果"),
+            ("nadanshi", "那但是"),
+            ("nabeishuigeiwo", "那杯水给我"),
+            ("zhedunhenhaochi", "这顿很好吃"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(
+                out.candidates[0].text, expected,
+                "regression guard failed for {py}: {:?}",
+                out.candidates.iter().take(5).map(|c| (&c.text, &c.tag)).collect::<Vec<_>>()
+            );
+        }
+
+        // 3) 泛化量词与常规词零误触发 `[联想补全]`
+        for py in ["zhege", "nage", "meige", "yige", "nihao", "women", "jintian", "meidan"] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert!(
+                !out.candidates.iter().any(|c| c.tag == "[联想补全]"),
+                "{py} should not emit [联想补全]: {:?}",
+                out.candidates.iter().take(6).map(|c| (&c.text, &c.tag)).collect::<Vec<_>>()
+            );
+            if py == "meidan" {
+                assert!(
+                    !out.candidates.iter().any(|c| c.text == "每单位"),
+                    "meidan should not suggest 每单位"
+                );
+            }
+        }
+
+        // 4) 个人记忆与 `[联想补全]` 协同：
+        // - 若用户将 `zhebi` 主动教会为「这笔」，晋升首选后应自然触发「这笔交易」；
+        // - 若用户将 `zhedan` 主动教会为非量词「折单」，首选变更后不再残留「这单生意」。
+        let mut engine_mem = engine;
+        engine_mem.commit_candidate_ex("zhebi", "这笔", None, true);
+        let zhebi = engine_mem.decode("zhebi", AppScene::General, "");
+        assert_eq!(zhebi.candidates[0].text, "这笔");
+        assert!(
+            zhebi
+                .candidates
+                .iter()
+                .take(4)
+                .any(|c| c.text == "这笔交易" && c.tag == "[联想补全]"),
+            "taught zhebi->这笔 should offer 这笔交易: {:?}",
+            zhebi.candidates.iter().take(6).map(|c| (&c.text, &c.tag)).collect::<Vec<_>>()
+        );
+
+        engine_mem.commit_candidate_ex("zhedan", "折单", None, true);
+        let zhedan_taught = engine_mem.decode("zhedan", AppScene::General, "");
+        assert_eq!(zhedan_taught.candidates[0].text, "折单");
+        assert!(
+            !zhedan_taught.candidates.iter().any(|c| c.tag == "[联想补全]"),
+            "taught zhedan->折单 must not keep stale 这单生意 completion"
+        );
+    }
 }

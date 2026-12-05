@@ -1354,7 +1354,9 @@ impl KeySession {
                     let mut item = l1_candidates.remove(pos);
                     item.tag = "[记忆·上文]".to_string();
                     item.final_score = 150.0;
+                    let top_text = item.text.clone();
                     l1_candidates.insert(0, item);
+                    l1_candidates.retain(|c| c.tag != "[联想补全]" || c.text.starts_with(&top_text));
                 }
             }
         }
@@ -1713,6 +1715,30 @@ impl KeySession {
         let chosen = self.current_candidates[global_idx].clone();
         if chosen.tag == emoji::EMOJI_TAG {
             // 表情只上屏，不记进个人词库，也不学搭配
+            self.reset_input_state();
+            self.append_history(&chosen.text);
+            let ghost = self.predict_ghost();
+            self.pending_ghost_text = ghost.clone();
+            return KeyAction::EatAndCommit {
+                committed_text: chosen.text,
+                ghost_text: ghost,
+            };
+        }
+        if chosen.tag == "[联想补全]" {
+            // 搭配补全候选（如输入 `zhedan` 点选 `这单生意`）：整词直接上屏，
+            // 按补全词自身的完整全拼（如 `zhedanshengyi`）记入个人词频，绝不污染原短编码 `zhedan` 的首选
+            let full_pinyin: String = chosen
+                .preedit
+                .chars()
+                .filter(|c| c.is_ascii_alphabetic())
+                .map(|c| c.to_ascii_lowercase())
+                .collect();
+            self.ai.invalidate_cache_for_pinyin(&self.input_buffer);
+            if !full_pinyin.is_empty() && chosen.text.chars().count() <= 6 {
+                self.ai.invalidate_cache_for_pinyin(&full_pinyin);
+                self.core
+                    .commit_candidate_ex(&full_pinyin, &chosen.text, None, true);
+            }
             self.reset_input_state();
             self.append_history(&chosen.text);
             let ghost = self.predict_ghost();
@@ -3774,5 +3800,79 @@ mod tests {
         };
         assert_eq!(vm_step_left.active_syllable_index, Some(0));
         assert_eq!(vm_step_left.edited_byte_range, None);
+    }
+
+    #[test]
+    fn test_classifier_collocation_completion_commit_and_memory_isolation() {
+        let mut s = new_test_session();
+        type_str(&mut s, "zhedan");
+        assert_eq!(s.current_candidates[0].text, "这单");
+        let colloc_idx = s
+            .current_candidates
+            .iter()
+            .position(|c| c.text == "这单生意" && c.tag == "[联想补全]")
+            .expect("zhedan candidates should contain [联想补全] 这单生意");
+        assert!(colloc_idx <= 3, "collocation index should be <= 3, got {colloc_idx}");
+
+        // `[联想补全]` 严禁混入大模型同音打分池（防止空格被模型误改成未敲完的 4 字扩展词）
+        let pool = ime_ai::select_scoring_pool(&s.current_candidates);
+        assert!(
+            !pool.iter().any(|c| c.text == "这单生意"),
+            "collocation completion must not enter LLM scoring pool: {pool:?}"
+        );
+
+        // 点选「这单生意」：整词直接上屏，且个人记忆按 `zhedanshengyi` 记录，绝不篡改下次 `zhedan` 的首选
+        let act = s.select_candidate(colloc_idx);
+        match act {
+            KeyAction::EatAndCommit { committed_text, .. } => {
+                assert_eq!(committed_text, "这单生意");
+            }
+            other => panic!("expected EatAndCommit for [联想补全], got {other:?}"),
+        }
+
+        // 再次输入 `zhedan`（甚至在同一上文下）：首选依然稳居「这单」，备选依然提供「这单生意」
+        type_str(&mut s, "zhedan");
+        assert_eq!(s.current_candidates[0].text, "这单");
+        assert!(
+            s.current_candidates
+                .iter()
+                .take(4)
+                .any(|c| c.text == "这单生意" && c.tag == "[联想补全]"),
+            "zhedan should still offer [联想补全] 这单生意"
+        );
+        s.cancel_composition();
+
+        // 输入完整全拼 `zhedanshengyi`：首选为「这单生意」且已记录在完整全拼名下
+        type_str(&mut s, "zhedanshengyi");
+        assert_eq!(s.current_candidates[0].text, "这单生意");
+        assert!(
+            s.core.user_dict.explicit_choice_count("zhedanshengyi", "这单生意") >= 1,
+            "full pinyin should record explicit choice"
+        );
+        assert_eq!(
+            s.core.user_dict.explicit_choice_count("zhedan", "这单生意"),
+            0,
+            "short prefix zhedan must not be polluted by extended completion"
+        );
+        s.cancel_composition();
+
+        // 若用户在特定上文（如「窗户需要」）下将 `zhedan` 改选为「遮挡」，下次同上文首选变为「遮挡」时不再残留「这单生意」
+        s.context_memory_enabled = true;
+        s.set_context_before_cursor("窗户需要");
+        type_str(&mut s, "zhedan");
+        let zhedang_idx = s
+            .current_candidates
+            .iter()
+            .position(|c| c.text == "遮挡")
+            .expect("zhedan should include fuzzy 遮挡");
+        let _ = s.select_candidate(zhedang_idx);
+
+        s.set_context_before_cursor("窗户需要");
+        type_str(&mut s, "zhedan");
+        assert_eq!(s.current_candidates[0].text, "遮挡");
+        assert!(
+            !s.current_candidates.iter().any(|c| c.tag == "[联想补全]"),
+            "when context memory flips top1 to 遮挡, stale 这单生意 completion must be dropped"
+        );
     }
 }

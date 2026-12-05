@@ -708,6 +708,58 @@ final class RustEngineTests: XCTestCase {
         XCTAssertEqual(engine.correctVoiceTranscript("老王方才来过"), "老王方才来过")
     }
 
+    func testParadigmCompletionFromLexicon() throws {
+        // 1) 输入 zhedan：首选「这单」，前 6 候选中包含 ARPA 数据驱动的「这单生意」搭配补全
+        let zhedanView = type("zhedan")
+        XCTAssertEqual(zhedanView.visibleCandidates.first?.text, "这单")
+        let top6 = engine.candidates(from: 0, count: 6)
+        let collocIdx = try XCTUnwrap(
+            top6.firstIndex { $0.text == "这单生意" && $0.tag == "[联想补全]" },
+            "未找到 [联想补全]『这单生意』：\(top6.map { "\($0.text)\($0.tag)" })"
+        )
+        XCTAssertLessThanOrEqual(collocIdx, 3)
+        XCTAssertFalse(top6[collocIdx].aiBoosted)
+
+        // 点选「这单生意」直接完整上屏，且不污染后续 zhedan 的默认首选
+        guard case .commit(let committedColloc, let afterColloc) = engine.selectCandidate(at: collocIdx) else {
+            return XCTFail("点选『这单生意』应当直接上屏")
+        }
+        XCTAssertEqual(committedColloc, "这单生意")
+        XCTAssertEqual(afterColloc, .idle)
+
+        let zhedanAgain = type("zhedan")
+        XCTAssertEqual(zhedanAgain.visibleCandidates.first?.text, "这单")
+        guard case .commit(let committedShort, _) = engine.handle(.space) else {
+            return XCTFail("空格应上屏『这单』")
+        }
+        XCTAssertEqual(committedShort, "这单")
+
+        // 2) 词库范式补齐与回归守卫验证（以空串取代前面上屏历史「这单」，避免 `单->拿` 跨句 bigram 干扰）
+        engine.setContext("")
+        for (py, expected) in [
+            ("zhedanshengyi", "这单生意"),
+            ("nadan", "那单"),
+            ("nadanshengyi", "那单生意"),
+            ("zhezhuo", "这桌"),
+            ("zhece", "这册"),
+            ("meitang", "没糖"),
+            ("naruguo", "那如果"),
+        ] {
+            let v = type(py)
+            XCTAssertEqual(v.visibleCandidates.first?.text, expected, py)
+            engine.reset()
+        }
+
+        // 3) 泛化量词 zhege 不得误触发 `[联想补全]`
+        _ = type("zhege")
+        let zhegeTop = engine.candidates(from: 0, count: 6)
+        XCTAssertFalse(
+            zhegeTop.contains { $0.tag == "[联想补全]" },
+            "zhege 不应出现 [联想补全]：\(zhegeTop.map { "\($0.text)\($0.tag)" })"
+        )
+        engine.reset()
+    }
+
     /// 一次按键（解码 + JSON + Swift 解码）的耗时。打一句 19 个字母的话再取消，算每键平均
     func testKeystrokeLatency() {
         let letters = Array("jintiantianqihenhao")

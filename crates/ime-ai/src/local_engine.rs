@@ -387,10 +387,14 @@ impl OnDeviceAiEngine {
         }
 
         let original_top = candidates[0].text.clone();
+        let top_is_fuzzy = candidates[0].tag.starts_with("[纠错");
         let ctx_state = self.prefill_or_get_context(context, scene);
         let max_len = candidates.iter().map(|c| c.consumed_len).max().unwrap_or(0);
 
         for cand in &mut candidates {
+            if cand.tag == "[联想补全]" {
+                continue;
+            }
             let mut ai_bonus = 0.0f32;
             let text = cand.text.as_str();
 
@@ -492,8 +496,9 @@ impl OnDeviceAiEngine {
             }
 
             // 9. 现代汉语虚词与句法相干性评分（「再/在」「吧/把」「的/地/得」句内及跨上文语法校验）
-            //    仅作用于覆盖完整输入串的全长候选，绝不给半截前缀候选加分（防止长句前缀反超整句）
-            if cand.consumed_len == max_len {
+            //    仅作用于覆盖完整输入串的全长候选，绝不给半截前缀候选加分（防止长句前缀反超整句）；
+            //    当 L1 首选已是精确输入（非纠错）时，不给模糊纠错候选加句法分，防止推翻精确输入保护。
+            if cand.consumed_len == max_len && (top_is_fuzzy || !cand.tag.starts_with("[纠错")) {
                 ai_bonus += score_chinese_grammar_coherence(context, cand);
             }
 
@@ -512,6 +517,13 @@ impl OnDeviceAiEngine {
                 }
             }
         }
+
+        // 暂存 `[联想补全]` 项，避免其参与顶层竞争池排序（既杜绝因首选扣分而误升为第 1，
+        // 也避免被 `final_score >= 90.0` 的模糊纠错项挤到后面）；若重排后首选已变更且不再匹配该前缀则直接丢弃
+        let completion_cand = candidates
+            .iter()
+            .position(|c| c.tag == "[联想补全]")
+            .map(|idx| candidates.remove(idx));
 
         // 仅对属于「整句/全词顶层竞争池」（`consumed_len == max_len && final_score >= 90.0`）的候选项按 AI 融合得分重排，
         // 保持未提权的递进短语与前缀词组顺序稳定
@@ -533,6 +545,36 @@ impl OnDeviceAiEngine {
             } else {
                 "[AI 语境优选]".to_string()
             };
+        }
+
+        if let Some(mut colloc) = completion_cand {
+            if !candidates[0].text.is_empty()
+                && colloc.text.starts_with(&candidates[0].text)
+                && !candidates.iter().any(|c| c.text == colloc.text)
+            {
+                let limit = 3.min(candidates.len());
+                let exact_full_end = candidates[..limit]
+                    .iter()
+                    .take_while(|c| {
+                        c.consumed_len == max_len
+                            && !c.tag.starts_with("[纠错")
+                            && c.segments.len() == 1
+                    })
+                    .count();
+                let insert_pos = exact_full_end.clamp(1, limit);
+                let prev_score = candidates[insert_pos - 1].final_score;
+                colloc.final_score = if let Some(next) = candidates.get(insert_pos) {
+                    let mid = (prev_score + next.final_score) * 0.5;
+                    if next.final_score < 90.0 {
+                        mid.min(89.95)
+                    } else {
+                        mid
+                    }
+                } else {
+                    prev_score - 0.005
+                };
+                candidates.insert(insert_pos, colloc);
+            }
         }
 
         let active_semantic_hint = detect_dominant_topic_label(&ctx_state);

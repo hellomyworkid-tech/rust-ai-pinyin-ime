@@ -229,7 +229,7 @@ pub fn select_scoring_pool(candidates: &[Candidate]) -> Vec<Candidate> {
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<Candidate> = Vec::with_capacity(SCORING_POOL_MAX);
     for c in candidates {
-        if c.consumed_len != max_len || c.text.is_empty() {
+        if c.consumed_len != max_len || c.text.is_empty() || c.tag == "[联想补全]" {
             continue;
         }
         if out.is_empty() {
