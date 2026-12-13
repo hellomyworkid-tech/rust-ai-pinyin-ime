@@ -4,7 +4,7 @@
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>技术支持 Support — AI 拼音</title>
-  <meta name="description" content="AI 拼音（AI Pinyin）启用步骤、AI 选词配置、iPhone Duo 分离键盘说明与问题反馈。" />
+  <meta name="description" content="AI 拼音（AI Pinyin）启用步骤、AI 选词与双引擎离线语音配置、iPhone Duo 分离键盘说明与问题反馈。" />
   <link rel="icon" type="image/png" href="icon.png" />
   <link rel="stylesheet" href="styles.css" />
 </head>
@@ -31,15 +31,15 @@
 
       <h2>1. 如何启用「AI 拼音」键盘</h2>
       <ol>
-        <li>打开 iPhone <strong>设置 → 通用 → 键盘 → 键盘 → 添加新键盘</strong>，选择 <strong>AI 拼音</strong>。</li>
-        <li>（可选推荐）点击列表中的 <strong>AI 拼音</strong>，打开 <strong>允许完全访问</strong>，以便键盘读取主应用下载的完整词库与本地 AI 模型，并支持按键音与触感反馈。</li>
+        <li>打开「AI 拼音」首页点击 <strong>打开设置</strong> 进入 <strong>键盘</strong>（或前往 iPhone <strong>设置 → 通用 → 键盘 → 键盘 → 添加新键盘</strong>），启用 <strong>AI 拼音</strong>。</li>
+        <li>中英文输入、完整词库和端侧 AI 选词均无需开启「允许完全访问」即可正常使用；如需使用 <strong>键盘内离线语音输入、按键音与触感反馈、快捷面板跳转主应用及开关同步</strong>，可在同一页面打开 <strong>允许完全访问</strong>（键盘扩展全程不联网，打字与语音均只在本机处理）。</li>
         <li>在任意输入框（或主应用首页底部的「试一试」框）长按左下角地球图标切换至「AI 拼音」即可使用。</li>
       </ol>
 
-      <h2>2. 如何配置 AI 上下文选词</h2>
+      <h2>2. 如何配置 AI 上下文选词与离线语音</h2>
       <ul>
-        <li><strong>Apple 端侧模型（默认）：</strong>无需额外下载，在支持 Apple Intelligence 的设备上自动启用系统端侧模型，零额外键盘内存占用。</li>
-        <li><strong>本地模型（推荐通义千问 2.5 · 0.5B）：</strong>在主应用「AI 选词」页下载后即可离线使用；在键盘顶部工具栏点击左上角齿轮图标，也可在任意应用中就地切换 AI 模式。</li>
+        <li><strong>AI 选词（Apple 端侧模型 / 本地模型）：</strong>在支持 Apple Intelligence 的设备上可使用系统端侧模型；也可在主应用「AI 选词」页下载开源本地模型（推荐通义千问 2.5 · 0.5B）离线使用，在键盘顶部工具栏点击左上角齿轮即可随时切换。</li>
+        <li><strong>双引擎离线语音输入：</strong>在主应用「输入设置 › 语音识别方式」中可自由选择 <strong>Apple 系统离线语音</strong>（免下载、边说边出字、几乎不占键盘内存）或 <strong>本地语音模型 SenseVoice</strong>（约 182 MB 按需下载，普通话口语、轻声和中英混说更准，停顿或说完后出字）。两套方案均完全离线并结合个人词库纠正同音专名，还支持端侧 AI 口语整理。</li>
       </ul>
 
       <h2>3. iPhone Duo 折叠屏两侧分离键盘</h2>
@@ -50,7 +50,7 @@
       <p><a class="btn btn-primary" href="https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/issues" target="_blank" rel="noopener">前往 GitHub 提交反馈 / Report an Issue</a></p>
 
       <h2>Quick Support (English)</h2>
-      <p>To enable AI Pinyin, open <strong>Settings → General → Keyboard → Keyboards → Add New Keyboard → AI 拼音</strong>. Basic Chinese Pinyin typing works offline without Full Access. Enabling <strong>Allow Full Access</strong> unlocks the full downloaded lexicon, local GGUF models, key click sound, haptics, and quick-settings deep links, while the keyboard extension remains 100% offline. For support or bug reports, please open an issue on <a href="https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/issues" target="_blank" rel="noopener">GitHub Issues</a>.</p>
+      <p>To enable AI Pinyin, tap <strong>Open Settings → Keyboards</strong> on the Home screen (or go to <strong>Settings → General → Keyboard → Keyboards → Add New Keyboard → AI 拼音</strong>). Chinese/English typing, the full downloaded offline lexicon, and on-device AI candidate reranking all work offline without Full Access. Enabling <strong>Allow Full Access</strong> unlocks in-keyboard offline voice input (Apple offline Speech or optional local SenseVoice model), key click sound, haptics, quick-settings deep links, and bidirectional toggle sync—while the keyboard extension remains 100% offline. For support or bug reports, please open an issue on <a href="https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/issues" target="_blank" rel="noopener">GitHub Issues</a>.</p>
     </article>
 
     <footer class="footer">
