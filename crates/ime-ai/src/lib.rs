@@ -17,10 +17,10 @@ pub mod openai_client;
 pub mod pinyin_mask;
 
 pub use inprocess::{
-    choose_by_exact_scores, select_scoring_pool, CandidateScorer, ChooserCallback, ChooserDelivery, ChooserEvent,
-    ChooserHandle, ChooserRequest, HostChooser, ScoreError, SCORING_POOL_MAX, choose_with_user_priors, USER_PRIOR_WEIGHT,
-    EXPLICIT_CHOICE_PRIOR_FACTOR, UserMemory,
-    scores_are_usable,
+    choose_by_exact_scores, rerank_next_words_by_scores, select_scoring_pool, CandidateScorer,
+    ChooserCallback, ChooserDelivery, ChooserEvent, ChooserHandle, ChooserRequest, HostChooser,
+    ScoreError, NEXT_WORD_LEN_NORM_ALPHA, SCORING_POOL_MAX, choose_with_user_priors,
+    USER_PRIOR_WEIGHT, EXPLICIT_CHOICE_PRIOR_FACTOR, UserMemory, scores_are_usable,
 };
 pub use local_engine::{AiRerankReport, CachedContextState, OnDeviceAiEngine};
 pub use managed_llm::{BuiltinModelTier, ManagedLocalLlm, MANAGED_LLM_BASE_URL, MANAGED_LLM_PORT};
@@ -33,6 +33,7 @@ pub use pinyin_mask::{PinyinLogitsMask, VocabTokenEntry};
 use ime_core::{AppScene, Candidate};
 use inprocess::{
     CachedLlmPick, InProcessDispatch, InProcessJob, InProcessRequest, InProcessShared, LlmCache,
+    NextWordJob,
 };
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,6 +57,8 @@ enum AsyncJob {
     Score(InProcessJob),
     /// 宿主选词器（`None` 表示只清理已作废的等待项）
     Choose(Option<InProcessJob>),
+    /// 进程内打分器执行空闲态下一词异步重排
+    ScoreNextWords(NextWordJob),
 }
 
 /// 带版本号防抖、后台异步推理与结果缓存的双模 AI 选词调度器
@@ -215,6 +218,10 @@ impl DualModeAiOrchestrator {
                         inprocess_ref.run_choose_job(job);
                         continue;
                     }
+                    AsyncJob::ScoreNextWords(job) => {
+                        inprocess_ref.run_next_words_job(job);
+                        continue;
+                    }
                 };
                 if gen_ref.load(Ordering::SeqCst) != job.gen_id {
                     continue;
@@ -314,6 +321,32 @@ impl DualModeAiOrchestrator {
         self.inprocess.result_pending()
     }
 
+    /// 空闲态下一词异步重排是否仍在等待进程内打分器返回
+    pub fn inprocess_next_words_pending(&self) -> bool {
+        self.inprocess.next_words_pending()
+    }
+
+    /// 空闲态复用已常驻的进程内打分器异步重排下一词候选池前 [`SCORING_POOL_MAX`] 项：
+    /// 缓存命中时立即返回重排后的完整列表；未命中时派发后台任务并返回 `None`，完成后通过 `notify_cb` 唤醒 UI。
+    /// 未开启 AI、未安装进程内打分器、正在组词或上文非中文结尾时立即返回 `None`。
+    pub fn rerank_next_words_async(
+        &self,
+        surrounding_context: &str,
+        candidates: &[String],
+        protected_prefix: usize,
+    ) -> Option<Vec<String>> {
+        if !self.cloud_client.config.enabled {
+            return None;
+        }
+        let tx = &self.async_tx;
+        self.inprocess.lookup_or_request_next_words(
+            surrounding_context,
+            candidates,
+            protected_prefix,
+            &mut |d| Self::dispatch_inprocess(tx, d),
+        )
+    }
+
     /// 放弃所有尚未完成的后台大模型工作（例如输入结束、键盘收起时调用）：
     /// 版本号加一使在途的 HTTP 结果不再触发刷新，取消在途的打分，并作废等待中的宿主请求。
     /// 已经写入缓存的结果不受影响。
@@ -327,6 +360,7 @@ impl DualModeAiOrchestrator {
         let _ = tx.send(match dispatch {
             InProcessDispatch::Score(job) => AsyncJob::Score(job),
             InProcessDispatch::Choose(job) => AsyncJob::Choose(job),
+            InProcessDispatch::ScoreNextWords(job) => AsyncJob::ScoreNextWords(job),
         });
     }
 

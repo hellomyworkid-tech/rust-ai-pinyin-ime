@@ -1203,3 +1203,68 @@ fn single_negative_infinity_candidate_never_wins() {
     assert_eq!(after[0].text, "实验");
     assert!(after[0].ai_boosted);
 }
+
+#[test]
+fn next_word_async_rerank_length_normalizes_caches_and_protects_prefix() {
+    let (ai, notified) = enabled_orchestrator();
+    // 2 字词「配置」原始分 -4.0（归一化 -4.0 / 2^0.75 ≈ -2.38）胜过单字「的」-3.0（归一化 -3.0），
+    // 且第 0 项被 protected_prefix=1 保护时不参与重排。
+    let scorer = table_scorer(vec![
+        ("显卡", -9.0),
+        ("的", -3.0),
+        ("配置", -4.0),
+        ("维修", -8.0),
+    ]);
+    ai.set_candidate_scorer(Some(scorer.clone()));
+
+    let base: Vec<String> = ["显卡", "的", "配置", "维修", "屏幕"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    // 首次未命中缓存：立即返回 None 并异步投递
+    assert!(ai.rerank_next_words_async("这台电脑的", &base[..4], 1).is_none());
+    assert!(ai.inprocess_next_words_pending());
+    notified.recv_timeout(WAIT).unwrap();
+    assert!(!ai.inprocess_next_words_pending());
+    assert_eq!(scorer.calls.load(Ordering::SeqCst), 1);
+
+    // 再次调用立即命中缓存且不重复打分：protected_prefix=1 护住首位「显卡」，其余按归一化分排成「配置 > 的 > 维修」
+    let reranked = ai
+        .rerank_next_words_async("这台电脑的", &base[..4], 1)
+        .expect("缓存命中");
+    assert_eq!(reranked, vec!["显卡", "配置", "的", "维修"]);
+    assert_eq!(scorer.calls.load(Ordering::SeqCst), 1);
+
+    // 非中文结尾（如句末标点或空串）绝不触发打分
+    assert!(ai.rerank_next_words_async("你好。", &base[..4], 0).is_none());
+    assert!(ai.rerank_next_words_async("", &base[..4], 0).is_none());
+    assert!(!ai.inprocess_next_words_pending());
+}
+
+#[test]
+fn next_word_async_job_is_cancelled_immediately_by_composing_keystroke() {
+    let (mut ai, notified) = enabled_orchestrator();
+    let (scorer, started) = FakeScorer::new("誓言", true, true);
+    ai.set_candidate_scorer(Some(scorer.clone()));
+
+    let base: Vec<String> = ["时间", "天气", "安排", "计划"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert!(ai.rerank_next_words_async("今天", &base, 0).is_none());
+    assert!(ai.inprocess_next_words_pending());
+    started.recv_timeout(WAIT).unwrap();
+
+    // 用户开始打字组词：立即取消在途的下一词打分任务，不让其阻塞或污染组词选词
+    let first = rerank(&mut ai, "shiyan", CONTEXT);
+    assert_eq!(first[0].text, "实验");
+    assert!(!ai.inprocess_next_words_pending());
+    assert!(scorer.cancels.load(Ordering::SeqCst) >= 1);
+
+    // 放行新组词任务，收到的刷新属于组词结果
+    started.recv_timeout(WAIT).unwrap();
+    scorer.release(1);
+    notified.recv_timeout(WAIT).unwrap();
+    let after = rerank(&mut ai, "shiyan", CONTEXT);
+    assert_eq!(after[0].text, "誓言");
+}

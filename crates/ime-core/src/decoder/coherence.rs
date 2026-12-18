@@ -97,7 +97,7 @@ pub(super) fn apply_topic_predicate_coherence(ctx: &DecodeContext<'_>, candidate
                                     )));
                         // `j == i + 1`（紧邻段）仅在 `b` 为 3 字「情态/副词1 + 2字谓词」融合块（如 `公立 + 要住校`）时启用，
                         // 其余常规相邻搭配已由 Beam Search 的二元语法完整处理。
-                        if mids.is_empty() && split_leading_modal_pred3(b).is_none() {
+                        if mids.is_empty() && split_leading_modal_pred3(lexicon, b).is_none() {
                             continue;
                         }
                         if !mids.is_empty()
@@ -139,7 +139,7 @@ pub(super) fn apply_topic_predicate_coherence(ctx: &DecodeContext<'_>, candidate
                         } else if b.chars().count() >= 2 && !is_schedule_time(b) {
                             // 右侧宾语守卫：若谓词后紧跟未解释的 2+ 字名词性宾语（如 `孩子 + 要住校 + 手机号`），
                             // 且当前谓词在语料中呈不及物分布（后继词极少且与右侧名词零搭配），不给予话题-谓词奖励。
-                            let pred_core = split_leading_modal_pred3(b).unwrap_or(b);
+                            let pred_core = split_leading_modal_pred3(lexicon, b).unwrap_or(b);
                             let blocked_by_right_object = j + 1 < segs.len() && {
                                 let next_seg = segs[j + 1].as_str();
                                 !next_seg.is_ascii()
@@ -307,7 +307,7 @@ pub(super) fn apply_topic_predicate_coherence(ctx: &DecodeContext<'_>, candidate
 /// 拆解 3 字「情态/否定/副词单字 + 2 字谓词」融合块（如 `要住校` -> `住校`、`不住校` -> `住校`），
 /// 消除词库预组 3 字谓词遮蔽二元语法中心谓词的问题。
 #[inline]
-fn split_leading_modal_pred3(w: &str) -> Option<&str> {
+fn split_leading_modal_pred3<'a>(lexicon: &CompiledLexicon, w: &'a str) -> Option<&'a str> {
     if w.is_ascii() {
         return None;
     }
@@ -321,7 +321,16 @@ fn split_leading_modal_pred3(w: &str) -> Option<&str> {
             ) =>
         {
             let tail2 = &w[c1.len_utf8()..];
-            (!is_non_nominal_function_or_modal_word(tail2)).then_some(tail2)
+            if is_non_nominal_function_or_modal_word(tail2) {
+                return None;
+            }
+            // 「该 + 2字名词」（如 该地址/该公司/该账号/该系统）是书面指代词「该（此）」，
+            // 而非情态词「应该 + 动词」；仅当后 2 字为语料实证动作动词时才拆作情态谓词，
+            // 防止「快递怎么该地址」被错误拆成「快递 → 地址」获得虚假高分间接搭配。
+            if c1 == '该' && !is_attested_action_verb(lexicon, tail2) {
+                return None;
+            }
+            Some(tail2)
         }
         _ => None,
     }
@@ -408,7 +417,7 @@ fn topic_predicate_coherence<'l>(
 
     let mut pred_probes: [&str; 2] = [pred, ""];
     let mut pred_len = 1usize;
-    if let Some(tail2) = split_leading_modal_pred3(pred) {
+    if let Some(tail2) = split_leading_modal_pred3(lexicon, pred) {
         pred_probes[pred_len] = tail2;
         pred_len += 1;
     }

@@ -699,10 +699,28 @@ impl KeySession {
         self.build_view_model()
     }
 
-    /// 空闲态结合光标前上文（Bigram + 个人习惯 + 高频起手词）预测可直接点选的联想词列表
+    /// 空闲态结合光标前上文（Bigram + 个人习惯 + 高频起手词）预测可直接点选的联想词列表；
+    /// 当已挂载进程内本地模型且处于空闲态时，立即返回 Bigram 首帧并在后台异步完成前 8 项长度归一化重排，
+    /// 完成后通过既有 `async_notify_callback` 通知界面刷新（再次调用即命中缓存零延迟返回）。
     pub fn predict_idle_candidates(&self, limit: usize) -> Vec<String> {
-        self.core
-            .predict_next_words(self.context_before_cursor(), limit)
+        if limit == 0 {
+            return Vec::new();
+        }
+        let ctx = self.context_before_cursor();
+        let fetch_limit = limit.max(ime_ai::SCORING_POOL_MAX);
+        let base = self.core.predict_next_words(ctx, fetch_limit);
+        if self.input_buffer.is_empty() && base.len() >= 2 {
+            let protected = usize::from(self.core.has_user_next_word_habit(ctx, &base[0]));
+            if let Some(reranked) = self.ai.rerank_next_words_async(ctx, &base, protected) {
+                return reranked.into_iter().take(limit).collect();
+            }
+        }
+        base.into_iter().take(limit).collect()
+    }
+
+    /// 空闲态下一词异步重排是否仍在等待后台本地模型返回
+    pub fn idle_next_words_ai_pending(&self) -> bool {
+        self.ai.inprocess_next_words_pending()
     }
 
     /// 直接设置应用场景（iOS 没有前台进程名，由宿主按输入框类型等自行决定）。

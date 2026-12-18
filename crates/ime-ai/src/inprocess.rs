@@ -47,6 +47,13 @@ use std::time::{Duration, Instant};
 /// 交给进程内打分器 / 宿主选词器的候选池上限
 pub const SCORING_POOL_MAX: usize = 8;
 
+/// 空闲态下一词异步重排时的词长归一化指数（`log P(w | ctx) / len(w)^alpha`）：
+/// 避免端侧语言模型系统性偏袒单字高频词，同时保留多字固定搭配（如「配置很高」「安排一下」）的语义优势。
+pub const NEXT_WORD_LEN_NORM_ALPHA: f64 = 0.75;
+
+/// 空闲态下一词重排缓存容量上限
+pub(crate) const NEXT_WORD_CACHE_MAX_ENTRIES: usize = 128;
+
 /// 有上文时，替换当前首选所需的最小对数似然优势（nat）。0 即直接取最高分。
 /// 取值依据见 [`choose_by_exact_scores`]。
 pub const EXACT_SCORE_MARGIN_WITH_CONTEXT: f64 = 0.0;
@@ -861,12 +868,63 @@ pub(crate) struct InProcessJob {
     pub(crate) invalidation_epoch: u64,
 }
 
+/// 按长度归一化对数似然重排空闲态下一词候选头段（`protected_prefix` 项保持在前不参与重排）。
+/// 若分数不可用（含 NaN、长度不符或全为 `-inf`），原样返回 `head`。
+pub fn rerank_next_words_by_scores(
+    head: &[String],
+    scores: &[f64],
+    protected_prefix: usize,
+) -> Vec<String> {
+    if head.is_empty() || scores.len() != head.len() || !scores_are_usable(scores) {
+        return head.to_vec();
+    }
+    let protected = protected_prefix.min(head.len());
+    if head.len() <= protected + 1 {
+        return head.to_vec();
+    }
+    let mut order: Vec<usize> = (protected..head.len()).collect();
+    order.sort_by(|&a, &b| {
+        let score_of = |i: usize| -> f64 {
+            let s = scores[i];
+            if !s.is_finite() {
+                return f64::NEG_INFINITY;
+            }
+            let clen = head[i].chars().count().max(1) as f64;
+            s / clen.powf(NEXT_WORD_LEN_NORM_ALPHA)
+        };
+        let sa = score_of(a);
+        let sb = score_of(b);
+        sb.total_cmp(&sa).then_with(|| a.cmp(&b))
+    });
+    let mut out = Vec::with_capacity(head.len());
+    out.extend_from_slice(&head[..protected]);
+    for idx in order {
+        out.push(head[idx].clone());
+    }
+    out
+}
+
+fn is_cjk_char(c: char) -> bool {
+    ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c)
+}
+
+/// 后台线程执行的一次空闲态下一词异步重排任务（复用已常驻的 `CandidateScorer`，零额外模型与内存）
+pub(crate) struct NextWordJob {
+    pub(crate) job_id: u64,
+    pub(crate) cache_key: String,
+    pub(crate) surrounding_context: String,
+    pub(crate) head: Vec<String>,
+    pub(crate) protected_prefix: usize,
+}
+
 /// 击键线程对后台线程的指示
 pub(crate) enum InProcessDispatch {
     /// 交给打分器
     Score(InProcessJob),
     /// 交给宿主选词器；`None` 表示只需清理已作废的等待项
     Choose(Option<InProcessJob>),
+    /// 交给打分器执行空闲态下一词异步重排（仅空闲态有效，任何击键即刻取消）
+    ScoreNextWords(NextWordJob),
 }
 
 /// 一次击键想要的大模型仲裁（已通过各项前置条件、候选池不少于 2 个）
@@ -911,6 +969,10 @@ struct InProcessState {
     /// 缓存清理代次：每次 `invalidate_cache_for_pinyin`（用户选词 / 上屏）加一。
     /// 在此之前投递的打分任务不得再写缓存
     invalidation_epoch: u64,
+    /// 空闲态下一词异步重排正在等待的缓存键（任何击键/取消立即清零）
+    wanted_next_words_key: Option<String>,
+    /// 已投递给后台线程、尚未结束的下一词重排任务：(任务编号, 缓存键)
+    scoring_next_words: Option<(u64, String)>,
 }
 
 /// 大模型仲裁缓存项：同时记录首选冠军与可选的近分亚军整句（供前五备选展示，零额外模型调用）
@@ -933,13 +995,19 @@ pub(crate) const LLM_CACHE_MAX_ENTRIES: usize = 512;
 /// 加锁顺序固定为 `state` → `llm_cache`；回调（刷新通知、宿主选词器回调）一律在释放 `state` 之后调用。
 pub(crate) struct InProcessShared {
     llm_cache: LlmCache,
+    next_word_cache: Mutex<HashMap<String, Vec<String>>>,
     notify_cb: NotifySlot,
     state: Mutex<InProcessState>,
 }
 
 impl InProcessShared {
     pub(crate) fn new(llm_cache: LlmCache, notify_cb: NotifySlot) -> Self {
-        Self { llm_cache, notify_cb, state: Mutex::new(InProcessState::default()) }
+        Self {
+            llm_cache,
+            next_word_cache: Mutex::new(HashMap::new()),
+            notify_cb,
+            state: Mutex::new(InProcessState::default()),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, InProcessState> {
@@ -990,6 +1058,34 @@ impl InProcessShared {
         } else {
             false
         }
+    }
+
+    fn take_wanted_next_words(state: &mut InProcessState, cache_key: &str) -> bool {
+        if state.wanted_next_words_key.as_deref() == Some(cache_key) {
+            state.wanted_next_words_key = None;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn next_word_cache_get(&self, key: &str) -> Option<Vec<String>> {
+        self.next_word_cache.lock().ok().and_then(|g| g.get(key).cloned())
+    }
+
+    fn store_next_words(&self, cache_key: &str, reranked_head: Vec<String>) {
+        if let Ok(mut guard) = self.next_word_cache.lock() {
+            if guard.len() > NEXT_WORD_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(cache_key.to_string(), reranked_head);
+        }
+    }
+
+    /// 空闲态下一词异步重排是否仍在等待结果
+    pub(crate) fn next_words_pending(&self) -> bool {
+        let state = self.lock();
+        state.scorer.is_some() && state.wanted_next_words_key.is_some()
     }
 
     fn next_id(state: &mut InProcessState) -> u64 {
@@ -1074,6 +1170,11 @@ impl InProcessShared {
         state.wanted_key = request.as_ref().map(|r| r.cache_key.clone());
 
         if let Some(scorer) = state.scorer.clone() {
+            // 任何组词击键或显式取消都立刻终止在途的空闲态下一词任务，确保击键选词始终拥有 100% 优先级
+            state.wanted_next_words_key = None;
+            if state.scoring_next_words.take().is_some() {
+                scorer.cancel();
+            }
             let epoch = state.invalidation_epoch;
             let unchanged = match (&state.scoring, &state.wanted_key) {
                 // 在途任务若是在最近一次缓存清理之前投递的，它的结果已经作废：按「键变了」处理，取消后重新投递
@@ -1281,6 +1382,142 @@ impl InProcessShared {
         }
     }
 
+    /// 空闲态请求对下一词候选池前 [`SCORING_POOL_MAX`] 项进行异步模型重排：
+    /// - 命中缓存时立即返回重排后的完整列表；
+    /// - 未命中且当前没有组词打分任务时投递后台任务并返回 `None`（调用方立即渲染 0.2 ms Bigram 首帧，完成后触发刷新回调）；
+    /// - 无进程内打分器、上文不以中文结尾或正在组词时不做任何操作并返回 `None`。
+    pub(crate) fn lookup_or_request_next_words(
+        &self,
+        surrounding_context: &str,
+        candidates: &[String],
+        protected_prefix: usize,
+        dispatch: &mut dyn FnMut(InProcessDispatch),
+    ) -> Option<Vec<String>> {
+        if candidates.len() < 2 {
+            return None;
+        }
+        let eff_ctx = crate::lm_text::effective_lm_context(surrounding_context);
+        if !eff_ctx.chars().next_back().is_some_and(is_cjk_char) {
+            return None;
+        }
+        let head_len = candidates.len().min(SCORING_POOL_MAX);
+        let protected = protected_prefix.min(head_len);
+        if head_len <= protected + 1 {
+            return None;
+        }
+        let head = &candidates[..head_len];
+        let mut state = self.lock();
+        let Some(scorer) = state.scorer.clone() else {
+            return None;
+        };
+        // 正在进行组词选词或等待组词结果时绝不抢占后台打分线程
+        if state.scoring.is_some() || state.wanted_key.is_some() {
+            return None;
+        }
+        let pool_hash = pool_fingerprint(head);
+        let cache_key = format!("nw:{}:{protected}:{pool_hash:016x}:{eff_ctx}", scorer.model_id());
+        if let Some(cached_head) = self.next_word_cache_get(&cache_key) {
+            state.wanted_next_words_key = None;
+            let mut out = cached_head;
+            out.extend_from_slice(&candidates[head_len..]);
+            return Some(out);
+        }
+        state.wanted_next_words_key = Some(cache_key.clone());
+        if state
+            .scoring_next_words
+            .as_ref()
+            .is_some_and(|(_, running)| running == &cache_key)
+        {
+            return None;
+        }
+        if state.scoring_next_words.take().is_some() {
+            scorer.cancel();
+        }
+        let job_id = Self::next_id(&mut state);
+        state.scoring_next_words = Some((job_id, cache_key.clone()));
+        dispatch(InProcessDispatch::ScoreNextWords(NextWordJob {
+            job_id,
+            cache_key,
+            surrounding_context: eff_ctx.to_string(),
+            head: head.to_vec(),
+            protected_prefix: protected,
+        }));
+        None
+    }
+
+    /// 后台线程：执行一次空闲态下一词异步重排任务（panic 隔离，不中断后台线程）
+    pub(crate) fn run_next_words_job(&self, job: NextWordJob) {
+        let (job_id, cache_key) = (job.job_id, job.cache_key.clone());
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.next_words_job(job)));
+        if outcome.is_err() {
+            let mut state = self.lock();
+            if state.scoring_next_words.as_ref().map(|(id, _)| *id) == Some(job_id) {
+                state.scoring_next_words = None;
+                Self::take_wanted_next_words(&mut state, &cache_key);
+            }
+        }
+    }
+
+    fn next_words_job(&self, job: NextWordJob) {
+        let scorer = {
+            let mut state = self.lock();
+            if state.scoring_next_words.as_ref().map(|(id, _)| *id) != Some(job.job_id) {
+                return;
+            }
+            if state.scoring.is_some() || state.wanted_key.is_some() {
+                state.scoring_next_words = None;
+                Self::take_wanted_next_words(&mut state, &job.cache_key);
+                return;
+            }
+            if self.next_word_cache_get(&job.cache_key).is_some() {
+                state.scoring_next_words = None;
+                let notify = Self::take_wanted_next_words(&mut state, &job.cache_key);
+                drop(state);
+                if notify {
+                    self.notify();
+                }
+                return;
+            }
+            match state.scorer.clone() {
+                Some(scorer) => scorer,
+                None => {
+                    state.scoring_next_words = None;
+                    Self::take_wanted_next_words(&mut state, &job.cache_key);
+                    return;
+                }
+            }
+        };
+
+        let result = scorer.score(&job.surrounding_context, &job.head);
+
+        let mut state = self.lock();
+        let still_current = state.scoring_next_words.as_ref().map(|(id, _)| *id) == Some(job.job_id);
+        let composing_active = state.scoring.is_some() || state.wanted_key.is_some();
+        let mut notify = false;
+        match result {
+            Ok(scores) if scores.len() == job.head.len() && scores_are_usable(&scores) => {
+                let reranked = rerank_next_words_by_scores(&job.head, &scores, job.protected_prefix);
+                self.store_next_words(&job.cache_key, reranked);
+                if !composing_active {
+                    notify = Self::take_wanted_next_words(&mut state, &job.cache_key);
+                }
+            }
+            _ => {
+                if still_current {
+                    Self::take_wanted_next_words(&mut state, &job.cache_key);
+                }
+            }
+        }
+        if still_current {
+            state.scoring_next_words = None;
+        }
+        drop(state);
+        if notify {
+            self.notify();
+        }
+    }
+
     /// 后台线程：作废不再需要的宿主请求，并在需要时发出新的请求。
     /// 宿主回调 panic 时只作废刚登记的这一个请求，后台线程继续工作
     pub(crate) fn run_choose_job(&self, job: Option<InProcessJob>) {
@@ -1396,12 +1633,17 @@ impl InProcessShared {
     pub(crate) fn set_scorer(&self, scorer: Option<Arc<dyn CandidateScorer>>) {
         let mut state = self.lock();
         if let Some(old) = state.scorer.take() {
-            if state.scoring.is_some() {
+            if state.scoring.is_some() || state.scoring_next_words.is_some() {
                 old.cancel();
             }
         }
         state.scoring = None;
         state.wanted_key = None;
+        state.scoring_next_words = None;
+        state.wanted_next_words_key = None;
+        if let Ok(mut guard) = self.next_word_cache.lock() {
+            guard.clear();
+        }
         let cancelled = if scorer.is_some() { Self::void_pending_choice(&mut state) } else { None };
         state.scorer = scorer;
         drop(state);
@@ -1724,7 +1966,9 @@ mod tests {
             for dispatch in queued.drain(..) {
                 match dispatch {
                     InProcessDispatch::Choose(job) => shared.run_choose_job(job),
-                    InProcessDispatch::Score(_) => panic!("没有装打分器"),
+                    InProcessDispatch::Score(_) | InProcessDispatch::ScoreNextWords(_) => {
+                        panic!("没有装打分器")
+                    }
                 }
             }
         };
@@ -1799,7 +2043,9 @@ mod tests {
             for dispatch in self.queued.drain(..) {
                 match dispatch {
                     InProcessDispatch::Choose(job) => self.shared.run_choose_job(job),
-                    InProcessDispatch::Score(_) => panic!("没有装打分器"),
+                    InProcessDispatch::Score(_) | InProcessDispatch::ScoreNextWords(_) => {
+                        panic!("没有装打分器")
+                    }
                 }
             }
         }
@@ -1941,7 +2187,9 @@ mod tests {
             assert_eq!(dispatched.len(), 1);
             match dispatched.pop().unwrap() {
                 InProcessDispatch::Score(job) => shared.run_score_job(job),
-                InProcessDispatch::Choose(_) => panic!("expected score job"),
+                InProcessDispatch::Choose(_) | InProcessDispatch::ScoreNextWords(_) => {
+                    panic!("expected score job")
+                }
             }
             let picked = shared.cache_get(&key).map(|c| c.best);
             assert_eq!(picked.as_deref(), Some(expect), "top_is_fuzzy={top_is_fuzzy}");

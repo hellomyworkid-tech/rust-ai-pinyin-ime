@@ -26,9 +26,11 @@ final class InputController {
     private(set) var view = IMEView.idle
     private(set) var pager = CandidatePager()
     private(set) var context = ContextTracker()
-    /// 折叠屏展开态九宫格空闲时左侧多行候选面板展示的上下文联想 / 高频起手词
+    /// 折叠屏展开态九宫格或竖屏空闲下一词条展示的上下文联想 / 高频起手词
     private(set) var idlePredictions: [String] = []
     private var lastIdlePredictionKey: String?
+    /// 当前空闲下一词展示区处于可见状态时记录其上限；隐藏或切换输入框时清零，避免后台异步回调触发无谓查询
+    private var activeIdlePredictionLimit: Int?
 
     /// 状态变了（视图、模式），界面据此重画
     var onChange: (() -> Void)?
@@ -164,6 +166,7 @@ final class InputController {
         context.invalidate()
         idlePredictions = []
         lastIdlePredictionKey = nil
+        activeIdlePredictionLimit = nil
         pendingRetroactiveDot = false
         forcedEnglish = traits.startsInEnglish
         if let snapshot, !snapshot.isEmpty, !forcedEnglish {
@@ -255,17 +258,23 @@ final class InputController {
         resetComposition()
     }
 
-    /// 空闲态点选折叠屏左侧面板的联想词或高频起手词：直接上屏并继续联动下一词联想
+    /// 空闲态点选折叠屏左侧面板或竖屏下一词条的联想词：直接上屏并继续联动下一词联想
     func commitIdlePrediction(_ word: String) {
         guard !word.isEmpty else { return }
         pendingRetroactiveDot = false
         insert(word)
-        refreshIdlePredictions()
+        refreshIdlePredictions(limit: activeIdlePredictionLimit ?? 24)
         onChange?()
     }
 
-    /// 结合当前光标前上文刷新空闲态下一词联想列表（仅在展开态九宫格空闲展示时按需调用，不增加普通直板机开销）
+    /// 告知控制器当前空闲下一词联想条未展示（避免异步通知到达时做无谓刷新）
+    func deactivateIdlePredictions() {
+        activeIdlePredictionLimit = nil
+    }
+
+    /// 结合当前光标前上文刷新空闲态下一词联想列表（仅在空闲下一词展示区可见时按需调用，不增加普通直板机开销）
     func refreshIdlePredictions(limit: Int = 24, force: Bool = false) {
+        activeIdlePredictionLimit = limit
         guard let engine else {
             if idlePredictions.isEmpty {
                 idlePredictions = Self.defaultStarterWords(limit: limit)
@@ -463,9 +472,13 @@ final class InputController {
     }
 
     /// 宿主那边（如本地模型刚加载好）要求按 AI 重排：用户正在看候选列表时先压着，松手或收起后再刷新，
-    /// 不在手指底下换掉候选
+    /// 不在手指底下换掉候选；空闲态且下一词条可见时也借机触发一次端侧模型异步下一词重排
     func requestAIRefresh() {
-        scheduleAIRefresh()
+        if engine?.isComposing == true {
+            scheduleAIRefresh()
+        } else {
+            refreshIdlePredictionsAfterAI()
+        }
     }
 
     /// 用户正在看候选列表：手指按着候选、往后加载过候选，或者展开了网格
@@ -480,7 +493,22 @@ final class InputController {
                 latencyStats.recordAIWait(ms: (now() - requestedAt) * 1000.0)
             }
         }
-        scheduleAIRefresh()
+        if engine?.isComposing == true {
+            scheduleAIRefresh()
+        } else {
+            refreshIdlePredictionsAfterAI()
+        }
+    }
+
+    private func refreshIdlePredictionsAfterAI() {
+        guard engine?.isComposing != true,
+              let limit = activeIdlePredictionLimit,
+              !isTouchingCandidate else { return }
+        let before = idlePredictions
+        refreshIdlePredictions(limit: limit, force: true)
+        if idlePredictions != before {
+            onChange?()
+        }
     }
 
     private func scheduleAIRefresh() {

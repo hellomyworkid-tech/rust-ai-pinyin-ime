@@ -18,6 +18,8 @@ final class AIController {
     var onStatusChange: ((String) -> Void)?
     /// 设置里选中的本地模型的位置（测试里换掉）
     private let localModelURL: (IMESettings) -> URL?
+    /// 当 `.apple` 不可用且用户未显式选中本地模型时，按目录顺序兜底查找已下载的本地模型（生产环境查 `ModelCatalog`，测试默认关闭）
+    private let fallbackLocalModelURL: () -> URL?
 
     /// Apple 模式下这次出现走哪条路
     private enum AppleRoute: Equatable {
@@ -45,10 +47,12 @@ final class AIController {
 
     init(chooser: AppleModelChooser, localLoader: LocalModelLoader = LocalModelLoader(),
          localModelURL: @escaping (IMESettings) -> URL? = { ModelCatalog.find($0.localModelID)?.localURL },
+         fallbackLocalModelURL: @escaping () -> URL? = { nil },
          coldLocalLoadDelay: TimeInterval = 0.35) {
         self.chooser = chooser
         self.localLoader = localLoader
         self.localModelURL = localModelURL
+        self.fallbackLocalModelURL = fallbackLocalModelURL
         self.coldLocalLoadDelay = coldLocalLoadDelay
         localLoader.onStateChange = { [weak self] _ in self?.statusChanged() }
     }
@@ -68,12 +72,14 @@ final class AIController {
     private func resolveAppleRoute(_ settings: IMESettings, available: Bool) -> AppleRoute {
         if available { return .apple }
         if settings.localModelID != nil, let url = localModelURL(settings) { return .localFallback(url) }
+        if settings.localModelID == nil, let url = fallbackLocalModelURL() { return .localFallback(url) }
         return .rules
     }
 
     convenience init() {
         self.init(chooser: AppleModelChooser(model: AppleChoiceModel(), debounce: AppleModelChooser.keyboardDebounce),
-                  localLoader: LocalModelLoader(coordinator: .shared))
+                  localLoader: LocalModelLoader(coordinator: .shared),
+                  fallbackLocalModelURL: { ModelCatalog.all.first(where: \.isDownloaded)?.localURL })
     }
 
     /// 引擎建好后接上

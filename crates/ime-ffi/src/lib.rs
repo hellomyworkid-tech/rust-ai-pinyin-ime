@@ -522,6 +522,11 @@ impl ImeEngine {
         serde_json::to_string(&words).unwrap_or_else(|_| "[]".to_string())
     }
 
+    /// 空闲态下一词异步重排是否仍在等待本地模型返回（供评测与集成测试确定性等待）
+    pub fn next_words_ai_pending(&self) -> bool {
+        self.session().idle_next_words_ai_pending()
+    }
+
     /// 把当前整句预览上屏。没有输入时放行；正在输入时一定上屏：
     /// 解码不出整句时（在已选定的多音节片段里再次改选之后可能出现「没有任何候选」），
     /// 退回「已选定的词 + 剩余字母原样上屏」，与回车相同

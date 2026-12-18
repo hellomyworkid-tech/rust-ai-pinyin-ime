@@ -1236,19 +1236,19 @@ pub(super) fn grammar_transition_bonus<'a>(
                             bonus += relief;
                         }
                     }
-                } else if verb == "改"
-                    && edge.kind == EdgeKind::ChineseWord
-                    && edge.syllable_count == 2
-                {
-                    let before_verb = rev_ne
-                        .next()
-                        .map(|e| e.text.as_str())
-                        .or_else(|| (!active_context.is_empty()).then_some(active_context));
-                    if before_verb.is_some_and(ends_with_how)
+                } else if edge.kind == EdgeKind::ChineseWord && edge.syllable_count == 2 {
+                    let is_split_how_gai = verb == "改"
+                        && rev_ne
+                            .next()
+                            .map(|e| e.text.as_str())
+                            .or_else(|| (!active_context.is_empty()).then_some(active_context))
+                            .is_some_and(ends_with_how);
+                    let is_fused_how_gai = verb.strip_suffix('改').is_some_and(ends_with_how);
+                    if (is_split_how_gai || is_fused_how_gai)
                         && (lexicon.bigram_bonus("修改", w) >= 0.80
                             || lexicon.bigram_bonus("更改", w) >= 0.80)
                     {
-                        bonus += 2.60;
+                        bonus += if is_split_how_gai { 2.60 } else { 1.80 };
                         direct_evidence += 1.45;
                     }
                 }

@@ -316,6 +316,46 @@ impl ImeCoreEngine {
         crate::t9::predict_next_words(&self.lexicon, &self.user_dict, context, limit)
     }
 
+    /// 判断候选词是否命中了当前上文末尾（1~4 字后缀，含跨「的/地/得/了/着/过」前驱）的个人二元习惯，
+    /// 供端侧大模型异步重排下一词时保留用户亲自养成的首位习惯。
+    pub fn has_user_next_word_habit(&self, context: &str, word: &str) -> bool {
+        if word.is_empty() {
+            return false;
+        }
+        let is_cjk = |c: char| ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c);
+        if !context.chars().next_back().is_some_and(is_cjk) {
+            return false;
+        }
+        let cjk_tail: Vec<char> = context
+            .chars()
+            .rev()
+            .take_while(|&c| is_cjk(c))
+            .take(6)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        let check_slice = |slice: &[char]| -> bool {
+            let max_w = slice.len().min(4);
+            for w_len in 1..=max_w {
+                let suffix: String = slice[slice.len() - w_len..].iter().collect();
+                if self.user_dict.bigram_boost(&suffix, word) > 0.0 {
+                    return true;
+                }
+            }
+            false
+        };
+        if check_slice(&cjk_tail) {
+            return true;
+        }
+        if cjk_tail.len() >= 2
+            && matches!(cjk_tail[cjk_tail.len() - 1], '的' | '地' | '得' | '了' | '着' | '过')
+        {
+            return check_slice(&cjk_tail[..cjk_tail.len() - 1]);
+        }
+        false
+    }
+
     /// 启用个人词库持久化：从 `path` 加载已有记忆，并启动后台写盘线程。
     ///
     /// 学习（`commit_candidate*` / `learn_*`）只在内存里改词库并记下「有改动」；调用
@@ -3088,6 +3128,17 @@ mod tests {
                 crate::decoder::word_pair_collocation_bonus(non_mod, &ka_edge),
                 0.0,
                 "{non_mod}+卡 不应获得副词/后缀加成"
+            );
+        }
+
+        // 5) 融合词「怎么改」与书面指代词「该 + 名词」（如「该地址」）边界：
+        //    不得把「该地址」误拆成情态词「应该 + 地址」获得虚假间接搭配，且「怎么改 + 地址」与「怎么 + 改 + 地址」同享修改构式支撑。
+        let kd = engine.decode("kuaidizenmegaidizhi", AppScene::General, "");
+        assert_eq!(kd.candidates[0].text, "快递怎么改地址");
+        if let Some(gai_dz) = kd.candidates.iter().find(|c| c.text == "快递怎么该地址") {
+            assert_eq!(
+                gai_dz.l1_inferred_colloc_bonus, 0.0,
+                "书面指代词「该地址」不应拆作情态谓词获得间接搭配: {gai_dz:?}"
             );
         }
     }

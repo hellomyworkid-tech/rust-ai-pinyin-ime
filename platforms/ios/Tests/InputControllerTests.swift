@@ -692,4 +692,30 @@ final class InputControllerTests: XCTestCase {
         controller.beginField(FieldTraits())
         XCTAssertTrue(controller.idlePredictions.isEmpty)
     }
+
+    func testAsyncUpdateRefreshesVisibleIdlePredictionsWithoutPollutingComposingStats() {
+        controller.beginField(FieldTraits())
+        controller.ensureEngine()
+        output.hostText = "这台电脑的"
+        controller.hostTextDidChange()
+        engine.predictedNextWords = ["显卡", "维修", "配置", "屏幕"]
+        controller.refreshIdlePredictions(limit: 4)
+        XCTAssertEqual(controller.idlePredictions, ["显卡", "维修", "配置", "屏幕"])
+
+        // 模拟本地模型后台完成下一词重排并触发异步通知
+        var changes = 0
+        controller.onChange = { changes += 1 }
+        engine.predictedNextWords = ["配置", "屏幕", "显卡", "维修"]
+        engine.onAsyncUpdate?()
+        XCTAssertEqual(controller.idlePredictions, ["配置", "屏幕", "显卡", "维修"])
+        XCTAssertEqual(changes, 1)
+        XCTAssertNil(controller.takeLatencySummary(), "空闲态下一词异步刷新不应污染组词耗时统计")
+
+        // 若空闲联想条已隐藏（deactivate），异步通知不再刷新或触发重绘
+        controller.deactivateIdlePredictions()
+        engine.predictedNextWords = ["系统", "性能", "显卡", "维修"]
+        engine.onAsyncUpdate?()
+        XCTAssertEqual(controller.idlePredictions, ["配置", "屏幕", "显卡", "维修"])
+        XCTAssertEqual(changes, 1)
+    }
 }

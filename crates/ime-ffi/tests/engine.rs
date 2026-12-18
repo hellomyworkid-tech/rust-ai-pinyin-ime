@@ -3860,6 +3860,38 @@ fn polyphone_reading_emission_and_preverb_action_evidence() {
         }
 
         if with_model {
+            assert_eq!(
+                wait_top("", "kuaidizenmegaidizhi"),
+                "快递怎么改地址",
+                "fused 怎么改 + demonstrative 该地址 guard must produce 快递怎么改地址 ({model_name})"
+            );
+
+            // 空闲态下一词异步重排（复用已常驻的本地模型，零额外内存）：
+            // 首次调用立即返回 Bigram 首帧并派发后台任务；通知到达后再次调用命中缓存返回重排结果。
+            eng.reset();
+            eng.set_context(Some("这台电脑的"));
+            let _first: Vec<String> =
+                serde_json::from_str(&eng.predict_next(8)).expect("valid json array");
+            let deadline = std::time::Instant::now() + Duration::from_secs(10);
+            while eng.next_words_ai_pending() && std::time::Instant::now() < deadline {
+                let _ = rx.recv_timeout(Duration::from_millis(50));
+            }
+            assert!(
+                !eng.next_words_ai_pending(),
+                "next-word async rerank timed out ({model_name})"
+            );
+            let reranked: Vec<String> =
+                serde_json::from_str(&eng.predict_next(8)).expect("valid json array");
+            assert!(!reranked.is_empty());
+            assert_ne!(
+                reranked[0], "显卡",
+                "异步本地模型重排应把更自然的电脑属性词提到首位 ({model_name}): {reranked:?}"
+            );
+            // 再次查询命中缓存：不再挂起异步任务
+            assert!(!eng.next_words_ai_pending());
+        }
+
+        if with_model {
             eng.unload_llm();
         }
     }

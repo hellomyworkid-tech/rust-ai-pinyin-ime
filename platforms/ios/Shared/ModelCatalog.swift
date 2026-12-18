@@ -75,7 +75,7 @@ enum ModelCatalog {
             downloadURL: URL(string: "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf")!,
             bytes: 396_705_472,
             residentMiB: 93,
-            note: "文件更小，准确率相当，但键盘内存多约 25 MB",
+            note: "文件更小，部分口语新句略强；语音整理无专用优化，键盘内存多约 25 MB",
             sha256: "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a"
         ),
     ]

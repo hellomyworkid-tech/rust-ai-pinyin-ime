@@ -77,7 +77,9 @@ struct AIChoiceView: View {
 // MARK: - Apple 端侧模型
 
 private struct AppleModelSection: View {
+    @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var apple: AppleModelMonitor
+    @EnvironmentObject private var downloads: ModelDownloadManager
 
     var body: some View {
         Section {
@@ -93,10 +95,26 @@ private struct AppleModelSection: View {
                     if let url = URL(string: UIApplication.openSettingsURLString) { UIApplication.shared.open(url) }
                 }
             }
+            if !apple.status.isAvailable {
+                Button {
+                    settings.update {
+                        $0.aiMode = .local
+                        if $0.localModelID == nil,
+                           let downloaded = downloads.catalog.first(where: { downloads.downloadedIDs.contains($0.id) }) {
+                            $0.localModelID = downloaded.id
+                        }
+                    }
+                } label: {
+                    Label("改用本地模型", systemImage: "cpu")
+                }
+                .accessibilityIdentifier("switchToLocalModel")
+            }
         } header: {
             Text("Apple 端侧模型状态")
         } footer: {
-            Text("状态每隔几秒自动刷新。")
+            Text(apple.status.isAvailable
+                 ? "状态每隔几秒自动刷新。"
+                 : "状态每隔几秒自动刷新。若设备已下载本地模型，键盘会自动回退使用本地模型（约占 67–93 MB 内存）；如不想占用本地模型内存，可选择「关闭」。")
         }
         .accessibilityIdentifier("appleStatus")
         // 页面可见期间轮询：用户去系统设置里打开 Apple 智能、模型下载好，都会自己变

@@ -882,6 +882,7 @@ final class KeyboardViewController: UIInputViewController {
                 input.refreshIdlePredictions(limit: 16)
                 rootView.toolbar.setIdlePredictions(input.idlePredictions)
             } else {
+                input.deactivateIdlePredictions()
                 rootView.toolbar.setIdlePredictions([])
             }
         }

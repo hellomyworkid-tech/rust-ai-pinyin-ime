@@ -1220,4 +1220,29 @@ final class AIWiringTests: XCTestCase {
         XCTAssertTrue(engine.isLocalModelLoaded)
         XCTAssertEqual(ai.statusText, "AI 选词 · 本地模型")
     }
+
+    func testAppleUnavailableFallsBackToDownloadedLocalModelEvenWhenLocalModelIDIsNil() async throws {
+        let model = FakeChoiceModel()
+        model.isAvailable = false
+        let loader = LocalModelLoader(availableMemory: { 200 * 1024 * 1024 })
+        let fallbackURL = try makeModelFile()
+        let ai = AIController(
+            chooser: AppleModelChooser(model: model),
+            localLoader: loader,
+            localModelURL: { _ in nil },
+            fallbackLocalModelURL: { fallbackURL },
+            coldLocalLoadDelay: 0
+        )
+        let engine = RecordingEngine()
+        var settings = IMESettings()
+        settings.aiMode = .apple
+        settings.localModelID = nil
+
+        ai.attach(engine)
+        ai.apply(settings)
+        await poll(loader, until: .loaded)
+        XCTAssertTrue(engine.isLocalModelLoaded)
+        XCTAssertEqual(engine.loadedModel, fallbackURL)
+        XCTAssertEqual(ai.statusText, "AI 选词 · 本地模型（Apple 端侧模型不可用）")
+    }
 }
