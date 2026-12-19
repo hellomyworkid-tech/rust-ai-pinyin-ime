@@ -370,12 +370,14 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
             // 防止预组三字词或次优二音节尾（`["他不", "想让"]`）抹杀末尾单字动词的马尔可夫搭配状态（如 `bg("让", "娃") = 2.07`）。
             let mut surface_first_last_syls: std::collections::HashMap<String, usize> =
                 std::collections::HashMap::with_capacity(eff_beam_size * 2);
-            let mut kept: Vec<BeamState> = Vec::with_capacity(eff_beam_size);
+            let mut kept: Vec<BeamState> = Vec::with_capacity(eff_beam_size + 4);
             if is_t9 {
                 // T9 两级读音多样化剪枝（零堆分配 FNV-1a 复合键）：
-                // - 第一级（每读音键前 2 席）优先入束，保证 20+ 种不同读音路径都能至少拿到 1~2 席
-                //   （如 `gai` 同时保留「该/改」，`za` 保留「咋」，不被前 10 个高频读音各占 4 席饿死）；
-                // - 第二级（第 3~cap 席）按代价补满 `eff_beam_size`，仍不足再用 `deferred` 补齐；
+                // - 第一级（每读音键前 2/3 席）优先入束直至 `eff_beam_size`，保证不同读音路径都能至少拿到席位
+                //   （如 `gai` 同时保留「该/改」，`za` 保留「咋」，不被高频读音饿死）；
+                // - 第二级（单字第二级上限 6 席、多字 5 席）按代价补满 `eff_beam_size`，仍不足再用 `deferred` 补齐；
+                // - 满束后额外允许最多 `T9_NEAR_BEST_EXTRA` 条距最优代价在 `T9_NEAR_BEST_MARGIN` 内的剩余 `tier2` 状态入束，
+                //   在严格保留第一级全部读音多样性的前提下，救回被高代价生僻读音挤出束的低代价同音单字（如「帮我带+杯」）；
                 // - 单音节边把前驱非空边的 `(prev.start, prev.code_key)` 纳入复合键，防止句中/句末单字单桶坍缩。
                 let mut per_reading: std::collections::HashMap<(usize, usize, u64), u8> =
                     std::collections::HashMap::with_capacity(eff_beam_size * 2);
@@ -406,7 +408,7 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                         Some(e) if e.syllable_count <= 1 => {
                             let (ps, pk) = prev_non_empty
                                 .map_or((0usize, ""), |pe| (pe.start, pe.code_key.as_str()));
-                            ((ps, e.start, fnv1a_pair(pk, &e.code_key)), 2u8, 3u8)
+                            ((ps, e.start, fnv1a_pair(pk, &e.code_key)), 2u8, 6u8)
                         }
                         Some(e) => ((0usize, e.start, fnv1a_pair("", &e.code_key)), 3u8, 5u8),
                         None => ((0usize, 0usize, 0u64), 2u8, 4u8),
@@ -427,11 +429,28 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                         deferred.push(st);
                     }
                 }
-                if kept.len() < eff_beam_size && !tier2.is_empty() {
-                    kept.extend(tier2.into_iter().take(eff_beam_size - kept.len()));
+                let take = eff_beam_size.saturating_sub(kept.len()).min(tier2.len());
+                let rest_tier2 = tier2.split_off(take);
+                if take > 0 {
+                    kept.extend(tier2);
                 }
                 if kept.len() < eff_beam_size && !deferred.is_empty() {
                     kept.extend(deferred.into_iter().take(eff_beam_size - kept.len()));
+                }
+                if !kept.is_empty() && !rest_tier2.is_empty() {
+                    const T9_NEAR_BEST_MARGIN: f32 = 4.5;
+                    const T9_NEAR_BEST_EXTRA: usize = 4;
+                    let best = kept.iter().map(|s| s.cost).fold(f32::INFINITY, f32::min);
+                    let mut extra: Vec<BeamState> = rest_tier2
+                        .into_iter()
+                        .filter(|s| s.cost <= best + T9_NEAR_BEST_MARGIN)
+                        .collect();
+                    extra.sort_by(|a, b| {
+                        a.cost
+                            .partial_cmp(&b.cost)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    kept.extend(extra.into_iter().take(T9_NEAR_BEST_EXTRA));
                 }
                 kept.sort_by(|a, b| {
                     a.cost

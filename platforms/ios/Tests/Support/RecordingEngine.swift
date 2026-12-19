@@ -54,6 +54,7 @@ final class RecordingEngine: IMEEngine {
     var onChoiceRequest: ((IMEChoiceRequest) -> Void)?
     var onChoiceCancel: ((UInt64) -> Void)?
     var aiPending = false
+    var firstCandidateAIBoosted = false
 
     var isComposing: Bool { !buffer.isEmpty }
 
@@ -250,6 +251,12 @@ final class RecordingEngine: IMEEngine {
     }
 
     private func candidate(_ index: Int) -> IMECandidate {
-        IMECandidate(text: "c\(index)", preedit: buffer, consumedLen: buffer.utf8.count, tag: "", aiBoosted: false)
+        IMECandidate(
+            text: "c\(index)",
+            preedit: buffer,
+            consumedLen: buffer.utf8.count,
+            tag: "",
+            aiBoosted: index == 0 ? firstCandidateAIBoosted : false
+        )
     }
 }

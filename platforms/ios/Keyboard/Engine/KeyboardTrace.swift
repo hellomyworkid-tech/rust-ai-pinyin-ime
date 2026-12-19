@@ -101,10 +101,27 @@ enum KeyboardTrace {
     struct KeystrokeLatencyStats {
         static let maxSamples = 512
 
+        enum SpaceAIOutcome: Equatable {
+            /// 当前展示的首选已应用 AI 选词结果（含缓存命中或与规则一致）
+            case applied
+            /// 按空格时 AI 请求仍在途尚未返回
+            case pending
+            /// AI 已返回但因用户正在触摸/浏览候选而暂未展示
+            case held
+            /// 曾发起 AI 请求且不再等待，但最终未应用（失败、取消或超时）
+            case notApplied
+            /// 本次输入未向 AI 发起请求（AI 关闭、模型未加载或候选池无需重排）
+            case notRequested
+        }
+
         private(set) var totalKeystrokes = 0
         private(set) var totalAIWaits = 0
         private(set) var spaceCommits = 0
         private(set) var spaceHitRefreshed = 0
+        private(set) var spaceAIPending = 0
+        private(set) var spaceAIHeld = 0
+        private(set) var spaceAINotApplied = 0
+        private(set) var spaceAINotRequested = 0
         private var decodeSamplesMs: [Double] = []
         private var aiWaitSamplesMs: [Double] = []
 
@@ -134,11 +151,20 @@ enum KeyboardTrace {
             }
         }
 
-        /// 记录一次中文组合态空格上屏时异步 AI 重排是否已就绪（空格本身始终零阻塞）
-        mutating func recordSpaceCommit(aiReady: Bool) {
+        /// 记录一次中文组合态空格上屏时的实际 AI 状态（空格本身始终零阻塞）
+        mutating func recordSpaceCommit(_ outcome: SpaceAIOutcome) {
             spaceCommits += 1
-            if aiReady {
+            switch outcome {
+            case .applied:
                 spaceHitRefreshed += 1
+            case .pending:
+                spaceAIPending += 1
+            case .held:
+                spaceAIHeld += 1
+            case .notApplied:
+                spaceAINotApplied += 1
+            case .notRequested:
+                spaceAINotRequested += 1
             }
         }
 
@@ -154,7 +180,10 @@ enum KeyboardTrace {
                 parts.append(String(format: "aiWait=n:%d,p50:%.0f/p95:%.0f/max:%.0fms", totalAIWaits, a.p50, a.p95, a.max))
             }
             if spaceCommits > 0 {
-                parts.append("spaceReady=\(spaceHitRefreshed)/\(spaceCommits)")
+                let eligible = max(0, spaceCommits - spaceAINotRequested)
+                parts.append(
+                    "spaceAI=\(spaceHitRefreshed)/\(eligible)(total=\(spaceCommits),unreq=\(spaceAINotRequested),pend=\(spaceAIPending),held=\(spaceAIHeld),miss=\(spaceAINotApplied))"
+                )
             }
             return parts.isEmpty ? nil : parts.joined(separator: " ")
         }
@@ -173,7 +202,11 @@ enum KeyboardTrace {
                 aiWaitP50Ms: a?.p50,
                 aiWaitP95Ms: a?.p95,
                 spaceCommits: spaceCommits,
-                spaceHitRefreshed: spaceHitRefreshed
+                spaceHitRefreshed: spaceHitRefreshed,
+                spaceAIPending: spaceAIPending,
+                spaceAIHeld: spaceAIHeld,
+                spaceAINotApplied: spaceAINotApplied,
+                spaceAINotRequested: spaceAINotRequested
             )
         }
 
@@ -182,6 +215,10 @@ enum KeyboardTrace {
             totalAIWaits = 0
             spaceCommits = 0
             spaceHitRefreshed = 0
+            spaceAIPending = 0
+            spaceAIHeld = 0
+            spaceAINotApplied = 0
+            spaceAINotRequested = 0
             decodeSamplesMs.removeAll(keepingCapacity: true)
             aiWaitSamplesMs.removeAll(keepingCapacity: true)
         }

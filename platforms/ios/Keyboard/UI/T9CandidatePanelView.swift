@@ -5,6 +5,7 @@ protocol T9CandidatePanelDelegate: AnyObject {
     func t9CandidatePanel(_ panel: T9CandidatePanelView, didSelectIdleWord word: String)
     func t9CandidatePanel(_ panel: T9CandidatePanelView, didSelectSyllable syllable: IMET9Syllable)
     func t9CandidatePanel(_ panel: T9CandidatePanelView, isTouchingCandidate: Bool)
+    func t9CandidatePanel(_ panel: T9CandidatePanelView, isTouchingIdleWord: Bool)
     func t9CandidatePanelNeedsMoreCandidates(_ panel: T9CandidatePanelView)
     func t9CandidatePanelDidTouchDown(_ panel: T9CandidatePanelView)
 }
@@ -30,6 +31,10 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
     private var requestedMore = false
     private var cellWidths: [CGFloat] = []
     private var packedWidth: CGFloat = 0
+    /// 空闲态按下联想项时锁定的下标与词条，防止异步重排在按下与松手之间替换目标词
+    private var idleTouch: (item: Int, word: String)?
+    /// 空闲态按住期间暂存的后续 `.idle` 更新，松手后再应用
+    private var deferredContent: (Content, Bool)?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -77,6 +82,11 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
     }
 
     func apply(_ newContent: Content, landscape newLandscape: Bool) {
+        if idleTouch != nil, case .idle = newContent {
+            deferredContent = (newContent, newLandscape)
+            return
+        }
+        deferredContent = nil
         requestedMore = false
         guard newContent != content || newLandscape != landscape else { return }
         let shouldResetScroll: Bool
@@ -197,6 +207,13 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
     }
 
     func collectionView(_ collectionView: UICollectionView, didSelectItemAt indexPath: IndexPath) {
+        if let touch = idleTouch {
+            guard touch.item == indexPath.item else { return }
+            if case .idle = content {
+                delegate?.t9CandidatePanel(self, didSelectIdleWord: touch.word)
+            }
+            return
+        }
         switch content {
         case .idle(let words):
             guard indexPath.item < words.count else { return }
@@ -209,8 +226,13 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
 
     func collectionView(_ collectionView: UICollectionView, didHighlightItemAt indexPath: IndexPath) {
         delegate?.t9CandidatePanelDidTouchDown(self)
-        if case .composing = content {
+        switch content {
+        case .composing:
             delegate?.t9CandidatePanel(self, isTouchingCandidate: true)
+        case .idle(let words):
+            guard indexPath.item < words.count else { return }
+            idleTouch = (indexPath.item, words[indexPath.item])
+            delegate?.t9CandidatePanel(self, isTouchingIdleWord: true)
         }
     }
 
@@ -219,6 +241,17 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
                 self.delegate?.t9CandidatePanel(self, isTouchingCandidate: false)
+            }
+        }
+        if idleTouch != nil {
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.idleTouch = nil
+                self.delegate?.t9CandidatePanel(self, isTouchingIdleWord: false)
+                if let (pendingContent, pendingLandscape) = self.deferredContent {
+                    self.deferredContent = nil
+                    self.apply(pendingContent, landscape: pendingLandscape)
+                }
             }
         }
     }

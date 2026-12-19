@@ -1268,3 +1268,130 @@ fn next_word_async_job_is_cancelled_immediately_by_composing_keystroke() {
     let after = rerank(&mut ai, "shiyan", CONTEXT);
     assert_eq!(after[0].text, "誓言");
 }
+
+#[test]
+fn replaced_scorer_late_next_word_result_does_not_poison_cache_or_steal_notify() {
+    let (ai, notified) = enabled_orchestrator();
+    // 两个同名打分器（model_id 均为 "fake-model"），偏好相反：旧的偏「看看」，新的偏「西安」。
+    // 旧打分器不响应 cancel（cooperative=false），模拟取消来得太晚、仍成功返回的时间窗口。
+    let (old_scorer, old_started) = FakeScorer::new("看看", true, false);
+    let (new_scorer, new_started) = FakeScorer::new("西安", false, true);
+    ai.set_candidate_scorer(Some(old_scorer.clone()));
+
+    let base: Vec<String> = ["看看", "西安", "北京"].into_iter().map(String::from).collect();
+    assert!(ai.rerank_next_words_async("我想去", &base, 0).is_none());
+    old_started.recv_timeout(WAIT).unwrap();
+
+    // 旧任务还在 score() 中阻塞时更换为新打分器，并立即发起相同的下一词请求
+    ai.set_candidate_scorer(Some(new_scorer.clone()));
+    assert!(ai.rerank_next_words_async("我想去", &base, 0).is_none());
+    assert!(ai.inprocess_next_words_pending());
+
+    // 放行旧打分器：旧结果必须被 scorer_generation 丢弃，既不能写回缓存，也不能吞掉新任务的通知
+    old_scorer.release(1);
+    new_started.recv_timeout(WAIT).unwrap();
+    notified.recv_timeout(WAIT).unwrap();
+    assert!(!ai.inprocess_next_words_pending());
+    assert_eq!(new_scorer.calls(), 1, "新打分器必须真正执行，不能被旧结果抢占缓存");
+
+    let reranked = ai
+        .rerank_next_words_async("我想去", &base, 0)
+        .expect("新打分器结果已入缓存");
+    assert_eq!(reranked[0], "西安");
+}
+
+#[test]
+fn replaced_scorer_late_composing_result_does_not_poison_cache() {
+    let (mut ai, notified) = enabled_orchestrator();
+    // 同名旧打分器偏「食盐」且不配合取消；新打分器偏「誓言」
+    let (old_scorer, old_started) = FakeScorer::new("食盐", true, false);
+    let (new_scorer, new_started) = FakeScorer::new("誓言", false, true);
+    ai.set_candidate_scorer(Some(old_scorer.clone()));
+
+    assert_eq!(rerank(&mut ai, "shiyan", CONTEXT)[0].text, "实验");
+    old_started.recv_timeout(WAIT).unwrap();
+
+    ai.set_candidate_scorer(Some(new_scorer.clone()));
+    assert_eq!(rerank(&mut ai, "shiyan", CONTEXT)[0].text, "实验");
+    assert!(ai.inprocess_result_pending());
+
+    old_scorer.release(1);
+    new_started.recv_timeout(WAIT).unwrap();
+    notified.recv_timeout(WAIT).unwrap();
+    assert_eq!(new_scorer.calls(), 1);
+    assert_eq!(rerank(&mut ai, "shiyan", CONTEXT)[0].text, "誓言");
+}
+
+#[test]
+fn t9_regressions_dai_bei_kafei_and_qu_qian_stay_in_scoring_pool() {
+    use ime_ai::select_scoring_pool;
+    use ime_core::ImeCoreEngine;
+    use ime_lexicon::CompiledLexicon;
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
+    let lex_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("data/compiled/merged_lexicon.bin");
+    if !lex_path.exists() {
+        return;
+    }
+    let lex = CompiledLexicon::load_mmap(&lex_path).expect("load compiled lexicon");
+    let core = ImeCoreEngine::new(lex);
+    let mut ai = DualModeAiOrchestrator::new(OpenAiCompatibleConfig::default());
+    let empty_pins = HashMap::new();
+    let empty_locks = HashMap::new();
+
+    // R1: 帮我带杯咖啡 (22649632423452334)
+    let r1_l1 = core.decode_t9_with_pins("22649632423452334", AppScene::General, "", &empty_pins, &empty_locks);
+    let r1_full: Vec<String> = r1_l1
+        .candidates
+        .iter()
+        .filter(|c| c.consumed_len == "22649632423452334".len())
+        .map(|c| c.text.clone())
+        .collect();
+    assert!(
+        r1_full.iter().any(|t| t == "帮我带杯咖啡"),
+        "R1 帮我带杯咖啡 必须留在完整候选列表中: {r1_full:?}"
+    );
+    let r1_report = ai.local_engine.rerank_candidates("", AppScene::General, r1_l1.candidates);
+    let r1_pool: Vec<String> = select_scoring_pool(&r1_report.candidates)
+        .into_iter()
+        .map(|c| c.text.clone())
+        .collect();
+    assert!(
+        r1_pool.iter().any(|t| t == "帮我带杯咖啡"),
+        "R1 帮我带杯咖啡 必须进入前 8 评分池: {r1_pool:?}"
+    );
+
+    // R2: 没带卡怎么取钱 (6343245293663787426)，同时确保合理备选（如 没带卡怎么去敲）未被一刀切抹掉
+    let r2_l1 = core.decode_t9_with_pins("6343245293663787426", AppScene::General, "", &empty_pins, &empty_locks);
+    let r2_full: Vec<String> = r2_l1
+        .candidates
+        .iter()
+        .filter(|c| c.consumed_len == "6343245293663787426".len())
+        .map(|c| c.text.clone())
+        .collect();
+    assert!(
+        r2_full.iter().any(|t| t == "没带卡怎么取钱"),
+        "R2 没带卡怎么取钱 必须留在完整候选列表中: {r2_full:?}"
+    );
+    let r2_report = ai.local_engine.rerank_candidates("", AppScene::General, r2_l1.candidates);
+    let r2_pool: Vec<String> = select_scoring_pool(&r2_report.candidates)
+        .into_iter()
+        .map(|c| c.text.clone())
+        .collect();
+    assert!(
+        r2_pool.iter().any(|t| t == "没带卡怎么取钱"),
+        "R2 没带卡怎么取钱 必须进入前 8 评分池: {r2_pool:?}"
+    );
+    assert!(
+        r2_pool.iter().any(|t| t == "没带卡怎么去敲")
+            || r2_full.iter().take(10).any(|t| t == "没带卡怎么去敲"),
+        "R2 备选 没带卡怎么去敲 仍应保留在评分池或前 10 全长候选中: pool={r2_pool:?} full10={:?}",
+        &r2_full[..r2_full.len().min(10)]
+    );
+}

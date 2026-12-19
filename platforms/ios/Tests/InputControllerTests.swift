@@ -718,4 +718,121 @@ final class InputControllerTests: XCTestCase {
         XCTAssertEqual(controller.idlePredictions, ["配置", "屏幕", "显卡", "维修"])
         XCTAssertEqual(changes, 1)
     }
+
+    func testIdleTouchHoldsAsyncUpdateAndCommitsPressedWordWithoutStaleRefresh() {
+        controller.beginField(FieldTraits())
+        controller.ensureEngine()
+        output.hostText = "我想去"
+        controller.hostTextDidChange()
+        engine.predictedNextWords = ["西安", "看看", "北京", "上海"]
+        controller.refreshIdlePredictions(limit: 4)
+        XCTAssertEqual(controller.idlePredictions, ["西安", "看看", "北京", "上海"])
+
+        // 按下期间到达异步重排：暂存不改列表
+        controller.beginIdlePredictionTouch()
+        engine.predictedNextWords = ["看看", "西安", "上海", "北京"]
+        engine.onAsyncUpdate?()
+        XCTAssertEqual(controller.idlePredictions, ["西安", "看看", "北京", "上海"])
+
+        // 抬手提交按下的词「西安」，并切到新上文的下一词；随后松手结束触摸不应回放过期刷新
+        engine.predictedNextWords = ["旅游", "玩", "出差", "吃饭"]
+        controller.commitIdlePrediction("西安")
+        XCTAssertEqual(output.inserted, ["西安"])
+        XCTAssertEqual(controller.idlePredictions, ["旅游", "玩", "出差", "吃饭"])
+
+        var postEndChanges = 0
+        controller.onChange = { postEndChanges += 1 }
+        controller.endIdlePredictionTouch()
+        XCTAssertEqual(controller.idlePredictions, ["旅游", "玩", "出差", "吃饭"])
+        XCTAssertEqual(postEndChanges, 0)
+    }
+
+    func testIdleTouchCancelFlushesHeldAsyncUpdateOnce() {
+        controller.beginField(FieldTraits())
+        controller.ensureEngine()
+        output.hostText = "我想去"
+        controller.hostTextDidChange()
+        engine.predictedNextWords = ["西安", "看看"]
+        controller.refreshIdlePredictions(limit: 2)
+
+        var changes = 0
+        controller.onChange = { changes += 1 }
+        controller.beginIdlePredictionTouch()
+        engine.predictedNextWords = ["看看", "西安"]
+        engine.onAsyncUpdate?()
+        XCTAssertEqual(controller.idlePredictions, ["西安", "看看"])
+        XCTAssertEqual(changes, 0)
+
+        // 滑动取消 / 未提交而松手：补刷期间暂存的新列表且仅触发一次 onChange
+        controller.endIdlePredictionTouch()
+        XCTAssertEqual(controller.idlePredictions, ["看看", "西安"])
+        XCTAssertEqual(changes, 1)
+    }
+
+    func testBeginFieldDuringIdleTouchCancelsStaleCommit() {
+        controller.beginField(FieldTraits())
+        controller.ensureEngine()
+        output.hostText = "我想去"
+        controller.hostTextDidChange()
+        engine.predictedNextWords = ["西安", "看看"]
+        controller.refreshIdlePredictions(limit: 2)
+
+        controller.beginIdlePredictionTouch()
+        controller.beginField(FieldTraits())
+        controller.commitIdlePrediction("西安")
+        XCTAssertEqual(output.inserted, [])
+        controller.endIdlePredictionTouch()
+    }
+
+    func testSpaceCommitDiagnosticsDistinguishUnrequestedFromAppliedAI() {
+        // AI 关闭 / 未发请求时按空格：计入 notRequested，不误算为已用 AI 重排
+        controller.beginField(FieldTraits())
+        controller.ensureEngine()
+        engine.aiPending = false
+        engine.firstCandidateAIBoosted = false
+        controller.typeLetter("n")
+        controller.typeLetter("i")
+        controller.space()
+
+        let reportOff = controller.takeLatencyReport().stats
+        XCTAssertEqual(reportOff.spaceCommits, 1)
+        XCTAssertEqual(reportOff.spaceHitRefreshed, 0)
+        XCTAssertEqual(reportOff.spaceAINotRequested, 1)
+        XCTAssertEqual(reportOff.spaceAIPending, 0)
+        XCTAssertEqual(reportOff.spaceAIHeld, 0)
+        XCTAssertEqual(reportOff.spaceAINotApplied, 0)
+
+        // 首选带有 aiBoosted == true 时按空格：计入 applied
+        engine.firstCandidateAIBoosted = true
+        controller.typeLetter("h")
+        controller.typeLetter("a")
+        controller.typeLetter("o")
+        controller.space()
+
+        let reportApplied = controller.takeLatencyReport().stats
+        XCTAssertEqual(reportApplied.spaceCommits, 1)
+        XCTAssertEqual(reportApplied.spaceHitRefreshed, 1)
+        XCTAssertEqual(reportApplied.spaceAINotRequested, 0)
+    }
+
+    func testInvalidateIdlePredictionsRefreshesSameContextAfterColdModelLoad() {
+        controller.beginField(FieldTraits())
+        controller.ensureEngine()
+        output.hostText = "测试"
+        controller.hostTextDidChange()
+        engine.predictedNextWords = ["旧词", "备用"]
+        controller.refreshIdlePredictions(limit: 2)
+        XCTAssertEqual(controller.idlePredictions, ["旧词", "备用"])
+
+        // 同一上文、同一条数，模型从不可用变为就绪后：常规 refresh 复用缓存，invalidateIdlePredictions 强制刷新
+        engine.predictedNextWords = ["新词", "旧词"]
+        controller.refreshIdlePredictions(limit: 2)
+        XCTAssertEqual(controller.idlePredictions, ["旧词", "备用"])
+
+        var changes = 0
+        controller.onChange = { changes += 1 }
+        controller.invalidateIdlePredictions()
+        XCTAssertEqual(controller.idlePredictions, ["新词", "旧词"])
+        XCTAssertEqual(changes, 1)
+    }
 }

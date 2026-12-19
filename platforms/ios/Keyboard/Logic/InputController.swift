@@ -31,6 +31,14 @@ final class InputController {
     private var lastIdlePredictionKey: String?
     /// 当前空闲下一词展示区处于可见状态时记录其上限；隐藏或切换输入框时清零，避免后台异步回调触发无谓查询
     private var activeIdlePredictionLimit: Int?
+    /// 空闲下一词上下文/输入框/展示代次：按住联想词期间若发生切换或新输入则作废该次抬手提交
+    private var idlePredictionGeneration = 0
+    /// 手指按下空闲联想词时记录的代次；非 nil 表示正在触摸空闲联想词
+    private var idlePressGeneration: Int?
+    /// 手指触摸期间暂存的空闲下一词异步刷新，松手后自动补刷
+    private var pendingIdleRefresh = false
+    /// 最近一次中文解码键是否实际发起了异步 AI 请求（区分「未请求」与「请求失败/取消未应用」）
+    private var lastKeyRequestedAI = false
 
     /// 状态变了（视图、模式），界面据此重画
     var onChange: (() -> Void)?
@@ -55,8 +63,14 @@ final class InputController {
 
     /// 手指正按在某个候选上。这时到达的 AI 结果先压着，松手后再刷新，免得候选在手指下面换掉
     var isTouchingCandidate = false {
-        didSet { applyPendingAIRefreshIfPossible() }
+        didSet {
+            applyPendingAIRefreshIfPossible()
+            applyPendingIdleRefreshIfPossible()
+        }
     }
+
+    /// 手指正按在某个空闲态下一词联想项上
+    var isTouchingIdlePrediction: Bool { idlePressGeneration != nil }
 
     /// 候选网格展开着：用户在浏览候选，AI 结果同样先压着，收起后再刷新
     var isGridExpanded = false {
@@ -128,7 +142,9 @@ final class InputController {
             dropEngine()
             return
         }
-        engine.reloadUserDictionaryIfChanged()
+        if engine.reloadUserDictionaryIfChanged() {
+            lastIdlePredictionKey = nil
+        }
     }
 
     private func dropEngine() {
@@ -167,6 +183,8 @@ final class InputController {
         idlePredictions = []
         lastIdlePredictionKey = nil
         activeIdlePredictionLimit = nil
+        pendingIdleRefresh = false
+        idlePredictionGeneration &+= 1
         pendingRetroactiveDot = false
         forcedEnglish = traits.startsInEnglish
         if let snapshot, !snapshot.isEmpty, !forcedEnglish {
@@ -195,6 +213,7 @@ final class InputController {
     func hostTextDidChange() {
         context.invalidate()
         lastIdlePredictionKey = nil
+        idlePredictionGeneration &+= 1
         pendingRetroactiveDot = false
     }
 
@@ -202,6 +221,7 @@ final class InputController {
     func resetComposition() {
         pendingAIRefresh = false
         aiRequestedAt = nil
+        lastKeyRequestedAI = false
         if let engine, engine.isComposing { engine.reset() }
         setView(.idle)
     }
@@ -238,6 +258,7 @@ final class InputController {
         } else {
             latencyStats.recordDecode(ms: (end - start) * 1000.0)
             aiRequestedAt = engine.aiPending ? end : nil
+            lastKeyRequestedAI = engine.aiPending
         }
         apply(result) {
             if char != "'" { insert(String(char)) }
@@ -249,6 +270,7 @@ final class InputController {
         guard let engine, engine.isComposing else { return }
         let result = engine.selectT9Syllable(option.syllable, start: option.start, end: option.end)
         aiRequestedAt = engine.aiPending ? now() : nil
+        lastKeyRequestedAI = engine.aiPending
         apply(result)
     }
 
@@ -258,11 +280,33 @@ final class InputController {
         resetComposition()
     }
 
+    /// 开始触摸空闲态下一词联想项：锁定当前代次并暂存期间到达的异步重排
+    func beginIdlePredictionTouch() {
+        idlePressGeneration = idlePredictionGeneration
+    }
+
+    /// 结束触摸空闲态下一词联想项：解除锁定并补刷期间到达的异步重排
+    func endIdlePredictionTouch() {
+        idlePressGeneration = nil
+        applyPendingIdleRefreshIfPossible()
+    }
+
+    /// 作废空闲下一词缓存并立即在可见且未触摸时触发重刷（本地模型冷加载完成、卸载、切路线后调用）
+    func invalidateIdlePredictions() {
+        lastIdlePredictionKey = nil
+        refreshIdlePredictionsAfterAI()
+    }
+
     /// 空闲态点选折叠屏左侧面板或竖屏下一词条的联想词：直接上屏并继续联动下一词联想
     func commitIdlePrediction(_ word: String) {
         guard !word.isEmpty else { return }
+        if let pressed = idlePressGeneration, pressed != idlePredictionGeneration {
+            return
+        }
         pendingRetroactiveDot = false
+        pendingIdleRefresh = false
         insert(word)
+        idlePredictionGeneration &+= 1
         refreshIdlePredictions(limit: activeIdlePredictionLimit ?? 24)
         onChange?()
     }
@@ -270,6 +314,8 @@ final class InputController {
     /// 告知控制器当前空闲下一词联想条未展示（避免异步通知到达时做无谓刷新）
     func deactivateIdlePredictions() {
         activeIdlePredictionLimit = nil
+        pendingIdleRefresh = false
+        idlePredictionGeneration &+= 1
     }
 
     /// 结合当前光标前上文刷新空闲态下一词联想列表（仅在空闲下一词展示区可见时按需调用，不增加普通直板机开销）
@@ -322,6 +368,7 @@ final class InputController {
         } else {
             latencyStats.recordDecode(ms: (end - start) * 1000.0)
             aiRequestedAt = engine.aiPending ? end : nil
+            lastKeyRequestedAI = engine.aiPending
         }
         apply(result) { insert(String(letter)) }
     }
@@ -365,10 +412,21 @@ final class InputController {
 
     func space() {
         let wasComposing = engine?.isComposing ?? false
-        let aiReady = wasComposing ? (!(engine?.aiPending ?? false) && !pendingAIRefresh) : false
+        let outcome: KeyboardTrace.KeystrokeLatencyStats.SpaceAIOutcome
+        if view.visibleCandidates.first?.aiBoosted == true {
+            outcome = .applied
+        } else if engine?.aiPending == true {
+            outcome = .pending
+        } else if pendingAIRefresh {
+            outcome = .held
+        } else if lastKeyRequestedAI {
+            outcome = .notApplied
+        } else {
+            outcome = .notRequested
+        }
         send(.space) { insert(" ") }
         if wasComposing, engine?.isComposing != true {
-            latencyStats.recordSpaceCommit(aiReady: aiReady)
+            latencyStats.recordSpaceCommit(outcome)
         }
     }
 
@@ -440,6 +498,7 @@ final class InputController {
         guard let engine, engine.isComposing else { return }
         let result = engine.tapSyllable(at: index)
         aiRequestedAt = engine.aiPending ? now() : nil
+        lastKeyRequestedAI = engine.aiPending
         apply(result)
     }
 
@@ -486,6 +545,11 @@ final class InputController {
         isTouchingCandidate || isGridExpanded || pager.hasLoadedMore
     }
 
+    /// 用户正在触摸候选或空闲联想词：暂存空闲下一词刷新，手势结束后补刷
+    private var holdsIdleRefresh: Bool {
+        isTouchingCandidate || isTouchingIdlePrediction
+    }
+
     private func asyncUpdateArrived() {
         if let requestedAt = aiRequestedAt {
             aiRequestedAt = nil
@@ -502,13 +566,22 @@ final class InputController {
 
     private func refreshIdlePredictionsAfterAI() {
         guard engine?.isComposing != true,
-              let limit = activeIdlePredictionLimit,
-              !isTouchingCandidate else { return }
+              let limit = activeIdlePredictionLimit else { return }
+        if holdsIdleRefresh {
+            pendingIdleRefresh = true
+            return
+        }
+        pendingIdleRefresh = false
         let before = idlePredictions
         refreshIdlePredictions(limit: limit, force: true)
         if idlePredictions != before {
             onChange?()
         }
+    }
+
+    private func applyPendingIdleRefreshIfPossible() {
+        guard pendingIdleRefresh, !holdsIdleRefresh else { return }
+        refreshIdlePredictionsAfterAI()
     }
 
     private func scheduleAIRefresh() {
@@ -543,14 +616,18 @@ final class InputController {
             } else {
                 latencyStats.recordDecode(ms: (end - start) * 1000.0)
                 aiRequestedAt = engine.aiPending ? end : nil
+                lastKeyRequestedAI = engine.aiPending
             }
         } else if !engine.isComposing {
             aiRequestedAt = nil
+            lastKeyRequestedAI = false
         }
         apply(result, passThrough: passThrough)
     }
 
     private func prepareContext(for engine: IMEEngine) {
+        idlePredictionGeneration &+= 1
+        lastKeyRequestedAI = false
         if !context.isFresh {
             context.refresh(from: output?.documentContextBeforeInput)
         }
@@ -576,6 +653,7 @@ final class InputController {
         pager.apply(newView)
         if engine?.isComposing != true {
             aiRequestedAt = nil
+            lastKeyRequestedAI = false
         }
         if pendingAIRefresh {
             if engine?.isComposing != true {

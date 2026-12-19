@@ -621,10 +621,27 @@ pub(super) fn filter_and_diversify_sentences(
         let front_budget: usize = 7usize
             .saturating_sub(already_full_in_pool)
             .min(max_backup_sentences);
+        let seg_shape_key = |cand: &Candidate| -> String {
+            cand.segment_spans
+                .iter()
+                .map(|s| s.end.to_string())
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let reserve_key = |cand: &Candidate| -> String {
+            if is_t9 && cand.l1_inferred_colloc_bonus > 0.0 {
+                format!("p:{}", cand.preedit)
+            } else if is_t9 {
+                format!("s:{}", seg_shape_key(cand))
+            } else {
+                seg_shape_key(cand)
+            }
+        };
         let diff_seg_reserve: usize = if diff_seg_other.is_empty() {
             0
         } else if is_t9 {
-            diff_seg_other.len().min(3)
+            let distinct_keys: HashSet<String> = diff_seg_other.iter().map(reserve_key).collect();
+            distinct_keys.len().min(3)
         } else {
             diff_seg_other.len().min(1)
         };
@@ -705,19 +722,11 @@ pub(super) fn filter_and_diversify_sentences(
                 if alt_sentences.iter().any(|c| c.text == cand.text) {
                     continue;
                 }
-                let reading_key = if is_t9 {
-                    cand.preedit.clone()
-                } else {
-                    cand.segment_spans
-                        .iter()
-                        .map(|s| s.end.to_string())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                };
+                let rkey = reserve_key(&cand);
                 if diff_picked < diff_seg_reserve
                     && alt_sentences.iter().filter(|c| c.tag == "[整句备选]").count()
                         < max_backup_sentences
-                    && diff_reading_seen.insert(reading_key)
+                    && diff_reading_seen.insert(rkey)
                 {
                     alt_sentences.push(cand);
                     diff_picked += 1;

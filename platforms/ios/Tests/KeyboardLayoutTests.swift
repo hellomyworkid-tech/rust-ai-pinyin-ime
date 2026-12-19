@@ -853,4 +853,83 @@ final class KeyboardLayoutTests: XCTestCase {
         let hiddenIdleTile = unfoldedT9Panel.subviews.first { $0.accessibilityLabel == "空闲联想" }
         XCTAssertEqual(hiddenIdleTile?.isHidden, true)
     }
+
+    func testIdleToolbarLocksPressedWordAgainstAsyncRerankAndFlushesAfterRelease() {
+        let toolbar = IdleToolbarView(frame: CGRect(x: 0, y: 0, width: 390, height: 50))
+        var picked: [String] = []
+        var touchEvents: [Bool] = []
+        toolbar.onSelectIdlePrediction = { picked.append($0) }
+        toolbar.onIdlePredictionTouchChanged = { touchEvents.append($0) }
+
+        toolbar.setIdlePredictions(["西安", "看看"])
+        toolbar.layoutIfNeeded()
+        let scroll = toolbar.subviews.first { $0.accessibilityIdentifier == "idlePredictionScroll" } as? UIScrollView
+        let firstBtn = scroll?.subviews.first { $0.accessibilityIdentifier == "idlePrediction-0" } as? UIButton
+        XCTAssertEqual(firstBtn?.title(for: .normal), "西安")
+
+        // 按下第 0 项期间异步重排到来：按钮标题必须保持「西安」
+        firstBtn?.sendActions(for: .touchDown)
+        toolbar.setIdlePredictions(["看看", "西安"])
+        XCTAssertEqual(firstBtn?.title(for: .normal), "西安")
+
+        // 松手提交按下的「西安」，随后补刷新列表，触摸回调成对触发 [true, false]
+        firstBtn?.sendActions(for: .touchUpInside)
+        XCTAssertEqual(picked, ["西安"])
+        XCTAssertEqual(firstBtn?.title(for: .normal), "看看")
+        XCTAssertEqual(touchEvents, [true, false])
+
+        // 取消路径：按下期间新列表到达后 .touchCancel，不触发提交但补刷新列表
+        picked.removeAll()
+        touchEvents.removeAll()
+        firstBtn?.sendActions(for: .touchDown)
+        toolbar.setIdlePredictions(["北京", "上海"])
+        XCTAssertEqual(firstBtn?.title(for: .normal), "看看")
+        firstBtn?.sendActions(for: .touchCancel)
+        XCTAssertEqual(picked, [])
+        XCTAssertEqual(firstBtn?.title(for: .normal), "北京")
+        XCTAssertEqual(touchEvents, [true, false])
+    }
+
+    func testT9CandidatePanelLocksIdleWordDuringPressAndFlushesDeferredUpdate() {
+        final class SpyDelegate: T9CandidatePanelDelegate {
+            var pickedIdle: [String] = []
+            var pickedCandidates: [Int] = []
+            var idleTouches: [Bool] = []
+            func t9CandidatePanel(_ panel: T9CandidatePanelView, didSelectCandidateAt index: Int) {
+                pickedCandidates.append(index)
+            }
+            func t9CandidatePanel(_ panel: T9CandidatePanelView, didSelectIdleWord word: String) {
+                pickedIdle.append(word)
+            }
+            func t9CandidatePanel(_ panel: T9CandidatePanelView, didSelectSyllable syllable: IMET9Syllable) {}
+            func t9CandidatePanel(_ panel: T9CandidatePanelView, isTouchingCandidate: Bool) {}
+            func t9CandidatePanel(_ panel: T9CandidatePanelView, isTouchingIdleWord: Bool) {
+                idleTouches.append(isTouchingIdleWord)
+            }
+            func t9CandidatePanelNeedsMoreCandidates(_ panel: T9CandidatePanelView) {}
+            func t9CandidatePanelDidTouchDown(_ panel: T9CandidatePanelView) {}
+        }
+
+        let panel = T9CandidatePanelView(frame: CGRect(x: 0, y: 0, width: 320, height: 180))
+        let spy = SpyDelegate()
+        panel.delegate = spy
+        panel.apply(.idle(words: ["西安", "看看"]), landscape: false)
+        panel.layoutIfNeeded()
+
+        let dummyCV = UICollectionView(frame: .zero, collectionViewLayout: UICollectionViewFlowLayout())
+        let ip0 = IndexPath(item: 0, section: 0)
+        panel.collectionView(dummyCV, didHighlightItemAt: ip0)
+        panel.apply(.idle(words: ["看看", "西安"]), landscape: false)
+        panel.collectionView(dummyCV, didUnhighlightItemAt: ip0)
+        panel.collectionView(dummyCV, didSelectItemAt: ip0)
+
+        XCTAssertEqual(spy.pickedIdle, ["西安"])
+        XCTAssertEqual(spy.pickedCandidates, [])
+
+        // 等待 didUnhighlightItemAt 里的主队列异步清理与补刷完成
+        let flushed = expectation(description: "deferred idle flush")
+        DispatchQueue.main.async { flushed.fulfill() }
+        wait(for: [flushed], timeout: 1.0)
+        XCTAssertEqual(spy.idleTouches, [true, false])
+    }
 }

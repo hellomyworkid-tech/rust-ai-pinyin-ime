@@ -16,10 +16,15 @@ struct DiagnosticsSnapshot: Codable, Equatable {
     var aiWaitP95Ms: Double?
     var spaceCommits: Int
     var spaceHitRefreshed: Int
+    var spaceAIPending: Int? = nil
+    var spaceAIHeld: Int? = nil
+    var spaceAINotApplied: Int? = nil
+    var spaceAINotRequested: Int? = nil
 
     var spaceHitRatePercent: Int? {
-        guard spaceCommits > 0 else { return nil }
-        return Int((Double(spaceHitRefreshed) / Double(spaceCommits) * 100.0).rounded())
+        let eligible = spaceCommits - (spaceAINotRequested ?? 0)
+        guard eligible > 0 else { return nil }
+        return Int((Double(spaceHitRefreshed) / Double(eligible) * 100.0).rounded())
     }
 
     static func load(from url: URL? = AppGroup.diagnosticsURL) -> DiagnosticsSnapshot? {

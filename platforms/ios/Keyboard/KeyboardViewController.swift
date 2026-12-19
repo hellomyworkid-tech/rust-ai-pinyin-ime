@@ -19,11 +19,15 @@ final class KeyboardViewController: UIInputViewController {
         created.onStatusChange = { [weak self] status in
             guard let self else { return }
             let loadedNow = created.localLoader.state == .loaded
-            let localJustLoaded = loadedNow && !self.localModelWasLoaded
+            let loadedChanged = loadedNow != self.localModelWasLoaded
             self.localModelWasLoaded = loadedNow
             self.aiStatus = status
-            if localJustLoaded, self.input.isComposing {
-                self.input.requestAIRefresh()
+            if loadedChanged {
+                if self.input.isComposing, loadedNow {
+                    self.input.requestAIRefresh()
+                } else if !self.input.isComposing {
+                    self.input.invalidateIdlePredictions()
+                }
             }
             self.render()
         }
@@ -309,6 +313,13 @@ final class KeyboardViewController: UIInputViewController {
             self.feedback.keyDown()
             self.input.commitIdlePrediction(word)
         }
+        rootView.toolbar.onIdlePredictionTouchChanged = { [weak self] touching in
+            if touching {
+                self?.input.beginIdlePredictionTouch()
+            } else {
+                self?.input.endIdlePredictionTouch()
+            }
+        }
 
         registerForTraitChanges([UITraitHorizontalSizeClass.self, UITraitVerticalSizeClass.self]) { (self: Self, _) in
             guard self.isViewLoaded else { return }
@@ -378,6 +389,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func reloadSettings() {
+        let oldAIMode = settings.aiMode
+        let oldLocalModelID = settings.localModelID
         settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         #if DEBUG && targetEnvironment(simulator)
         if let marker = AppGroup.debugSimulateUnfoldedURL {
@@ -388,6 +401,9 @@ final class KeyboardViewController: UIInputViewController {
         #endif
         hasLoadedSettings = true
         input.apply(settings)
+        if oldAIMode != settings.aiMode || oldLocalModelID != settings.localModelID {
+            input.invalidateIdlePredictions()
+        }
         feedback.configure(settings: settings, hasFullAccess: hasFullAccess)
     }
 
@@ -422,8 +438,12 @@ final class KeyboardViewController: UIInputViewController {
     private func ensureEngineAndAI(deferColdLocalLoad: Bool = false) {
         ai.apply(settings, deferColdLocalLoad: deferColdLocalLoad)
         input.ensureEngine()
-        if settings.aiMode != .off, input.isComposing {
-            input.requestAIRefresh()
+        if settings.aiMode != .off {
+            if input.isComposing {
+                input.requestAIRefresh()
+            } else {
+                input.invalidateIdlePredictions()
+            }
         }
     }
 
@@ -918,10 +938,26 @@ final class KeyboardViewController: UIInputViewController {
             return aiStatus.isEmpty ? "Apple 智能" : aiStatus
         case .local:
             let model = ModelCatalog.find(settings.localModelID) ?? ModelCatalog.all.first(where: \.isDownloaded)
-            if let model, model.isDownloaded {
-                return "本地模型（\(model.title)）"
+            let title = model?.title
+            switch aiStorage?.localLoader.state ?? .idle {
+            case .loaded:
+                return title.map { "本地模型（\($0)）" } ?? "本地模型"
+            case .loading:
+                return title.map { "本地模型（\($0) · 加载中）" } ?? "本地模型（加载中）"
+            case .failed:
+                return title.map { "本地模型（\($0) · 加载失败）" } ?? "本地模型（加载失败）"
+            case .skippedLowMemory:
+                return title.map { "本地模型（\($0) · 内存不足未加载）" } ?? "本地模型（内存不足未加载）"
+            case .unloadedForMemory:
+                return title.map { "本地模型（\($0) · 内存紧张已暂停）" } ?? "本地模型（内存紧张已暂停）"
+            case .missing:
+                return "本地模型（未下载）"
+            case .idle:
+                if let model, model.isDownloaded {
+                    return "本地模型（\(model.title) · 未加载）"
+                }
+                return "本地模型（未下载）"
             }
-            return "本地模型（未下载）"
         }
     }
 
@@ -1140,6 +1176,14 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     func t9CandidatePanel(_ panel: T9CandidatePanelView, isTouchingCandidate: Bool) {
         input.isTouchingCandidate = isTouchingCandidate
+    }
+
+    func t9CandidatePanel(_ panel: T9CandidatePanelView, isTouchingIdleWord: Bool) {
+        if isTouchingIdleWord {
+            input.beginIdlePredictionTouch()
+        } else {
+            input.endIdlePredictionTouch()
+        }
     }
 
     func t9CandidatePanelNeedsMoreCandidates(_ panel: T9CandidatePanelView) {

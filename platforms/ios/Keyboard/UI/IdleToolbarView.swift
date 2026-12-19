@@ -3,7 +3,7 @@ import UIKit
 /// 没在输入时候选栏位置上的工具条：
 /// - 默认：左边是快捷设置按钮 + 状态文字，右边是收起键盘；
 /// - 快捷设置面板展开时：左边变为返回 `<`，中间显示面板标题或提示，右边变为关闭 `⊗`（同元输入法两级防误触交互）。
-final class IdleToolbarView: UIView {
+final class IdleToolbarView: UIView, UIScrollViewDelegate {
     /// 折叠屏展开态右上角形态快捷切换按钮
     enum UnfoldedAccessory: Equatable {
         case hidden
@@ -22,6 +22,7 @@ final class IdleToolbarView: UIView {
     var onToggleSplit: (() -> Void)?
     var onDismiss: (() -> Void)?
     var onSelectIdlePrediction: ((String) -> Void)?
+    var onIdlePredictionTouchChanged: ((Bool) -> Void)?
 
     private var isPanelOpen = false
     private var showsVoiceButton = false
@@ -34,6 +35,11 @@ final class IdleToolbarView: UIView {
     private var predictionScrollView: TouchCancellingScrollView?
     private static let predictionFont = UIFont.systemFont(ofSize: 16, weight: .regular)
     private var predictionButtons: [SafeHitButton] = []
+    /// 手指按下某个空闲联想词时锁定的词条；非 nil 期间暂存后续刷新，防按下与松手之间换词
+    private var pressedPredictionWord: String?
+    /// 触摸或滚动期间暂存的联想列表，手势结束后再落地更新
+    private var deferredPredictions: [String]?
+    private var scrollInteracting = false
 
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
@@ -112,6 +118,10 @@ final class IdleToolbarView: UIView {
 
     /// 设置直板/常规空闲态顶栏的下一词联想列表；传空数组时恢复展示原状态文字
     func setIdlePredictions(_ words: [String]) {
+        if pressedPredictionWord != nil || scrollInteracting {
+            deferredPredictions = words
+            return
+        }
         guard words != idlePredictions else { return }
         idlePredictions = words
         rebuildPredictionButtonsIfNeeded()
@@ -122,6 +132,7 @@ final class IdleToolbarView: UIView {
     private func ensurePredictionScrollView() -> TouchCancellingScrollView {
         if let existing = predictionScrollView { return existing }
         let scroll = TouchCancellingScrollView()
+        scroll.delegate = self
         scroll.showsHorizontalScrollIndicator = false
         scroll.showsVerticalScrollIndicator = false
         scroll.alwaysBounceHorizontal = true
@@ -130,6 +141,37 @@ final class IdleToolbarView: UIView {
         addSubview(scroll)
         predictionScrollView = scroll
         return scroll
+    }
+
+    private func endPredictionPress() {
+        if pressedPredictionWord != nil {
+            pressedPredictionWord = nil
+            onIdlePredictionTouchChanged?(false)
+        }
+        flushDeferredPredictionsIfIdle()
+    }
+
+    private func flushDeferredPredictionsIfIdle() {
+        guard pressedPredictionWord == nil, !scrollInteracting,
+              let pending = deferredPredictions else { return }
+        deferredPredictions = nil
+        setIdlePredictions(pending)
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        scrollInteracting = true
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate {
+            scrollInteracting = false
+            flushDeferredPredictionsIfIdle()
+        }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        scrollInteracting = false
+        flushDeferredPredictionsIfIdle()
     }
 
     private func rebuildPredictionButtonsIfNeeded() {
@@ -148,8 +190,21 @@ final class IdleToolbarView: UIView {
             let idx = predictionButtons.count
             button.addAction(UIAction { [weak self] _ in
                 guard let self, idx < self.idlePredictions.count else { return }
-                self.onSelectIdlePrediction?(self.idlePredictions[idx])
+                self.pressedPredictionWord = self.idlePredictions[idx]
+                self.onIdlePredictionTouchChanged?(true)
+            }, for: .touchDown)
+            button.addAction(UIAction { [weak self] _ in
+                guard let self else { return }
+                let word = self.pressedPredictionWord
+                    ?? (idx < self.idlePredictions.count ? self.idlePredictions[idx] : nil)
+                if let word {
+                    self.onSelectIdlePrediction?(word)
+                }
+                self.endPredictionPress()
             }, for: .touchUpInside)
+            button.addAction(UIAction { [weak self] _ in
+                self?.endPredictionPress()
+            }, for: [.touchUpOutside, .touchCancel])
             scroll.addSubview(button)
             predictionButtons.append(button)
         }

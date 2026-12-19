@@ -969,6 +969,9 @@ struct InProcessState {
     /// 缓存清理代次：每次 `invalidate_cache_for_pinyin`（用户选词 / 上屏）加一。
     /// 在此之前投递的打分任务不得再写缓存
     invalidation_epoch: u64,
+    /// 打分器实例代次：每次 `set_scorer` 更换或卸载打分器加一。
+    /// 旧打分器迟到返回的结果一律作废，不得写回已清缓存或干扰新打分器的等待状态
+    scorer_generation: u64,
     /// 空闲态下一词异步重排正在等待的缓存键（任何击键/取消立即清零）
     wanted_next_words_key: Option<String>,
     /// 已投递给后台线程、尚未结束的下一词重排任务：(任务编号, 缓存键)
@@ -1256,7 +1259,7 @@ impl InProcessShared {
     }
 
     fn score_job(&self, job: InProcessJob) {
-        let scorer = {
+        let (scorer, scorer_gen) = {
             let mut state = self.lock();
             if state.scoring.as_ref().map(|(id, _, _)| *id) != Some(job.job_id) {
                 return; // 已被更新的击键取代
@@ -1278,7 +1281,7 @@ impl InProcessShared {
                 return;
             }
             match state.scorer.clone() {
-                Some(scorer) => scorer,
+                Some(scorer) => (scorer, state.scorer_generation),
                 None => {
                     state.scoring = None;
                     return;
@@ -1317,6 +1320,9 @@ impl InProcessShared {
         };
 
         let mut state = self.lock();
+        if state.scorer_generation != scorer_gen {
+            return; // 打分期间打分器已被更换或卸载，旧结果一律作废
+        }
         let still_current = state.scoring.as_ref().map(|(id, _, _)| *id) == Some(job.job_id);
         // 打分期间用户上屏清过缓存：这个结果正是那次清理要去掉的，不能再写回去
         let voided = job.invalidation_epoch != state.invalidation_epoch;
@@ -1460,7 +1466,7 @@ impl InProcessShared {
     }
 
     fn next_words_job(&self, job: NextWordJob) {
-        let scorer = {
+        let (scorer, scorer_gen) = {
             let mut state = self.lock();
             if state.scoring_next_words.as_ref().map(|(id, _)| *id) != Some(job.job_id) {
                 return;
@@ -1480,7 +1486,7 @@ impl InProcessShared {
                 return;
             }
             match state.scorer.clone() {
-                Some(scorer) => scorer,
+                Some(scorer) => (scorer, state.scorer_generation),
                 None => {
                     state.scoring_next_words = None;
                     Self::take_wanted_next_words(&mut state, &job.cache_key);
@@ -1492,11 +1498,14 @@ impl InProcessShared {
         let result = scorer.score(&job.surrounding_context, &job.head);
 
         let mut state = self.lock();
+        if state.scorer_generation != scorer_gen {
+            return; // 打分期间打分器已被更换或卸载，旧结果不得写回缓存或清掉新任务的等待状态
+        }
         let still_current = state.scoring_next_words.as_ref().map(|(id, _)| *id) == Some(job.job_id);
         let composing_active = state.scoring.is_some() || state.wanted_key.is_some();
         let mut notify = false;
         match result {
-            Ok(scores) if scores.len() == job.head.len() && scores_are_usable(&scores) => {
+            Ok(scores) if still_current && scores.len() == job.head.len() && scores_are_usable(&scores) => {
                 let reranked = rerank_next_words_by_scores(&job.head, &scores, job.protected_prefix);
                 self.store_next_words(&job.cache_key, reranked);
                 if !composing_active {
@@ -1637,6 +1646,7 @@ impl InProcessShared {
                 old.cancel();
             }
         }
+        state.scorer_generation += 1;
         state.scoring = None;
         state.wanted_key = None;
         state.scoring_next_words = None;

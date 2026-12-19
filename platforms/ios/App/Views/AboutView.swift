@@ -46,10 +46,17 @@ struct AboutView: View {
                             value: String(format: "P50 %.0f ms · P95 %.0f ms（%d 次）", p50, p95, snap.totalAIWaits)
                         )
                     }
-                    if let pct = snap.spaceHitRatePercent {
+                    if let notRequested = snap.spaceAINotRequested, snap.spaceCommits > 0 {
+                        let eligible = max(0, snap.spaceCommits - notRequested)
+                        if let pct = snap.spaceHitRatePercent {
+                            LabeledContent(
+                                "空格上屏已用 AI 结果",
+                                value: "\(snap.spaceHitRefreshed) / \(eligible)（\(pct)%）"
+                            )
+                        }
                         LabeledContent(
-                            "空格命中重排",
-                            value: "\(snap.spaceHitRefreshed) / \(snap.spaceCommits)（\(pct)%）"
+                            "空格 AI 明细",
+                            value: "未请求 \(notRequested) · 未返回 \(snap.spaceAIPending ?? 0) · 未展示 \(snap.spaceAIHeld ?? 0) · 失败或取消 \(snap.spaceAINotApplied ?? 0)"
                         )
                     }
                     Button("清除本地统计", role: .destructive) {

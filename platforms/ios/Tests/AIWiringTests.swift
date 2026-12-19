@@ -1133,22 +1133,29 @@ final class AIWiringTests: XCTestCase {
         XCTAssertNil(controller.takeLatencySummary())
     }
 
-    func testSpaceCommitReadinessAndDiagnosticsSnapshotRoundTrip() {
+    func testSpaceCommitReadinessAndDiagnosticsSnapshotRoundTrip() throws {
         var stats = KeyboardTrace.KeystrokeLatencyStats()
         stats.recordDecode(ms: 1.4)
         stats.recordDecode(ms: 3.2)
         stats.recordAIWait(ms: 48)
-        stats.recordSpaceCommit(aiReady: true)
-        stats.recordSpaceCommit(aiReady: false)
-        stats.recordSpaceCommit(aiReady: true)
+        stats.recordSpaceCommit(.applied)
+        stats.recordSpaceCommit(.pending)
+        stats.recordSpaceCommit(.applied)
+        stats.recordSpaceCommit(.notRequested)
 
         XCTAssertEqual(
             stats.summary(),
-            "keys=2 decode=p50:1.4/p95:3.2/max:3.2ms aiWait=n:1,p50:48/p95:48/max:48ms spaceReady=2/3"
+            "keys=2 decode=p50:1.4/p95:3.2/max:3.2ms aiWait=n:1,p50:48/p95:48/max:48ms spaceAI=2/3(total=4,unreq=1,pend=1,held=0,miss=0)"
         )
         let fixedDate = Date(timeIntervalSince1970: 1_797_500_000)
         let snap = stats.makeSnapshot(lexiconKind: "完整词库（已下载）", aiRoute: "本地模型（通义千问 2.5）", at: fixedDate)
         XCTAssertEqual(snap.spaceHitRatePercent, 67)
+        XCTAssertEqual(snap.spaceCommits, 4)
+        XCTAssertEqual(snap.spaceHitRefreshed, 2)
+        XCTAssertEqual(snap.spaceAIPending, 1)
+        XCTAssertEqual(snap.spaceAIHeld, 0)
+        XCTAssertEqual(snap.spaceAINotApplied, 0)
+        XCTAssertEqual(snap.spaceAINotRequested, 1)
         XCTAssertEqual(snap.totalKeystrokes, 2)
         XCTAssertEqual(snap.totalAIWaits, 1)
 
@@ -1159,6 +1166,27 @@ final class AIWiringTests: XCTestCase {
         DiagnosticsSnapshot.save(snap, to: file)
         let loaded = DiagnosticsSnapshot.load(from: file)
         XCTAssertEqual(loaded, snap)
+
+        // 兼容旧版诊断快照 JSON（不含新增四项细分字段）：正常解码且 spaceAINotRequested 为 nil
+        let legacyJSON = """
+        {
+          "updatedAt": "2026-12-17T00:00:00Z",
+          "lexiconKind": "完整词库（已下载）",
+          "aiRoute": "本地模型（通义千问 2.5）",
+          "totalKeystrokes": 5,
+          "decodeP50Ms": 1.0,
+          "decodeP95Ms": 2.0,
+          "totalAIWaits": 0,
+          "spaceCommits": 2,
+          "spaceHitRefreshed": 2
+        }
+        """
+        try legacyJSON.data(using: .utf8)!.write(to: file)
+        let legacy = DiagnosticsSnapshot.load(from: file)
+        XCTAssertNotNil(legacy)
+        XCTAssertNil(legacy?.spaceAINotRequested)
+        XCTAssertNil(legacy?.spaceAIPending)
+        XCTAssertEqual(legacy?.spaceCommits, 2)
 
         DiagnosticsSnapshot.clear(at: file)
         XCTAssertNil(DiagnosticsSnapshot.load(from: file))
