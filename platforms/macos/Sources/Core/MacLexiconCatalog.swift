@@ -18,13 +18,13 @@ enum MacLexiconCatalog {
     static let filePrefix = "merged_lexicon-"
 
     static let current = MacLexiconRelease(
-        version: "2026.12.05",
-        downloadURL: URL(string: "https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/releases/download/lexicon-2026.12.05/merged_lexicon-2026.12.05.bin.xz")!,
-        bytes: 47_197_944,
-        sha256: "3386f54d3dc9c5d9e8c584ed43cf23ccc7a3674198115c690460ba6531a3e6d3",
-        installedBytes: 243_684_904,
-        installedSHA256: "b8e2c7d1b90558c501c931c29c0698bb0b53b5cea90d9d25c2d3a9ffa035d52a",
-        sources: "雾凇拼音 rime-ice 全量（188.3 万词，GPL-3.0）+ Fcitx5 libime 二元语法与范式补齐（100 万 Bigram，LGPL-2.1+）"
+        version: "2026.12.20",
+        downloadURL: URL(string: "https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/releases/download/lexicon-2026.12.20/merged_lexicon-2026.12.20.bin.xz")!,
+        bytes: 46_886_456,
+        sha256: "b3c4dbab8149f8bcc244a3fbcf42356e80b5996cd326dc4fc40cb564133c04a5",
+        installedBytes: 243_687_952,
+        installedSHA256: "874a142d8298e9e5f8188820ade4d26f9c348a53bc7bc6d91a9c2ebdae8b3f7a",
+        sources: "雾凇拼音 rime-ice 全量（188.3 万词 + 复合词双字补齐，GPL-3.0）+ Fcitx5 libime 二元语法与范式补齐（100 万 Bigram，LGPL-2.1+）"
     )
 
     enum LexiconSource: Equatable {

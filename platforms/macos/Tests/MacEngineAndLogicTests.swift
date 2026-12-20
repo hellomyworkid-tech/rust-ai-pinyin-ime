@@ -542,5 +542,110 @@ final class MacEngineAndLogicTests: XCTestCase {
             guard4.evaluateRestoreDecision(currentSourceID: abcID, isSecureInputEnabled: false, now: t0.addingTimeInterval(21.2)),
             .none
         )
+
+        // 场景 5（实机日志 12:49:43 / 21:31:15 精确复现）：解锁后 7ms 内 TSM 发出幽灵 activateServer→deactivateServer，
+        // 此时真实 TIS 仍为 ABC；绝不能提前清零 shouldRestoreAIPinyinOnWake，+0.45s 复核必须切回 AI 拼音
+        var guard5 = WakeInputSourceGuard(targetModeID: modeID)
+        guard5.noteInitialInputSource(modeID)
+        guard5.noteScreenLockedOrSessionResigned(currentSourceID: modeID, now: t0.addingTimeInterval(10.0))
+        guard5.noteInputSourceChanged(currentSourceID: abcID, now: t0.addingTimeInterval(10.02))
+        XCTAssertTrue(guard5.noteScreenUnlockedOrSessionActive(now: t0.addingTimeInterval(600.0)))
+        guard5.noteAIPinyinActivated(currentSourceID: abcID, now: t0.addingTimeInterval(600.007))
+        XCTAssertTrue(guard5.shouldRestoreAIPinyinOnWake, "幽灵 activateServer 绝不能取消唤醒恢复")
+        // 即便幽灵激活瞬间 TIS 读到 modeID，也不应由 activateServer 提前确认，仍交由定时复核与真实 TIS 决定
+        guard5.noteAIPinyinActivated(currentSourceID: modeID, now: t0.addingTimeInterval(600.015))
+        XCTAssertTrue(guard5.shouldRestoreAIPinyinOnWake)
+        XCTAssertEqual(
+            guard5.evaluateRestoreDecision(currentSourceID: abcID, isSecureInputEnabled: false, now: t0.addingTimeInterval(600.45)),
+            .selectAIPinyin
+        )
+        // 恢复触发后收到真实 TIS 切到 AI 拼音的通知即确认，后续用户若手动切去 ABC 则立即尊重
+        guard5.noteInputSourceChanged(currentSourceID: modeID, now: t0.addingTimeInterval(600.47))
+        XCTAssertFalse(guard5.shouldRestoreAIPinyinOnWake)
+        guard5.noteInputSourceChanged(currentSourceID: abcID, now: t0.addingTimeInterval(601.0))
+        XCTAssertFalse(guard5.wasAIPinyinSelected)
+
+        // 场景 6：用户主动切去 ABC 后，后台若出现幽灵 activateServer（此时 TIS 为 ABC），不得误把 wasAIPinyinSelected 改回 true
+        var guard6 = WakeInputSourceGuard(targetModeID: modeID)
+        guard6.noteInitialInputSource(modeID)
+        guard6.noteInputSourceChanged(currentSourceID: abcID, now: t0.addingTimeInterval(10.0))
+        guard6.noteAIPinyinActivated(currentSourceID: abcID, now: t0.addingTimeInterval(20.0))
+        XCTAssertFalse(guard6.wasAIPinyinSelected)
+        guard6.noteDisplayOrSystemSleep(currentSourceID: abcID, now: t0.addingTimeInterval(30.0))
+        XCTAssertFalse(guard6.shouldRestoreAIPinyinOnWake)
+
+        // 场景 7：休眠前未收到 screenIsLocked，唤醒直接落入锁屏且用户 15s 后才解锁；
+        // 锁屏期间即便重试轮次收尾，也不得清掉 shouldRestoreAIPinyinOnWake，解锁后仍能正常恢复 AI 拼音
+        var guard7 = WakeInputSourceGuard(targetModeID: modeID)
+        guard7.noteInitialInputSource(modeID)
+        guard7.noteDisplayOrSystemSleep(currentSourceID: modeID, now: t0.addingTimeInterval(10.0))
+        XCTAssertFalse(
+            guard7.noteDisplayOrSystemWake(isSessionScreenLocked: true, now: t0.addingTimeInterval(500.0)),
+            "CGSession 仍处于锁屏态时暂不调度恢复"
+        )
+        XCTAssertEqual(
+            guard7.evaluateRestoreDecision(currentSourceID: abcID, isSecureInputEnabled: false, isSessionScreenLocked: true, now: t0.addingTimeInterval(505.0)),
+            .deferRetry
+        )
+        guard7.finishRestoreCycle(isSessionScreenLocked: true)
+        XCTAssertTrue(guard7.shouldRestoreAIPinyinOnWake, "锁屏期间收尾不得清零待恢复意图")
+        XCTAssertTrue(guard7.noteScreenUnlockedOrSessionActive(now: t0.addingTimeInterval(515.0)))
+        XCTAssertEqual(
+            guard7.evaluateRestoreDecision(currentSourceID: abcID, isSecureInputEnabled: false, isSessionScreenLocked: false, now: t0.addingTimeInterval(515.45)),
+            .selectAIPinyin
+        )
+
+        // 场景 8（2026-12-20 独立复审回放）：收到解锁通知后，450ms 首拍 CGSession 滞后报告一次锁屏，
+        // 随后 1.2s / 2.5s / 4.5s 均报告已解锁且不再有第二次解锁通知 → 绝不能永久锁死 isScreenLocked，
+        // 必须在 1.2s 立即恢复 AI 拼音，且 Shift 切英文在保护窗口结束后恢复正常。
+        var guard8 = WakeInputSourceGuard(targetModeID: modeID, shiftToggleSuppressionWindow: 1.0)
+        guard8.noteInitialInputSource(modeID)
+        guard8.noteScreenLockedOrSessionResigned(currentSourceID: modeID, now: t0.addingTimeInterval(10.0))
+        guard8.noteInputSourceChanged(currentSourceID: abcID, isSessionScreenLocked: true, now: t0.addingTimeInterval(10.05))
+        XCTAssertTrue(guard8.noteScreenUnlockedOrSessionActive(now: t0.addingTimeInterval(100.0)))
+        XCTAssertEqual(
+            guard8.evaluateRestoreDecision(
+                currentSourceID: abcID,
+                isSecureInputEnabled: false,
+                isSessionScreenLocked: true,
+                now: t0.addingTimeInterval(100.45)
+            ),
+            .deferRetry,
+            "450ms 读到锁屏滞后时当拍应延后"
+        )
+        XCTAssertFalse(guard8.isScreenLocked, "已收到解锁通知后，单次滞后读数不得永久锁死内部锁屏标记")
+        XCTAssertEqual(
+            guard8.evaluateRestoreDecision(
+                currentSourceID: abcID,
+                isSecureInputEnabled: false,
+                isSessionScreenLocked: false,
+                now: t0.addingTimeInterval(101.2)
+            ),
+            .selectAIPinyin,
+            "1.2s 读到已解锁后必须立即恢复 AI 拼音，不能卡死在 deferRetry"
+        )
+        XCTAssertFalse(
+            guard8.shouldSuppressShiftTap(now: t0.addingTimeInterval(101.2)),
+            "超过 1s 保护窗口后单击 Shift 切英文必须恢复正常"
+        )
+
+        // 场景 9（早期手动切换其他输入法）：解锁后 230ms 用户主动切去其他中文/第三方输入法（非系统 ABC 键盘布局），
+        // 绝不能在 450ms 被强行拉回 AI 拼音。
+        let otherIME = "com.apple.inputmethod.SCIM.ITABC"
+        var guard9 = WakeInputSourceGuard(targetModeID: modeID)
+        guard9.noteInitialInputSource(modeID)
+        guard9.noteScreenLockedOrSessionResigned(currentSourceID: modeID, now: t0.addingTimeInterval(10.0))
+        XCTAssertTrue(guard9.noteScreenUnlockedOrSessionActive(now: t0.addingTimeInterval(100.0)))
+        guard9.noteInputSourceChanged(currentSourceID: otherIME, isSessionScreenLocked: false, now: t0.addingTimeInterval(100.23))
+        XCTAssertFalse(guard9.shouldRestoreAIPinyinOnWake, "解锁后主动切往其他非 ASCII 输入法应立即取消恢复")
+        XCTAssertEqual(
+            guard9.evaluateRestoreDecision(
+                currentSourceID: otherIME,
+                isSecureInputEnabled: false,
+                isSessionScreenLocked: false,
+                now: t0.addingTimeInterval(100.45)
+            ),
+            .none
+        )
     }
 }

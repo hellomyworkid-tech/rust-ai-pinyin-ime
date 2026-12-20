@@ -122,7 +122,7 @@ final class AIPinyinInputController: IMKInputController {
             menu.addItem(lexItem)
 
             if rt.downloader.lexiconState != .downloaded {
-                let dlTitle = rt.downloader.lexiconState.isBusy ? (rt.downloadBannerText ?? "正在下载完整词库…") : "立即下载完整词库（2026.12.05）"
+                let dlTitle = rt.downloader.lexiconState.isBusy ? (rt.downloadBannerText ?? "正在下载完整词库…") : "立即下载完整词库（\(MacLexiconCatalog.current.version)）"
                 let dlItem = NSMenuItem(title: dlTitle, action: #selector(triggerLexiconDownloadFromMenu(_:)), keyEquivalent: "")
                 dlItem.target = self
                 dlItem.isEnabled = !rt.downloader.lexiconState.isBusy

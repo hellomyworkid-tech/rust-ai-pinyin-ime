@@ -413,7 +413,7 @@ final class InputController {
     func space() {
         let wasComposing = engine?.isComposing ?? false
         let outcome: KeyboardTrace.KeystrokeLatencyStats.SpaceAIOutcome
-        if view.visibleCandidates.first?.aiBoosted == true {
+        if view.visibleCandidates.first?.isModelBoosted == true {
             outcome = .applied
         } else if engine?.aiPending == true {
             outcome = .pending

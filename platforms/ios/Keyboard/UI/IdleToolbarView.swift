@@ -35,10 +35,13 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
     private var predictionScrollView: TouchCancellingScrollView?
     private static let predictionFont = UIFont.systemFont(ofSize: 16, weight: .regular)
     private var predictionButtons: [SafeHitButton] = []
-    /// 手指按下某个空闲联想词时锁定的词条；非 nil 期间暂存后续刷新，防按下与松手之间换词
-    private var pressedPredictionWord: String?
-    /// 触摸或滚动期间暂存的联想列表，手势结束后再落地更新
+    /// 手指按下某个空闲联想词时锁定的按钮下标与词条；仅首个有效按下按钮持有锁，
+    /// 后续交叠触摸不得覆写词条、误提交或提前解除锁定。
+    private var activePredictionTouch: (index: Int, word: String)?
+    /// 触摸或滚动期间暂存的联想列表，手势结束后仅在未收到更新后的列表时再落地
     private var deferredPredictions: [String]?
+    /// 每次直接落地联想列表（含同值刷新确认）递增，用于防止结束触摸时旧暂存覆盖同步新刷结果
+    private var predictionRevision: UInt64 = 0
     private var scrollInteracting = false
 
     var horizontalInset: CGFloat = 0 {
@@ -118,10 +121,16 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
 
     /// 设置直板/常规空闲态顶栏的下一词联想列表；传空数组时恢复展示原状态文字
     func setIdlePredictions(_ words: [String]) {
-        if pressedPredictionWord != nil || scrollInteracting {
+        if activePredictionTouch != nil || scrollInteracting {
             deferredPredictions = words
             return
         }
+        deferredPredictions = nil
+        applyIdlePredictions(words)
+    }
+
+    private func applyIdlePredictions(_ words: [String]) {
+        predictionRevision &+= 1
         guard words != idlePredictions else { return }
         idlePredictions = words
         rebuildPredictionButtonsIfNeeded()
@@ -143,19 +152,24 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
         return scroll
     }
 
-    private func endPredictionPress() {
-        if pressedPredictionWord != nil {
-            pressedPredictionWord = nil
-            onIdlePredictionTouchChanged?(false)
+    private func endPredictionPress(for index: Int) {
+        guard activePredictionTouch?.index == index else { return }
+        let pending = deferredPredictions
+        deferredPredictions = nil
+        activePredictionTouch = nil
+        let revisionBeforeUnlock = predictionRevision
+        onIdlePredictionTouchChanged?(false)
+        // 若解锁回调同步触发了更新（predictionRevision 已递增），丢弃释放前的旧暂存列表，绝不覆盖最新结果
+        if predictionRevision == revisionBeforeUnlock, !scrollInteracting, let pending {
+            applyIdlePredictions(pending)
         }
-        flushDeferredPredictionsIfIdle()
     }
 
     private func flushDeferredPredictionsIfIdle() {
-        guard pressedPredictionWord == nil, !scrollInteracting,
+        guard activePredictionTouch == nil, !scrollInteracting,
               let pending = deferredPredictions else { return }
         deferredPredictions = nil
-        setIdlePredictions(pending)
+        applyIdlePredictions(pending)
     }
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
@@ -182,6 +196,7 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
         let scroll = ensurePredictionScrollView()
         while predictionButtons.count < idlePredictions.count {
             let button = SafeHitButton(type: .system)
+            button.isExclusiveTouch = true
             button.titleLabel?.font = Self.predictionFont
             button.setTitleColor(KeyboardTheme.keyText, for: .normal)
             button.backgroundColor = KeyboardTheme.panelCard
@@ -189,21 +204,24 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
             button.layer.cornerCurve = .continuous
             let idx = predictionButtons.count
             button.addAction(UIAction { [weak self] _ in
-                guard let self, idx < self.idlePredictions.count else { return }
-                self.pressedPredictionWord = self.idlePredictions[idx]
+                guard let self, self.activePredictionTouch == nil,
+                      idx < self.idlePredictions.count else { return }
+                self.activePredictionTouch = (idx, self.idlePredictions[idx])
                 self.onIdlePredictionTouchChanged?(true)
             }, for: .touchDown)
             button.addAction(UIAction { [weak self] _ in
                 guard let self else { return }
-                let word = self.pressedPredictionWord
-                    ?? (idx < self.idlePredictions.count ? self.idlePredictions[idx] : nil)
-                if let word {
-                    self.onSelectIdlePrediction?(word)
+                if let active = self.activePredictionTouch {
+                    guard active.index == idx else { return }
+                    self.onSelectIdlePrediction?(active.word)
+                    self.endPredictionPress(for: idx)
+                } else if idx < self.idlePredictions.count {
+                    // 辅助功能激活或无前置 touchDown 的直接点击
+                    self.onSelectIdlePrediction?(self.idlePredictions[idx])
                 }
-                self.endPredictionPress()
             }, for: .touchUpInside)
             button.addAction(UIAction { [weak self] _ in
-                self?.endPredictionPress()
+                self?.endPredictionPress(for: idx)
             }, for: [.touchUpOutside, .touchCancel])
             scroll.addSubview(button)
             predictionButtons.append(button)

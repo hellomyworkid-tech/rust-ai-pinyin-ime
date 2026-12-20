@@ -932,4 +932,105 @@ final class KeyboardLayoutTests: XCTestCase {
         wait(for: [flushed], timeout: 1.0)
         XCTAssertEqual(spy.idleTouches, [true, false])
     }
+
+    /// 交叠双指触摸联想栏按钮：无论第二指按下、先松、取消还是滑出，都不得覆写第一指锁定的词条或提前解锁
+    func testIdleToolbarOverlappingTouchesPreserveFirstPressedButtonAndExclusiveTouch() {
+        let toolbar = IdleToolbarView(frame: CGRect(x: 0, y: 0, width: 390, height: 50))
+        var picked: [String] = []
+        var touchEvents: [Bool] = []
+        toolbar.onSelectIdlePrediction = { picked.append($0) }
+        toolbar.onIdlePredictionTouchChanged = { touchEvents.append($0) }
+
+        toolbar.setIdlePredictions(["西安", "看看"])
+        toolbar.layoutIfNeeded()
+        let scroll = toolbar.subviews.first { $0.accessibilityIdentifier == "idlePredictionScroll" } as? UIScrollView
+        let btn0 = scroll?.subviews.first { $0.accessibilityIdentifier == "idlePrediction-0" } as? UIButton
+        let btn1 = scroll?.subviews.first { $0.accessibilityIdentifier == "idlePrediction-1" } as? UIButton
+        XCTAssertEqual(btn0?.isExclusiveTouch, true)
+        XCTAssertEqual(btn1?.isExclusiveTouch, true)
+
+        // 场景 1：按住第 0 格，交叠按下第 1 格，后台刷新到来，先松第 0 格，再取消第 1 格 → 必须提交「西安」
+        btn0?.sendActions(for: .touchDown)
+        btn1?.sendActions(for: .touchDown)
+        toolbar.setIdlePredictions(["看看", "西安"])
+        XCTAssertEqual(btn0?.title(for: .normal), "西安")
+        btn0?.sendActions(for: .touchUpInside)
+        btn1?.sendActions(for: .touchCancel)
+        XCTAssertEqual(picked, ["西安"])
+        XCTAssertEqual(touchEvents, [true, false])
+        XCTAssertEqual(btn0?.title(for: .normal), "看看")
+
+        // 场景 2：交换松手次序（先抬起/取消第二指，再抬起第一指）→ 第二指不得误提交或提前解锁
+        picked.removeAll()
+        touchEvents.removeAll()
+        toolbar.setIdlePredictions(["西安", "看看"])
+        btn0?.sendActions(for: .touchDown)
+        btn1?.sendActions(for: .touchDown)
+        toolbar.setIdlePredictions(["南京", "北京"])
+        btn1?.sendActions(for: .touchUpInside)
+        XCTAssertEqual(picked, [])
+        XCTAssertEqual(touchEvents, [true], "第二指抬起不得提前解锁第一指")
+        XCTAssertEqual(btn0?.title(for: .normal), "西安")
+        btn1?.sendActions(for: .touchUpOutside)
+        XCTAssertEqual(touchEvents, [true], "第二指滑出也不得提前解锁第一指")
+        btn0?.sendActions(for: .touchUpInside)
+        XCTAssertEqual(picked, ["西安"])
+        XCTAssertEqual(touchEvents, [true, false])
+        XCTAssertEqual(btn0?.title(for: .normal), "南京")
+    }
+
+    /// 取消触摸时，若解锁回调同步驱动控制器把最新模型结果刷到工具栏，绝不能再用释放前暂存的旧列表覆盖界面
+    func testIdleToolbarCancelDoesNotOverwriteFreshControllerRefreshWithStaleDeferredList() {
+        let engine = RecordingEngine()
+        let output = RecordingTextOutput()
+        output.hostText = "我去"
+        let controller = InputController(makeEngine: { engine })
+        controller.output = output
+        let toolbar = IdleToolbarView(frame: CGRect(x: 0, y: 0, width: 390, height: 50))
+
+        controller.onChange = {
+            toolbar.setIdlePredictions(controller.idlePredictions)
+        }
+        toolbar.onSelectIdlePrediction = { word in
+            controller.commitIdlePrediction(word)
+        }
+        toolbar.onIdlePredictionTouchChanged = { touching in
+            if touching {
+                controller.beginIdlePredictionTouch()
+            } else {
+                controller.endIdlePredictionTouch()
+            }
+        }
+
+        controller.beginField(FieldTraits())
+        controller.ensureEngine()
+        engine.predictedNextWords = ["西安", "看看"]
+        controller.refreshIdlePredictions(limit: 4)
+        toolbar.setIdlePredictions(controller.idlePredictions)
+        toolbar.layoutIfNeeded()
+
+        let scroll = toolbar.subviews.first { $0.accessibilityIdentifier == "idlePredictionScroll" } as? UIScrollView
+        let btn0 = scroll?.subviews.first { $0.accessibilityIdentifier == "idlePrediction-0" } as? UIButton
+        XCTAssertEqual(btn0?.title(for: .normal), "西安")
+
+        // 按住「西安」期间，工具栏暂存了旧列表「南京、北京」，随后控制器收到更新后的异步结果「看看、西安」
+        btn0?.sendActions(for: .touchDown)
+        toolbar.setIdlePredictions(["南京", "北京"])
+        output.hostText = "我想去"
+        controller.hostTextDidChange()
+        engine.predictedNextWords = ["看看", "西安"]
+        engine.onAsyncUpdate?()
+        XCTAssertEqual(btn0?.title(for: .normal), "西安", "按住期间不换标题")
+
+        // 取消触摸：控制器同步补刷「看看、西安」，工具栏必须保持「看看」，不能被旧的「南京」覆写
+        btn0?.sendActions(for: .touchCancel)
+        XCTAssertEqual(output.hostText, "我想去", "取消触摸不得误插字")
+        XCTAssertEqual(controller.idlePredictions.first, "看看")
+        XCTAssertEqual(btn0?.title(for: .normal), "看看")
+
+        // 再次点击首项，实际提交结果与界面及控制器一致
+        btn0?.sendActions(for: .touchDown)
+        btn0?.sendActions(for: .touchUpInside)
+        XCTAssertEqual(output.hostText, "我想去看看")
+    }
 }

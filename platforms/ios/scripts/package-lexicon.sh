@@ -76,7 +76,7 @@ done
 for up in "$ROOT"/data/upstream/*.dict.yaml(N); do
     cp "$up" "$SOURCES/data/upstream/"
 done
-for py in arpa_to_bigrams.py arpa_char_calib.py arpa_paradigm.py rime_encode.py; do
+for py in arpa_to_bigrams.py arpa_char_calib.py arpa_paradigm.py mine_compound_subwords.py rime_encode.py; do
     if [[ -f "$ROOT/tools/lexicon/$py" ]]; then
         cp "$ROOT/tools/lexicon/$py" "$SOURCES/tools/lexicon/"
     fi
@@ -125,6 +125,9 @@ $NAME（AI 拼音 iOS 键盘的完整词库，AIMELX03 格式）由这里的词�
   （SHA-256: 06808333b9173e5374cf2cb5afc12d08f5625bf9abb536489cac376fc05f2e7f，
   https://github.com/fcitx/libime ，Copyright (C) 2022-2026 CSSlayer，LGPL-2.1-or-later，协议全文见
   data/seed/LGPL-2.1-or-later.txt；依 LGPL-2.1 第 3 条以 GPL-3.0 兼容方式组合分发）提取生成
+- data/raw/compound_subwords.supplement.dict.yaml：
+  由 tools/lexicon/mine_compound_subwords.py 从上述已收录的雾凇补充 4 字词表与 libime_sc.bigram.tsv 确定性挖掘生成
+  （参数 min_partners=5、min_bg=1.1、homophone_cap=0.25、SUPPLEMENT_SOURCE_SCALE=0.5），不引入外部新数据源
 - data/seed/：AI 拼音项目自己的种子词表、跨语种二元语法表与词频校准表
 
 编译工具是 crates/ime-lexicon（lexicon-builder，来自 AI 拼音仓库

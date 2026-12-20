@@ -82,9 +82,9 @@ pub(crate) fn word_pair_collocation_bonus(prev_word: &str, edge: &LatticeEdge) -
         }
     }
 
-    // 1b. 现代汉语高产名词性类后缀（[多字实词] + 区/饭/费/群/店/馆/站/卡/券/感/圈/风/版/户/娃/栏/框/窗/屏）构词补偿，
+    // 1b. 现代汉语高产名词性类后缀（[多字实词] + 区/饭/费/群/店/馆/站/卡/券/感/圈/风/版/户/娃/栏/框/窗/屏/页）构词补偿，
     //     消除单字后缀因未预组进词库而相对高频同音字或双字动词额外承受的步长与字频差；
-    //     同时严格排除程度/频率副词、代词、连词、助动词与否定短语宿主（防止 `非常懒`/`特别烂`/`我们蓝` 误成名词后缀）。
+    //     同时严格排除程度/频率副词、代词、连词、助动词与否定短语宿主（防止 `非常懒`/`特别烂`/`我们蓝`/`我们也` 误成名词后缀）。
     //     例外：「卡」兼属名词类后缀（银行卡/同步卡）与口语状态谓词（特别卡/非常卡/有点卡/一直卡/超级卡），
     //     仅对精确封闭类谓前程度/频率/否定副词（不使用 `starts_with` 通配，防止误中 `很多/超过/挺好的/太好了/略有`）保持对称标尺。
     if !edge.is_fuzzy
@@ -92,7 +92,7 @@ pub(crate) fn word_pair_collocation_bonus(prev_word: &str, edge: &LatticeEdge) -
         && matches!(
             w,
             "区" | "卡" | "饭" | "费" | "群" | "店" | "馆" | "站" | "券" | "感" | "圈" | "风"
-                | "版" | "户" | "娃" | "栏" | "框" | "屏" | "窗"
+                | "版" | "户" | "娃" | "栏" | "框" | "屏" | "窗" | "页"
         )
         && prev_word.chars().count() >= 2
         && !prev_word.is_ascii()
@@ -138,7 +138,7 @@ pub(crate) fn word_pair_collocation_bonus(prev_word: &str, edge: &LatticeEdge) -
                     "饭" | "费" | "群" | "店" | "馆" | "站" | "券" | "感" | "圈" | "风" | "版" | "户" | "娃"
                 ) {
                     bonus += 2.35;
-                } else if w == "栏" {
+                } else if w == "栏" || w == "页" {
                     bonus += 2.45;
                 } else if w == "框" {
                     bonus += 3.25;
@@ -479,6 +479,142 @@ pub(super) fn clause_end_support(
 }
 
 
+/// 重叠复合词 / 尾词干回退验证命中类型（供 L1 解码器与晶格打捞共用同一逻辑）
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OverlapSubcompoundKind {
+    /// 末尾 2 字中心词干与单字后缀构成词库实录 3 字复合词（如 `垃圾邮件+箱 ← 邮件箱`、`蓝牙耳机+盒 ← 耳机盒`、`蓝牙耳机+壳 ← 耳机壳`），
+    /// 同时包含既有 3 字复合词又有强尾词干二元搭配的情形（如 `消息列表+页 ← 列表页 & bg(列表,页)=3.07`）。
+    LexiconCompound { has_tail_bigram: bool },
+    /// 词库未预组 3 字复合词，但百万级二元表存在强尾词干搭配 `bg(tail2, cur_char) >= 1.5`（如 `bg(通知,栏)=3.09`）。
+    TailBigram,
+}
+
+/// 词库驱动的零拷贝重叠复合词 / 尾词干回退核验（零硬编码后缀表，零堆内存分配）：
+/// 当 3~4 字精确复合词 `prev_text`（如「垃圾邮件」「蓝牙耳机」「消息列表」「电脑散热」「垃圾回收」）
+/// 后接背负孤立单字税的精确内容单字 `cur_text`（如「箱」「盒」「页」「架」「壳」）时：
+/// 1) 剥离 `prev_text` 末尾 2 字中心词干 `tail2`（且核验 `tail2` 为词库实录 2 字词 `cost < 15.0`，防误切词边界）；
+/// 2) 零拷贝遍历音节 Trie 核验 `tail2 + cur_text` 是否为词库 3 字词（`cost < 17.2`，覆盖 `rime_ice_base` 与 `tencent/ext` 平权增补词条，
+///    过滤 `weight=1` 极低频噪点），或核验 `bg(tail2, cur_text) >= 1.5`。
+pub(crate) fn overlapping_subcompound_support(
+    lexicon: &CompiledLexicon,
+    prev_text: &str,
+    prev_code: &str,
+    cur_text: &str,
+    cur_syl: &str,
+) -> Option<OverlapSubcompoundKind> {
+    if prev_text.is_ascii() || cur_text.is_ascii() || cur_syl.is_empty() {
+        return None;
+    }
+    let mut cur_it = cur_text.chars();
+    let (Some(cur_ch), None) = (cur_it.next(), cur_it.next()) else {
+        return None;
+    };
+    if is_common_sentence_particle(cur_text)
+        || is_clause_final_modal_particle(cur_text)
+        || matches!(
+            cur_text,
+            "嘛" | "啦" | "哦" | "噢" | "呗" | "哈" | "呐" | "们" | "么" | "些" | "儿"
+        )
+        || crate::lattice::is_pure_numeral_char(cur_ch)
+    {
+        return None;
+    }
+    let prev_char_count = prev_text.chars().count();
+    if !(3..=4).contains(&prev_char_count) {
+        return None;
+    }
+    if prev_text.ends_with([
+        '的', '得', '地', '了', '着', '过', '吗', '呢', '吧', '啊', '呀', '啦', '不', '没', '很',
+        '太', '更', '最', '都', '也', '就', '才', '又', '还',
+    ]) || is_prepredicate_modifier_adverb(prev_text)
+        || is_non_nominal_function_or_modal_word(prev_text)
+    {
+        return None;
+    }
+    // 3 字前词若以介词/副词/助动词/代词起手（如「趁现在」「在今天」「从以前」），整体为介宾/状中短语而非定中复合名词，不得触发重叠名词后缀
+    if prev_char_count == 3
+        && prev_text.starts_with([
+            '趁', '按', '照', '凭', '据', '因', '为', '向', '往', '朝', '对', '从', '自', '离',
+            '比', '跟', '同', '把', '被', '给', '让', '叫', '使', '以', '在', '到', '去', '来',
+            '想', '要', '能', '会', '可', '该', '得', '不', '没', '别', '很', '太', '更', '最',
+            '都', '也', '就', '才', '又', '还', '已', '正', '只', '真', '挺', '蛮', '我', '你',
+            '他', '她', '它', '咱', '这', '那', '哪',
+        ])
+    {
+        return None;
+    }
+    let (tail2_byte_idx, _) = prev_text.char_indices().rev().nth(1)?;
+    let tail2 = &prev_text[tail2_byte_idx..];
+    if is_non_nominal_function_or_modal_word(tail2)
+        || is_prepredicate_modifier_adverb(tail2)
+        || matches!(
+            tail2,
+            "现在" | "目前" | "以前" | "以后" | "之前" | "之后" | "刚才" | "刚刚" | "今天"
+                | "明天" | "昨天" | "今晚" | "明早" | "今年" | "明年" | "去年" | "当时"
+                | "那时" | "这时" | "平时" | "有时" | "随时" | "一直" | "永远" | "曾经"
+                | "将来" | "未来" | "这里" | "那里" | "哪里" | "这边" | "那边" | "哪边"
+                | "这么" | "那么" | "怎么" | "什么" | "一样" | "一点" | "一下" | "一些"
+                | "一切"
+        )
+        || tail2.starts_with([
+            '的', '得', '地', '了', '着', '过', '不', '没', '很', '太', '更', '最', '都', '也',
+            '就', '才', '又', '还', '我', '你', '他', '她', '它', '咱', '这', '那', '哪', '什',
+            '怎',
+        ])
+        || tail2
+            .chars()
+            .next()
+            .is_some_and(crate::lattice::is_pure_numeral_char)
+    {
+        return None;
+    }
+    let trimmed_code = prev_code.trim_matches('\'');
+    let mut syl_rev = trimmed_code.rsplit('\'');
+    let s2 = syl_rev.next()?;
+    let s1 = syl_rev.next()?;
+    if s1.is_empty() || s2.is_empty() {
+        return None;
+    }
+    let total_syls = 2 + syl_rev.count();
+    if total_syls != prev_char_count {
+        return None;
+    }
+    let syl_trie = lexicon.syllable_trie();
+    let nd1 = syl_trie.advance_node(0, s1)?;
+    let nd_sep1 = syl_trie.advance_node(nd1, "'")?;
+    let nd2 = syl_trie.advance_node(nd_sep1, s2)?;
+    let tail2_valid = syl_trie.exact_entries(nd2).into_iter().any(|id| {
+        let e = lexicon.entry(id);
+        e.text() == tail2 && e.cost() < 15.0
+    });
+    if !tail2_valid {
+        return None;
+    }
+    let has_tail_bg = lexicon.bigram_bonus(tail2, cur_text) >= 1.5;
+    if let Some(nd_sep2) = syl_trie.advance_node(nd2, "'") {
+        if let Some(nd3) = syl_trie.advance_node(nd_sep2, cur_syl) {
+            let target_len = tail2.len() + cur_text.len();
+            for id in syl_trie.exact_entries(nd3) {
+                let e = lexicon.entry(id);
+                let et = e.text();
+                if et.len() == target_len
+                    && et.starts_with(tail2)
+                    && et.ends_with(cur_text)
+                    && e.cost() < 17.2
+                {
+                    return Some(OverlapSubcompoundKind::LexiconCompound {
+                        has_tail_bigram: has_tail_bg,
+                    });
+                }
+            }
+        }
+    }
+    if has_tail_bg {
+        return Some(OverlapSubcompoundKind::TailBigram);
+    }
+    None
+}
+
 /// 转移规则结构化输出：将纯切分步长补偿（`cost_relief`）与词库/百万级 Bigram 实证的直接搭配证据（`direct_evidence`）
 /// 统一归口，确保 L1 解码器与端侧大模型基于同一份语料证据账本裁决，避免调权时高置信规则失护复现。
 #[derive(Clone, Copy, Default)]
@@ -596,6 +732,216 @@ pub(super) fn grammar_transition_bonus<'a>(
                                 direct_evidence += hit.min(1.50);
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    // 0a3. 词库驱动的重叠复合词 / 尾词干回退验证（`[3~4字复合名词 AB+CD] + [单字中心后缀 E]` ← 词库 3 字词 `CD+E` 或强 `bg(CD, E)`，
+    //      如「垃圾邮件+箱」←「邮件箱」、「蓝牙耳机+盒」←「耳机盒」、「消息列表+页」←「列表页」、「电脑散热+架」←「散热架」、「蓝牙耳机+壳」←「耳机壳」）：
+    //      1) 句中（`edge.end < n`）仅给予温和退税与重叠补偿（不写 `direct_evidence`），既让 `垃圾邮件箱清空`/`蓝牙耳机盒丢了` 顺利入池由模型裁决，
+    //         又确保 `垃圾邮件想删除`/`蓝牙耳机和充电宝` 等句中虚词路径在 L1 仍稳居首选、零误伤；
+    //      2) 句尾闭合（`edge.end == n`）给予完整退税与重叠证据（与规则 `1b` 严格去重，零双重计分），消除 4 字高频词贪心吞并 + 孤立单字税造成的断崖，
+    //         同时写入 `direct_evidence` 保护完整名词短语不被因果 LM 对句尾悬空虚词（`蓝牙耳机和…`/`垃圾邮件向…`）的开放前缀偏差误翻；
+    //      3) 若该重叠复合词后紧接方位词（`里/中/内/外/上/下`，如「垃圾邮件箱里」「蓝牙耳机盒里」「垃圾回收箱里」），
+    //         在方位词转移步补齐前一步保留的闭合差额与 3 段相对 2 字词的步长差，使其稳入评分池交由模型裁决。
+    if !has_common_exact_whole_word
+        && !edge.is_fuzzy
+        && edge.kind == EdgeKind::ChineseChar
+        && edge.syllable_count == 1
+        && !w.is_ascii()
+        && direct_lex_bg == 0.0
+        && edge.code_key.bytes().filter(|&b| b != b'\'').count() == edge.end.saturating_sub(edge.start)
+    {
+        if paid_isolated_char_tax(edge) {
+            if let Some(prev_e) = state.edges.iter().rev().find(|e| !e.text.is_empty()) {
+                if !prev_e.is_fuzzy
+                    && prev_e.kind == EdgeKind::ChineseWord
+                    && (3..=4).contains(&prev_e.syllable_count)
+                    && prev_e.code_key.bytes().filter(|&b| b != b'\'').count()
+                        == prev_e.end.saturating_sub(prev_e.start)
+                {
+                    if let Some(kind) = overlapping_subcompound_support(
+                        lexicon,
+                        &prev_e.text,
+                        &prev_e.code_key,
+                        w,
+                        edge.code_key.trim_matches('\''),
+                    ) {
+                        let (target_relief, ev) = match (kind, is_end) {
+                            (
+                                OverlapSubcompoundKind::LexiconCompound { has_tail_bigram },
+                                true,
+                            ) => {
+                                let r = if has_tail_bigram { 6.80 } else { 6.45 };
+                                (r, 2.65)
+                            }
+                            (OverlapSubcompoundKind::LexiconCompound { .. }, false) => (4.20, 0.0),
+                            (OverlapSubcompoundKind::TailBigram, true) => (4.60, 1.60),
+                            (OverlapSubcompoundKind::TailBigram, false) => (2.40, 0.0),
+                        };
+                        let excess = (target_relief - pair_colloc_bonus.max(0.0)).max(0.0);
+                        bonus += excess;
+                        direct_evidence += ev;
+                    }
+                }
+            }
+        } else if matches!(w, "里" | "中" | "内" | "外" | "上" | "下") {
+            let mut rev = state.edges.iter().rev().filter(|e| !e.text.is_empty());
+            if let (Some(prev_e), Some(prev_prev_e)) = (rev.next(), rev.next()) {
+                if !prev_e.is_fuzzy
+                    && prev_e.kind == EdgeKind::ChineseChar
+                    && prev_e.syllable_count == 1
+                    && paid_isolated_char_tax(prev_e)
+                    && !prev_prev_e.is_fuzzy
+                    && prev_prev_e.kind == EdgeKind::ChineseWord
+                    && (3..=4).contains(&prev_prev_e.syllable_count)
+                    && prev_e.code_key.bytes().filter(|&b| b != b'\'').count()
+                        == prev_e.end.saturating_sub(prev_e.start)
+                    && prev_prev_e.code_key.bytes().filter(|&b| b != b'\'').count()
+                        == prev_prev_e.end.saturating_sub(prev_prev_e.start)
+                {
+                    if matches!(
+                        overlapping_subcompound_support(
+                            lexicon,
+                            &prev_prev_e.text,
+                            &prev_prev_e.code_key,
+                            &prev_e.text,
+                            prev_e.code_key.trim_matches('\''),
+                        ),
+                        Some(OverlapSubcompoundKind::LexiconCompound { .. })
+                    ) {
+                        // 方位词正式闭合了左侧重叠复合词（`[垃圾邮件箱]+里`），补齐 `箱` 在句中仅拿到的 4.20 与完整闭合的差额
+                        // 及 `单字后缀+方位词` 相对同音 2 字词（如 `乡里/合理`）的冗余步长差，使其进入模型池而不强压真实 2 字词
+                        bonus += if is_end { 4.70 } else { 2.80 };
+                    }
+                }
+            }
+        }
+    } else if !has_common_exact_whole_word
+        && !edge.is_fuzzy
+        && edge.kind == EdgeKind::ChineseWord
+        && edge.syllable_count == 2
+        && edge.base_cost >= 12.0
+        && !w.is_ascii()
+        && direct_lex_bg == 0.0
+        && edge.code_key.bytes().filter(|&b| b != b'\'').count() == edge.end.saturating_sub(edge.start)
+    {
+        // 融合式 2 字「容器/界面单字后缀 + 方位词」（如「蓝牙耳机 + 盒里」「垃圾邮件 + 箱里」「电脑散热 + 架上」）：
+        // 与拆分式 `[3~4字词] + [后缀] + [方位词]` 对称，核验 `tail2(prev) + head_char` 为词库实录 3 字复合词后，
+        // 校准低权重 2 字方位词（如 `盒里` 对比高频 `合理`）的代价落差，不写 `direct_evidence`，交由模型按语境裁决。
+        let mut chars = w.chars();
+        if let (Some(head_ch), Some(loc_ch), None) = (chars.next(), chars.next(), chars.next()) {
+            if matches!(loc_ch, '里' | '中' | '内' | '外' | '上' | '下') {
+                let head_str = &w[..head_ch.len_utf8()];
+                if let Some((head_syl, _)) = edge.code_key.trim_matches('\'').split_once('\'') {
+                    if let Some(prev_e) = state.edges.iter().rev().find(|e| !e.text.is_empty()) {
+                        if !prev_e.is_fuzzy
+                            && prev_e.kind == EdgeKind::ChineseWord
+                            && (3..=4).contains(&prev_e.syllable_count)
+                            && prev_e.code_key.bytes().filter(|&b| b != b'\'').count()
+                                == prev_e.end.saturating_sub(prev_e.start)
+                            && matches!(
+                                overlapping_subcompound_support(
+                                    lexicon,
+                                    &prev_e.text,
+                                    &prev_e.code_key,
+                                    head_str,
+                                    head_syl,
+                                ),
+                                Some(OverlapSubcompoundKind::LexiconCompound { .. })
+                            )
+                        {
+                            bonus += if is_end { 3.40 } else { 2.00 };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 0a4. 封闭类时间限定词「近些 / 前些」句法约束 + 单字范围/体貌副词（仅/只/已/未/刚/先/仍/暂/均/却/另）修饰动词/3字VO短语校准：
+    //      1) 1M 统计二元表实证「近些 / 前些」100% 仅修饰时间名词（年/天/日子/时候），后接非时间名词（如 `*近些报告`/`*近些代码`）施加句法违例罚分；
+    //      2) 单字副词后接词库 3 字动宾短语（`V1 + O2`，如 `写报告`/`收现金`/`查余额`/`做参考`/`写代码`/`发消息`）时，
+    //         零拷贝核验 `O2` 为高频 2 字词且 `V1+O2` 具实证动宾搭配，对平权增补词（`base_cost >= 13.5`，如 `写报告 16.59`）还原组合代价，
+    //         并退还单字副词孤立税与轻量副词修饰支撑；
+    //      3) 单字副词后接 2 字动词且存在直接语料二元搭配（`direct_lex_bg >= 1.0`，如 `仅+显示`/`仅+保留`/`仅+支持`/`仅+提供`）时，
+    //         补齐单字副词退税与修饰支撑（与 `pair_colloc_bonus`、`mod.rs` 1.50 退税严格去重，零双重计分）。
+    if !edge.is_fuzzy && !w.is_ascii() {
+        if matches!(prev_word, "近些" | "前些") && direct_lex_bg == 0.0 {
+            let is_temporal_noun = matches!(
+                w,
+                "年" | "天" | "日" | "日子" | "时候" | "时日" | "年来" | "日子里" | "天来"
+                    | "时间" | "年头" | "月份" | "星期" | "礼拜" | "周" | "年月"
+            ) || w.starts_with(['年', '天', '日', '时', '月', '周']);
+            if !is_temporal_noun {
+                bonus -= 3.20;
+            }
+        }
+        if !has_common_exact_whole_word
+            && edge.kind == EdgeKind::ChineseWord
+            && edge.code_key.bytes().filter(|&b| b != b'\'').count()
+                == edge.end.saturating_sub(edge.start)
+        {
+            if let Some(prev_e) = state.edges.iter().rev().find(|e| !e.text.is_empty()) {
+                if !prev_e.is_fuzzy
+                    && prev_e.kind == EdgeKind::ChineseChar
+                    && prev_e.syllable_count == 1
+                    && matches!(
+                        prev_e.text.as_str(),
+                        "仅" | "只" | "已" | "未" | "刚" | "先" | "仍" | "暂" | "均" | "却" | "另"
+                    )
+                {
+                    if edge.syllable_count == 3 && w.chars().count() == 3 {
+                        let mut ch_it = w.chars();
+                        if let Some(v1_ch) = ch_it.next() {
+                            let v1_len = v1_ch.len_utf8();
+                            let v1 = &w[..v1_len];
+                            let o2 = &w[v1_len..];
+                            let trimmed = edge.code_key.trim_matches('\'');
+                            if let Some((_, o2_code)) = trimmed.split_once('\'') {
+                                if let Some((s1, s2)) = o2_code.split_once('\'') {
+                                    let syl_trie = lexicon.syllable_trie();
+                                    let o2_cost = syl_trie
+                                        .advance_node(0, s1)
+                                        .and_then(|n1| syl_trie.advance_node(n1, "'"))
+                                        .and_then(|ns| syl_trie.advance_node(ns, s2))
+                                        .and_then(|n2| {
+                                            syl_trie.exact_entries(n2).into_iter().find_map(|id| {
+                                                let e = lexicon.entry(id);
+                                                (e.text() == o2).then(|| e.cost())
+                                            })
+                                        });
+                                    if let Some(oc) = o2_cost.filter(|&c| c < 13.0) {
+                                        let vo_bg = lexicon.bigram_bonus(v1, o2);
+                                        let is_valid_vo = vo_bg >= 0.8
+                                            || (is_separable_vo_verb_char(v1_ch) && oc < 11.5);
+                                        if is_valid_vo {
+                                            let flat_calib = if edge.base_cost >= 13.5 {
+                                                let target = (oc + 3.4).clamp(10.5, 13.0);
+                                                (edge.base_cost - target).clamp(0.0, 5.2)
+                                            } else {
+                                                0.0
+                                            };
+                                            let adv_support = if direct_lex_bg >= 1.2 { 1.60 } else { 3.10 };
+                                            let excess = (adv_support - pair_colloc_bonus.max(0.0)).max(0.0);
+                                            bonus += flat_calib + excess;
+                                            if vo_bg >= 1.2 {
+                                                direct_evidence += 1.80;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else if edge.syllable_count == 2
+                        && w.chars().count() == 2
+                        && direct_lex_bg >= 1.0
+                    {
+                        let adv_support = if direct_lex_bg >= 1.2 { 1.40 } else { 2.90 };
+                        let excess = (adv_support - pair_colloc_bonus.max(0.0)).max(0.0);
+                        bonus += excess;
                     }
                 }
             }
@@ -919,12 +1265,11 @@ pub(super) fn grammar_transition_bonus<'a>(
                 && p_chars.len() == p_syls.len()
             {
                 let mut best_vo_cost = f32::INFINITY;
-                // 优先核验中心尾字（偏正复合词如 贷[款]、快递[费]、车[票]、房[租]），次查首字（如 [账]单 -> 付账）
-                let probes: [(char, &str, bool); 2] = [
-                    (p_chars[p_chars.len() - 1], p_syls[p_syls.len() - 1], true),
-                    (p_chars[0], p_syls[0], false),
-                ];
-                for (o_char, o_syl, is_tail) in probes {
+                // 优先核验中心尾字（偏正复合词如 贷[款]、快递[费]、车[票]、房[租]）；
+                // 仅对 2 字词次查首字（如 [账]单 -> 付账），严禁对 3~4 字偏正复合词拿修饰语首字错配（如 `[用]户反馈+取` 误撞 `取用`）
+                let tail_probe = (p_chars[p_chars.len() - 1], p_syls[p_syls.len() - 1], true);
+                let head_probe = (p_chars.len() == 2).then(|| (p_chars[0], p_syls[0], false));
+                for (o_char, o_syl, is_tail) in std::iter::once(tail_probe).chain(head_probe) {
                     if o_char == v_char
                         || matches!(
                             o_char,

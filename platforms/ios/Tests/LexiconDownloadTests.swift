@@ -457,4 +457,53 @@ final class LexiconDownloadTests: XCTestCase {
         lexManager.start(item)
         XCTAssertEqual(transport.starts.map(\.url), [item.downloadURL])
     }
+
+    func testEnsureLexiconAutoStartsWhenTransitioningFromOfflineToWiFi() throws {
+        let item = release(archive: Data(count: 100), sha256: nil, installedSHA256: nil)
+        let network = NetworkMonitor(forceOffline: true)
+        let lexManager = LexiconDownloadManager(
+            catalog: [item], transport: transport, directory: lexiconDirectory,
+            stagingDirectory: stagingDirectory, network: network, freeSpace: { 10_000_000_000 })
+        let modelDownloads = ModelDownloadManager(
+            catalog: [], transport: FakeDownloadTransport(), directory: root.appendingPathComponent("Models"),
+            stagingDirectory: root.appendingPathComponent("ModelStaging"), network: network,
+            freeSpace: { 10_000_000_000 })
+        let appModel = AppModel(
+            settings: SettingsStore(initial: IMESettings(), persist: { _ in }),
+            downloads: modelDownloads, lexicon: lexManager,
+            apple: .live(), keyboard: KeyboardInstallMonitor(), network: network)
+
+        // 首次断网启动：不发起下载
+        appModel.ensureLexicon()
+        transport.emit(.reconnected)
+        XCTAssertTrue(transport.starts.isEmpty, "断网状态下不应自动发起词库下载")
+
+        // 保持 App 在前台、接入 Wi‑Fi（isExpensive 仍为 false，但 isConnected 由 false → true）：自动触发下载
+        network.simulatePathChange(isExpensive: false, isConnected: true)
+        XCTAssertEqual(transport.starts.map(\.url), [item.downloadURL])
+    }
+
+    func testEnsureLexiconAutoStartsWhenTransitioningFromCellularToWiFi() throws {
+        let item = release(archive: Data(count: 100), sha256: nil, installedSHA256: nil)
+        let network = NetworkMonitor(forceExpensive: true)
+        let lexManager = LexiconDownloadManager(
+            catalog: [item], transport: transport, directory: lexiconDirectory,
+            stagingDirectory: stagingDirectory, network: network, freeSpace: { 10_000_000_000 })
+        let modelDownloads = ModelDownloadManager(
+            catalog: [], transport: FakeDownloadTransport(), directory: root.appendingPathComponent("Models"),
+            stagingDirectory: root.appendingPathComponent("ModelStaging"), network: network,
+            freeSpace: { 10_000_000_000 })
+        let appModel = AppModel(
+            settings: SettingsStore(initial: IMESettings(), persist: { _ in }),
+            downloads: modelDownloads, lexicon: lexManager,
+            apple: .live(), keyboard: KeyboardInstallMonitor(), network: network)
+
+        appModel.ensureLexicon()
+        transport.emit(.reconnected)
+        XCTAssertTrue(transport.starts.isEmpty, "蜂窝下不应自动下载")
+
+        // 切回 Wi‑Fi：因为 pathChanged 在属性更新后发出，startLexiconIfNeeded 不再读到 willSet 旧值，立即自动开始下载
+        network.simulatePathChange(isExpensive: false, isConnected: true)
+        XCTAssertEqual(transport.starts.map(\.url), [item.downloadURL])
+    }
 }

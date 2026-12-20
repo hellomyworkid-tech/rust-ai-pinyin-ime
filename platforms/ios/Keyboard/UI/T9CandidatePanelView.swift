@@ -230,7 +230,7 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
         case .composing:
             delegate?.t9CandidatePanel(self, isTouchingCandidate: true)
         case .idle(let words):
-            guard indexPath.item < words.count else { return }
+            guard idleTouch == nil, indexPath.item < words.count else { return }
             idleTouch = (indexPath.item, words[indexPath.item])
             delegate?.t9CandidatePanel(self, isTouchingIdleWord: true)
         }
@@ -243,9 +243,9 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
                 self.delegate?.t9CandidatePanel(self, isTouchingCandidate: false)
             }
         }
-        if idleTouch != nil {
+        if idleTouch?.item == indexPath.item {
             DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
+                guard let self, self.idleTouch?.item == indexPath.item else { return }
                 self.idleTouch = nil
                 self.delegate?.t9CandidatePanel(self, isTouchingIdleWord: false)
                 if let (pendingContent, pendingLandscape) = self.deferredContent {

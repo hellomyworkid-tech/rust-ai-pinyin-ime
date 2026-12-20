@@ -390,6 +390,8 @@ impl OnDeviceAiEngine {
         let top_is_fuzzy = candidates[0].tag.starts_with("[纠错");
         let ctx_state = self.prefill_or_get_context(context, scene);
         let max_len = candidates.iter().map(|c| c.consumed_len).max().unwrap_or(0);
+        let mut rule_boosted_texts: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
 
         for cand in &mut candidates {
             if matches!(cand.tag.as_str(), "[联想补全]" | "[记忆联想]") {
@@ -513,7 +515,7 @@ impl OnDeviceAiEngine {
                     cand.final_score += ai_bonus;
                 }
                 if ai_bonus > 0.5 {
-                    cand.ai_boosted = true;
+                    rule_boosted_texts.insert(cand.text.clone());
                 }
             }
         }
@@ -542,12 +544,13 @@ impl OnDeviceAiEngine {
         });
 
         let top_changed = candidates[0].text != original_top;
-        // 保留个人记忆标签（`[记忆·X次]`），不覆盖其提示
-        if candidates[0].ai_boosted && !candidates[0].tag.starts_with("[记忆") {
+        // 保留个人记忆标签（`[记忆·X次]`），不覆盖其提示；
+        // 纯规则语境重排不置 `ai_boosted` 且不打含「AI / 优选」的标签，严格区分规则命中与真实模型（端侧 / Apple / 云端）选词。
+        if rule_boosted_texts.contains(&candidates[0].text) && !candidates[0].tag.starts_with("[记忆") {
             candidates[0].tag = if top_changed {
-                "[AI 语境逆转置顶]".to_string()
+                "[语境规则逆转]".to_string()
             } else {
-                "[AI 语境优选]".to_string()
+                "[语境规则]".to_string()
             };
         }
 

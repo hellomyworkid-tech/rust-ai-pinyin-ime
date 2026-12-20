@@ -33,7 +33,7 @@ pub(crate) use lex_classes::{
     lookup_separable_vo_bonus, separable_vo_bonus_from_code,
 };
 pub(crate) use span::split_raw_pinyin_to_char_spans;
-pub(crate) use syntax::word_pair_collocation_bonus;
+pub(crate) use syntax::{overlapping_subcompound_support, word_pair_collocation_bonus};
 
 use coherence::{active_line_before_cursor, effective_bigram_bonus_with_ranges, extract_context_tail_words};
 use lex_classes::{
@@ -1134,33 +1134,66 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                             bg_bonus += 1.50;
                         }
                     }
-                    if raw_lex_bg >= 1.5
+                    if raw_lex_bg >= 1.15
                         && paid_isolated_char_tax(edge)
                         && !is_clause_final_modal_particle(&edge.text)
                     {
                         if let Some(pe) = state.edges.last() {
                             if pe.kind == EdgeKind::ChineseChar && !pe.is_fuzzy {
-                                // 若区间 `pe.start..edge.end` 已存在中高频精确 2 字整词（`base_cost < 13.0`，如 `这样`、`三天`、`怎么`），
-                                // 绝不把整词强拆成双单字（否则会破坏词级语法搭配与动宾离合词识别）；
-                                // 仅在无中高频整词覆盖时（如 `我+娃`、`你+娃` 对比生僻词 `泥洼`），退还双单字相对 2 字整词的结构税。
-                                let span_has_common_word = if is_t9 {
+                                // 区分「无中高频 2 字整词」（`best_homophone_cost >= 13.0`，沿用既有 `raw_lex_bg >= 1.5` 完整退税，
+                                // 兼容 `你+娃` vs 生僻 `泥洼`、`没+饭` vs 低频 `没饭 14.62`、`再+充` vs 低频 `再充 13.97`）
+                                // 与「区间存在异字中高频同音 2 字词」（如 `在演 12.71` vs `在+研`、`在手 10.36` vs `在+售`）：
+                                // 仅当不存在同字中高频整词（`base_cost < 13.0`，如 `这样/三天/怎么`）且为体貌标记 `在 + 实义单字` 时，
+                                // 给予严格钳位（始终落后同音高频词 >= 2.20 分）的入池平权退税，绝不单靠 L1 抢占首选。
+                                let mut span_has_common_same_surface = false;
+                                let mut best_homophone_cost = f32::INFINITY;
+                                if is_t9 {
                                     let pair_key = format!(
                                         "{}'{}",
                                         pe.code_key.trim_matches('\''),
                                         edge.code_key.trim_matches('\'')
                                     );
-                                    t9_common_word_keys.contains(&(pe.start, edge.end, pair_key))
+                                    if t9_common_word_keys.contains(&(pe.start, edge.end, pair_key)) {
+                                        best_homophone_cost = 0.0;
+                                    }
                                 } else {
-                                    lattice.edges_from[pe.start].iter().any(|w| {
-                                        w.end == edge.end
+                                    for w in &lattice.edges_from[pe.start] {
+                                        if w.end == edge.end
                                             && !w.is_fuzzy
                                             && w.kind == EdgeKind::ChineseWord
-                                            && w.base_cost < 13.0
-                                    })
-                                };
-                                if !span_has_common_word {
-                                    let pair_relief = (4.10 + raw_lex_bg * 0.55).min(5.40);
-                                    bg_bonus += pair_relief;
+                                        {
+                                            if w.base_cost < 13.0
+                                                && w.text.len() == pe.text.len() + edge.text.len()
+                                                && w.text.starts_with(&pe.text)
+                                                && w.text.ends_with(&edge.text)
+                                            {
+                                                span_has_common_same_surface = true;
+                                            }
+                                            if w.base_cost < best_homophone_cost {
+                                                best_homophone_cost = w.base_cost;
+                                            }
+                                        }
+                                    }
+                                }
+                                if best_homophone_cost >= 13.0 {
+                                    if raw_lex_bg >= 1.5 {
+                                        let pair_relief = (4.10 + raw_lex_bg * 0.55).min(5.40);
+                                        bg_bonus += pair_relief;
+                                    }
+                                } else if !is_t9
+                                    && !span_has_common_same_surface
+                                    && pe.text == "在"
+                                {
+                                    let pe_step = if paid_isolated_char_tax(pe) { 3.25 } else { 1.75 };
+                                    let pair_local_cost = (pe.base_cost + pe_step)
+                                        + (edge.base_cost + step_transition_penalty)
+                                        - bg_bonus;
+                                    let homophone_local_cost = best_homophone_cost + 0.55;
+                                    let max_safe_relief = (pair_local_cost
+                                        - (homophone_local_cost + 2.20))
+                                        .clamp(0.0, 5.80);
+                                    let desired = 5.30 + (raw_lex_bg - 1.15) * 0.65;
+                                    bg_bonus += desired.min(max_safe_relief);
                                 }
                             }
                         }

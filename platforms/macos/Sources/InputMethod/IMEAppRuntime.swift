@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Foundation
+import os
 
 /// 进程级单例运行时：所有 IMKInputController 会话共享同一份 mmap 词库引擎、下载管理器、AI 控制器与悬浮窗。
 @MainActor
@@ -31,12 +32,87 @@ final class IMEAppRuntime: ObservableObject {
     private(set) var engine: MacRustEngine?
     weak var activeController: AIPinyinInputController?
 
+    private static let wakeLogger = Logger(
+        subsystem: "com.zengji.inputmethod.AIPinyin",
+        category: "WakeGuard"
+    )
+
+    /// 分布式通知桥接对象：支持指定 `.deliverImmediately`，避免输入法在后台/App Nap 期间漏收或延迟收到锁屏/解锁/TIS 切换通知。
+    private final class DistributedNotificationBridge: NSObject {
+        private let onScreenLocked: () -> Void
+        private let onScreenUnlocked: () -> Void
+        private let onInputSourceChanged: () -> Void
+
+        init(
+            onScreenLocked: @escaping () -> Void,
+            onScreenUnlocked: @escaping () -> Void,
+            onInputSourceChanged: @escaping () -> Void
+        ) {
+            self.onScreenLocked = onScreenLocked
+            self.onScreenUnlocked = onScreenUnlocked
+            self.onInputSourceChanged = onInputSourceChanged
+            super.init()
+
+            let center = DistributedNotificationCenter.default()
+            let lockNames: [Notification.Name] = [
+                Notification.Name("com.apple.screenIsLocked"),
+                Notification.Name("com.apple.screenLockUIIsShown"),
+            ]
+            for name in lockNames {
+                center.addObserver(
+                    self,
+                    selector: #selector(handleScreenLocked(_:)),
+                    name: name,
+                    object: nil,
+                    suspensionBehavior: .deliverImmediately
+                )
+            }
+            let unlockNames: [Notification.Name] = [
+                Notification.Name("com.apple.screenIsUnlocked"),
+                Notification.Name("com.apple.screenLockUIIsHidden"),
+            ]
+            for name in unlockNames {
+                center.addObserver(
+                    self,
+                    selector: #selector(handleScreenUnlocked(_:)),
+                    name: name,
+                    object: nil,
+                    suspensionBehavior: .deliverImmediately
+                )
+            }
+            center.addObserver(
+                self,
+                selector: #selector(handleInputSourceChanged(_:)),
+                name: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
+                object: nil,
+                suspensionBehavior: .deliverImmediately
+            )
+        }
+
+        deinit {
+            DistributedNotificationCenter.default().removeObserver(self)
+        }
+
+        @objc private func handleScreenLocked(_ note: Notification) {
+            DispatchQueue.main.async { [weak self] in self?.onScreenLocked() }
+        }
+
+        @objc private func handleScreenUnlocked(_ note: Notification) {
+            DispatchQueue.main.async { [weak self] in self?.onScreenUnlocked() }
+        }
+
+        @objc private func handleInputSourceChanged(_ note: Notification) {
+            DispatchQueue.main.async { [weak self] in self?.onInputSourceChanged() }
+        }
+    }
+
     /// 记住每个宿主应用上次的中/英状态（Bundle ID -> isEnglish）
     private var perAppEnglishState: [String: Bool] = [:]
     private var currentScene: MacAppScene = .general
     private var preferencesController: PreferencesWindowController?
     private var wakeGuard = WakeInputSourceGuard()
     private var pendingWakeRestoreWorkItems: [DispatchWorkItem] = []
+    private var distributedBridge: DistributedNotificationBridge?
 
     init(paths: AppPaths = .shared) {
         self.paths = paths
@@ -94,8 +170,11 @@ final class IMEAppRuntime: ObservableObject {
     }
 
     func noteAIPinyinActivated() {
-        wakeGuard.noteAIPinyinActivated()
-        cancelPendingWakeRestore()
+        let current = InputSourceManager.currentInputSourceID()
+        wakeGuard.noteAIPinyinActivated(currentSourceID: current)
+        // 注意：绝不在此处 cancelPendingWakeRestore()。
+        // 实机日志证实：解锁后数毫秒内 TSM 会对旧窗口发出仅持续 <2ms 的幽灵 activateServer → deactivateServer，
+        // 此时真实 TIS 仍为 ABC；保留定时复核，由真实 TIS 状态决定是否需要恢复。
     }
 
     func shouldSuppressShiftTapNow() -> Bool {
@@ -232,39 +311,32 @@ final class IMEAppRuntime: ObservableObject {
             }
         }
 
-        let distCenter = DistributedNotificationCenter.default()
-        distCenter.addObserver(
-            forName: Notification.Name("com.apple.screenIsLocked"),
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleScreenLockedOrSessionResigned()
+        distributedBridge = DistributedNotificationBridge(
+            onScreenLocked: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleScreenLockedOrSessionResigned()
+                }
+            },
+            onScreenUnlocked: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleScreenUnlockedOrSessionActive()
+                }
+            },
+            onInputSourceChanged: { [weak self] in
+                Task { @MainActor [weak self] in
+                    self?.handleSelectedInputSourceChanged()
+                }
             }
-        }
-        distCenter.addObserver(
-            forName: Notification.Name("com.apple.screenIsUnlocked"),
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleScreenUnlockedOrSessionActive()
-            }
-        }
-        distCenter.addObserver(
-            forName: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String),
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.handleSelectedInputSourceChanged()
-            }
-        }
+        )
     }
 
     private func handleSelectedInputSourceChanged() {
         let current = InputSourceManager.currentInputSourceID()
-        wakeGuard.noteInputSourceChanged(currentSourceID: current)
+        let sessionLocked = InputSourceManager.isSessionScreenLocked()
+        wakeGuard.noteInputSourceChanged(currentSourceID: current, isSessionScreenLocked: sessionLocked)
+        Self.wakeLogger.info(
+            "tisChanged current=\(current ?? "nil", privacy: .public) locked=\(sessionLocked, privacy: .public) restoreArmed=\(self.wakeGuard.shouldRestoreAIPinyinOnWake, privacy: .public)"
+        )
         if !wakeGuard.shouldRestoreAIPinyinOnWake {
             cancelPendingWakeRestore()
         }
@@ -273,18 +345,31 @@ final class IMEAppRuntime: ObservableObject {
     private func handleDisplayOrSystemSleep() {
         cancelPendingWakeRestore()
         activeController?.resetTransientInputStateForSleepWake()
-        wakeGuard.noteDisplayOrSystemSleep(currentSourceID: InputSourceManager.currentInputSourceID())
+        let current = InputSourceManager.currentInputSourceID()
+        wakeGuard.noteDisplayOrSystemSleep(currentSourceID: current)
+        Self.wakeLogger.info(
+            "sleep current=\(current ?? "nil", privacy: .public) restoreArmed=\(self.wakeGuard.shouldRestoreAIPinyinOnWake, privacy: .public)"
+        )
     }
 
     private func handleScreenLockedOrSessionResigned() {
         cancelPendingWakeRestore()
         activeController?.resetTransientInputStateForSleepWake()
-        wakeGuard.noteScreenLockedOrSessionResigned(currentSourceID: InputSourceManager.currentInputSourceID())
+        let current = InputSourceManager.currentInputSourceID()
+        wakeGuard.noteScreenLockedOrSessionResigned(currentSourceID: current)
+        Self.wakeLogger.info(
+            "locked current=\(current ?? "nil", privacy: .public) restoreArmed=\(self.wakeGuard.shouldRestoreAIPinyinOnWake, privacy: .public)"
+        )
     }
 
     private func handleDisplayOrSystemWake() {
         activeController?.resetTransientInputStateForSleepWake()
-        if wakeGuard.noteDisplayOrSystemWake() {
+        let sessionLocked = InputSourceManager.isSessionScreenLocked()
+        let shouldSchedule = wakeGuard.noteDisplayOrSystemWake(isSessionScreenLocked: sessionLocked)
+        Self.wakeLogger.info(
+            "wake locked=\(sessionLocked, privacy: .public) restoreArmed=\(self.wakeGuard.shouldRestoreAIPinyinOnWake, privacy: .public) schedule=\(shouldSchedule, privacy: .public)"
+        )
+        if shouldSchedule {
             scheduleWakeInputSourceRestore()
         }
         syncEnglishStateWithFrontmostAppAfterWake()
@@ -292,7 +377,11 @@ final class IMEAppRuntime: ObservableObject {
 
     private func handleScreenUnlockedOrSessionActive() {
         activeController?.resetTransientInputStateForSleepWake()
-        if wakeGuard.noteScreenUnlockedOrSessionActive() {
+        let shouldSchedule = wakeGuard.noteScreenUnlockedOrSessionActive()
+        Self.wakeLogger.info(
+            "unlocked restoreArmed=\(self.wakeGuard.shouldRestoreAIPinyinOnWake, privacy: .public) schedule=\(shouldSchedule, privacy: .public)"
+        )
+        if shouldSchedule {
             scheduleWakeInputSourceRestore()
         }
         syncEnglishStateWithFrontmostAppAfterWake()
@@ -307,32 +396,49 @@ final class IMEAppRuntime: ObservableObject {
 
     private func scheduleWakeInputSourceRestore() {
         cancelPendingWakeRestore()
-        let delays: [TimeInterval] = [0.35, 1.2, 2.5]
+        let delays: [TimeInterval] = [0.45, 1.2, 2.5, 4.5]
         for (idx, delay) in delays.enumerated() {
             let isLast = (idx == delays.count - 1)
             let work = DispatchWorkItem { [weak self] in
                 guard let self else { return }
+                let current = InputSourceManager.currentInputSourceID()
+                let secure = IsSecureEventInputEnabled()
+                let sessionLocked = InputSourceManager.isSessionScreenLocked()
                 let decision = self.wakeGuard.evaluateRestoreDecision(
-                    currentSourceID: InputSourceManager.currentInputSourceID(),
-                    isSecureInputEnabled: IsSecureEventInputEnabled()
+                    currentSourceID: current,
+                    isSecureInputEnabled: secure,
+                    isSessionScreenLocked: sessionLocked
+                )
+                Self.wakeLogger.info(
+                    "restoreTick idx=\(idx, privacy: .public) current=\(current ?? "nil", privacy: .public) secure=\(secure, privacy: .public) locked=\(sessionLocked, privacy: .public) decision=\(String(describing: decision), privacy: .public)"
                 )
                 switch decision {
                 case .none:
                     self.cancelPendingWakeRestore()
                 case .deferRetry:
                     if isLast {
-                        self.wakeGuard.finishRestoreCycle()
+                        self.wakeGuard.finishRestoreCycle(isSessionScreenLocked: sessionLocked)
                         self.pendingWakeRestoreWorkItems.removeAll()
                     }
                 case .selectAIPinyin:
                     let selected = InputSourceManager.enableAndSelectAIPinyinOnce()
-                    if selected {
-                        self.wakeGuard.noteRestoreSucceeded()
-                        self.cancelPendingWakeRestore()
-                    } else if isLast {
-                        self.wakeGuard.finishRestoreCycle()
+                    let after = InputSourceManager.currentInputSourceID()
+                    Self.wakeLogger.info(
+                        "restoreSelect ok=\(selected, privacy: .public) after=\(after ?? "nil", privacy: .public)"
+                    )
+                    if isLast {
+                        if selected {
+                            self.wakeGuard.noteRestoreSucceeded()
+                        } else {
+                            self.wakeGuard.finishRestoreCycle(
+                                isSessionScreenLocked: InputSourceManager.isSessionScreenLocked()
+                            )
+                        }
                         self.pendingWakeRestoreWorkItems.removeAll()
                     }
+                    // 非末次尝试不立刻 cancelPendingWakeRestore()：
+                    // - 若切换成功且收到 kTISNotifySelectedKeyboardInputSourceChanged(AIPinyin)，会立即确认并取消后续重试；
+                    // - 若解锁收尾/显示器重配再次拉回 ABC，下一轮定时复核会兜底再切回。
                 }
             }
             pendingWakeRestoreWorkItems.append(work)

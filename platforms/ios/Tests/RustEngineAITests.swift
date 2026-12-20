@@ -395,4 +395,43 @@ final class RustEngineAITests: XCTestCase {
         XCTAssertFalse(RustEngine.isLocalModelCached())
         XCTAssertFalse(RustEngine.isLocalModelCached(at: url))
     }
+
+    /// 关闭 AI 模型时，经规则重排命中的语境词（登录 / 公式 / 权利）绝不能被计为「空格上屏已用 AI 结果」
+    func testRuleRerankDoesNotCountAsAIAppliedWhenModelIsOff() {
+        let output = RecordingTextOutput()
+        let engine = self.engine!
+        let controller = InputController(makeEngine: { engine })
+        controller.output = output
+        var settings = IMESettings()
+        settings.aiMode = .off
+        controller.apply(settings)
+        controller.beginField(FieldTraits())
+        controller.ensureEngine()
+
+        let cases: [(String, String, String)] = [
+            ("账号密码", "denglu", "登录"),
+            ("把这个数学", "gongshi", "公式"),
+            ("公民享有选举的", "quanli", "权利"),
+        ]
+        for (ctx, py, expected) in cases {
+            output.hostText = ctx
+            controller.hostTextDidChange()
+            py.forEach { controller.typeLetter($0) }
+            XCTAssertEqual(controller.pager.candidates.first?.text, expected, "\(ctx)|\(py)")
+            XCTAssertEqual(controller.pager.candidates.first?.aiBoosted, false, "\(ctx)|\(py) 规则重排不应置 aiBoosted")
+            XCTAssertEqual(controller.pager.candidates.first?.isModelBoosted, false, "\(ctx)|\(py)")
+            controller.space()
+            XCTAssertEqual(output.hostText, ctx + expected, "\(ctx)|\(py)")
+        }
+
+        let stats = controller.takeLatencyReport().stats
+        XCTAssertEqual(stats.spaceCommits, 3)
+        XCTAssertEqual(stats.spaceHitRefreshed, 0, "关闭模型时 AI 命中数必须为 0")
+        XCTAssertEqual(stats.spaceAINotRequested, 3, "关闭模型时应全部计入未请求")
+        XCTAssertEqual(stats.spaceAIPending, 0)
+        XCTAssertEqual(stats.spaceAIHeld, 0)
+        XCTAssertEqual(stats.spaceAINotApplied, 0)
+        let snap = stats.makeSnapshot(lexiconKind: "test", aiRoute: "关闭")
+        XCTAssertNil(snap.spaceHitRatePercent, "0 次模型请求时不应显示百分比")
+    }
 }

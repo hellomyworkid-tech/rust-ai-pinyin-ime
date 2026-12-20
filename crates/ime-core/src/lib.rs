@@ -3141,5 +3141,134 @@ mod tests {
                 "书面指代词「该地址」不应拆作情态谓词获得间接搭配: {gai_dz:?}"
             );
         }
+
+        // 6) 词库驱动的重叠复合词 / 尾词干回退验证（`0a3` + 晶格打捞 + `0c` 4字词首字修复）：
+        //    - 句尾闭合：4 字高频复合词 + 内容单字后缀（如 `垃圾邮件+箱 ← 邮件箱`、`蓝牙耳机+盒 ← 耳机盒`、`蓝牙耳机+壳 ← 耳机壳`、
+        //      `消息列表+页 ← 列表页`、`电脑散热+架 ← 散热架`、`垃圾回收+箱 ← 回收箱`）自动消除贪心吞并与孤立单字税，稳居首选；
+        //    - 方位词闭合：`垃圾邮件箱里`、`蓝牙耳机盒里` 顺利进入候选池交由模型优选；
+        //    - 句中/前缀反例：`垃圾邮件想删除`、`蓝牙耳机和手机`、`蓝牙耳机和充电宝`、`系统设置也可以`、`用户反馈去看看`、`趁现在 AI` 零误伤。
+        for (py, expected) in [
+            ("lajiyoujianxiang", "垃圾邮件箱"),
+            ("dianziyoujianxiang", "电子邮件箱"),
+            ("putongyoujianxiang", "普通邮件箱"),
+            ("qiyeyoujianxiang", "企业邮件箱"),
+            ("lajihuishouxiang", "垃圾回收箱"),
+            ("lanyaerjihe", "蓝牙耳机盒"),
+            ("wuxianerjihe", "无线耳机盒"),
+            ("dianchichongdianhe", "电池充电盒"),
+            ("xiaoxiliebiaoye", "消息列表页"),
+            ("diannaosanrejia", "电脑散热架"),
+            ("lanyaerjike", "蓝牙耳机壳"),
+            // 句中与前缀反例必须零退化
+            ("lajiyoujianxiangshanchu", "垃圾邮件想删除"),
+            ("lanyaerjiheshouji", "蓝牙耳机和手机"),
+            ("lanyaerjihechongdianbao", "蓝牙耳机和充电宝"),
+            ("xitongshezhiyekeyi", "系统设置也可以"),
+            ("yonghufankuiqukankan", "用户反馈去看看"),
+            ("chenxianzaiai", "趁现在 AI"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(out.candidates[0].text, expected, "{py}");
+        }
+        // `垃圾邮件箱里`、`蓝牙耳机盒里`、`系统设置页` 必须进入完整整句候选池（`consumed_len == py.len()`）供 L2 按语境优选
+        for (py, target) in [
+            ("lajiyoujianxiangli", "垃圾邮件箱里"),
+            ("lanyaerjiheli", "蓝牙耳机盒里"),
+            ("xitongshezhiye", "系统设置页"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            let full_pool: Vec<&str> = out
+                .candidates
+                .iter()
+                .filter(|c| c.consumed_len == py.len())
+                .take(8)
+                .map(|c| c.text.as_str())
+                .collect();
+            assert!(
+                full_pool.contains(&target),
+                "{py} 整句候选池应包含 {target}，实际: {full_pool:?}",
+            );
+        }
+        // `0c` 不得对 4 字偏正复合词（如 `用户反馈`）拿首字 `用` 错配 `取用`
+        let fk = engine.decode("yonghufankuiqu", AppScene::General, "");
+        let qu_pos = fk.candidates.iter().position(|c| c.text == "用户反馈区");
+        let take_pos = fk.candidates.iter().position(|c| c.text == "用户反馈取");
+        assert!(
+            qu_pos.is_some() && take_pos.is_none_or(|tp| qu_pos.unwrap() < tp),
+            "用户反馈区 应排在 用户反馈取 之前: {:?}",
+            fk.candidates.iter().take(6).map(|c| &c.text).collect::<Vec<_>>()
+        );
+
+        // 7) 仅写报告家族（`0a4` 封闭类时间限定词 `近些/前些` 约束 + 单字副词修饰 VO/动词 + 韵尾防窃取）
+        //    与 `[2+2]` 缺失双字词（`在售/快消/场均/切碎`）及 `在+V` 入池平权回归断言
+        for (py, expected) in [
+            ("jinxiebaogao", "仅写报告"),
+            ("jinxiedaima", "仅写代码"),
+            ("jinxiewenzhang", "仅写文章"),
+            ("jinxianshi", "仅显示"),
+            ("jinkaoziji", "仅靠自己"),
+            ("jinxienian", "近些年"),
+            ("jinxietian", "近些天"),
+            ("qianxietian", "前些天"),
+            ("kuaixiao", "快消"),
+            ("changjun", "场均"),
+            ("qiesui", "切碎"),
+            ("daquanzaishou", "大权在手"),
+            ("meifan", "没饭"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            assert_eq!(out.candidates[0].text, expected, "{py}");
+        }
+        // `大陆在售`、`在售`、`项目在研`、`新药在研`、`仅收现金` 均须进入完整整句候选池供上下文/大模型优选
+        for (py, target) in [
+            ("daluzaishou", "大陆在售"),
+            ("zaishou", "在售"),
+            ("xiangmuzaiyan", "项目在研"),
+            ("xinyaozaiyan", "新药在研"),
+            ("jinshouxianjin", "仅收现金"),
+        ] {
+            let out = engine.decode(py, AppScene::General, "");
+            let full_pool: Vec<&str> = out
+                .candidates
+                .iter()
+                .filter(|c| c.consumed_len == py.len())
+                .take(8)
+                .map(|c| c.text.as_str())
+                .collect();
+            assert!(
+                full_pool.contains(&target),
+                "{py} 整句候选池应包含 {target}，实际: {full_pool:?}",
+            );
+        }
+        // 单字母简拼不得窃取全拼音节 `jin` 内部韵尾 `-n` 拼出 `几年发消息`
+        let jf = engine.decode("jinfaxiaoxi", AppScene::General, "");
+        assert!(
+            !jf.candidates[0].text.starts_with("几年"),
+            "jinfaxiaoxi 不应被韵尾简拼窃取为「几年…」，实际: {:?}",
+            jf.candidates.iter().take(4).map(|c| &c.text).collect::<Vec<_>>()
+        );
+        // 九宫格异构评分池回归守卫：新修好的「带杯咖啡 / 取钱」与既有的「下班顺路买菜 / 明天下班顺路买菜 / 买了点猫粮」必须同时稳进前 8 评分池
+        let empty = HashMap::new();
+        for (digits, target) in [
+            ("22649632423452334", "帮我带杯咖啡"),
+            ("6343245293663787426", "没带卡怎么取钱"),
+            ("9693663787426", "我怎么取钱"),
+            ("942226748658624224", "下班顺路买菜"),
+            ("64648426942226748658624224", "明天下班顺路买菜"),
+            ("62453342662654264", "买了点猫粮"),
+        ] {
+            let out = engine.decode_t9_with_pins(digits, AppScene::General, "", &empty, &empty);
+            let full_pool: Vec<&str> = out
+                .candidates
+                .iter()
+                .filter(|c| c.consumed_len == digits.len())
+                .take(8)
+                .map(|c| c.text.as_str())
+                .collect();
+            assert!(
+                full_pool.contains(&target),
+                "T9 {digits} 前 8 评分池应包含 {target}，实际: {full_pool:?}",
+            );
+        }
     }
 }

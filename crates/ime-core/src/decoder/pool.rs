@@ -628,9 +628,44 @@ pub(super) fn filter_and_diversify_sentences(
                 .collect::<Vec<_>>()
                 .join(",")
         };
+        let best_last_multi_span: Option<(usize, usize, &str)> = candidates
+            .first()
+            .and_then(|c| c.segment_spans.last())
+            .filter(|s| s.text.chars().count() >= 2)
+            .map(|s| (s.start, s.end, s.text.as_str()));
+        let same_multi_tail_as_best = |cand: &Candidate| -> bool {
+            let Some((bs, be, bt)) = best_last_multi_span else {
+                return false;
+            };
+            cand.segment_spans
+                .last()
+                .is_some_and(|s| s.start == bs && s.end == be && s.text == bt)
+        };
+        let has_single_letter_abbrev = |cand: &Candidate| -> bool {
+            cand.preedit
+                .split(|ch: char| ch == ' ' || ch == '\'')
+                .any(|tok| tok.len() == 1 && !matches!(tok, "a" | "e" | "o"))
+        };
+        let ends_with_multi_char_word = |cand: &Candidate| -> bool {
+            cand.segment_spans
+                .last()
+                .is_some_and(|s| s.text.chars().count() >= 2)
+        };
         let reserve_key = |cand: &Candidate| -> String {
             if is_t9 && cand.l1_inferred_colloc_bonus > 0.0 {
                 format!("p:{}", cand.preedit)
+            } else if is_t9
+                && ends_with_multi_char_word(cand)
+                && !same_multi_tail_as_best(cand)
+                && !has_single_letter_abbrev(cand)
+            {
+                // T9 异构切分若打破了首选的末词边界且末词本身是完整多字词（如 `下班+顺路+买菜` 相对 `下班+说+苣荬菜`、
+                // `买了+点+猫粮` 相对 `买了+电脑+加密`），按读音 `preedit` 分配保底席位，防止同一形状的其他读音
+                //（如 `说句买菜`、`买了点难讲`）垄断整个切分形状；而碎单字拆分（如 `去+敲/去+骗/去+嫖`）或仅改前缀、
+                // 仍保留首选同一长尾词的变体（如 `下报说+苣荬菜`）仍按形状折合并限流，避免挤占同形单段席位（如 `没带卡怎么取钱`）。
+                format!("p:{}", cand.preedit)
+            } else if is_t9 && same_multi_tail_as_best(cand) {
+                format!("t:{}", seg_shape_key(cand))
             } else if is_t9 {
                 format!("s:{}", seg_shape_key(cand))
             } else {
@@ -709,11 +744,28 @@ pub(super) fn filter_and_diversify_sentences(
             // 避免被 `孩子女租客` / `还扎皱了` 这类无语义异构词抢光前 3 席
             diff_seg_other.sort_by(|a, b| {
                 // 按证据强度连续排序（强语境/改期/口语动宾间接证据 > 偶发单边低分搭配 > 无证据异构词），
-                // 避免 `还扎许可` (colloc=1.6) 与 `改下午了` (inf=4.3) 拿同一档固定偏移。
+                // 避免 `还扎许可` (colloc=1.6) 与 `改下午了` (inf=4.3) 拿同一档固定偏移；
+                // T9 下对无间接证据却仍复用首选同一长尾多字词（如 `下报说+苣荬菜`、`提交还构+跳了`）或含单字母简拼碎片
+                //（如 `买了电脑见+公`）的异构候选施加轻量退让，让真正重切句尾的完整动宾搭配优先进入前 8 评分池。
+                let t9_bias = |c: &Candidate| -> f32 {
+                    if !is_t9 || c.l1_inferred_colloc_bonus > 0.0 {
+                        return 0.0;
+                    }
+                    let mut pen = 0.0f32;
+                    if same_multi_tail_as_best(c) {
+                        pen += 1.5;
+                    }
+                    if has_single_letter_abbrev(c) {
+                        pen += 2.0;
+                    }
+                    pen
+                };
                 let a_eff = a.l1_cost
-                    - (a.l1_inferred_colloc_bonus * 1.15 + a.l1_colloc_bonus.min(2.0));
+                    - (a.l1_inferred_colloc_bonus * 1.15 + a.l1_colloc_bonus.min(2.0))
+                    + t9_bias(a);
                 let b_eff = b.l1_cost
-                    - (b.l1_inferred_colloc_bonus * 1.15 + b.l1_colloc_bonus.min(2.0));
+                    - (b.l1_inferred_colloc_bonus * 1.15 + b.l1_colloc_bonus.min(2.0))
+                    + t9_bias(b);
                 a_eff.total_cmp(&b_eff)
             });
             let mut diff_reading_seen: HashSet<String> = HashSet::new();

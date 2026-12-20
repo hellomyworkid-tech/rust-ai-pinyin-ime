@@ -295,6 +295,7 @@ impl BilingualLattice {
                     let has_eng_word_at_start =
                         crate::supplement::has_english_prefix(lexicon, &lower_input[start_pos..]);
                     if !no_full_syl_at_start
+                        || (full_coverable && interior_of_full_syl[start_pos])
                         || (n > 6 && end_pos < n && has_eng_word_at_start)
                     {
                         continue;
@@ -2058,7 +2059,7 @@ fn is_closed_numeral_or_measure_char(text: &str) -> bool {
             | "米" | "斤" | "克" | "吨" | "亩" | "升" | "度" | "元" | "块" | "角"
             | "毛" | "分" | "倍" | "成" | "折" | "层" | "楼" | "栋" | "号" | "岁"
             | "天" | "年" | "月" | "周" | "日" | "秒" | "瓦" | "匹" | "寸" | "尺"
-            | "箱" | "盒" | "袋" | "瓶" | "杯" | "碗"
+            | "箱" | "盒" | "袋" | "瓶" | "杯" | "碗" | "页" | "户" | "壶"
     )
 }
 
@@ -2269,8 +2270,22 @@ fn rescue_pruned_edges_with_bigrams(
                                 .is_some()
                             })
                         });
+                    // 词库重叠复合词后缀打捞（如 rank >= 8 的 `蓝牙耳机+壳` ← `耳机壳`、`消息列表+页` ← `列表页`，零硬编码后缀表）
+                    let overlap_compound_supported = !bigram_supported
+                        && !head_vo_supported
+                        && incoming_words[start_pos].iter().any(|(_, _, prev_text, prev_code)| {
+                            crate::decoder::overlapping_subcompound_support(
+                                lexicon,
+                                prev_text,
+                                prev_code,
+                                text,
+                                &sp.syllable,
+                            )
+                            .is_some()
+                        });
                     let mut cand_edge = None;
-                    let vo_supported = if has_vo_pred && !bigram_supported && !head_vo_supported {
+                    let vo_supported =
+                        if has_vo_pred && !bigram_supported && !head_vo_supported && !overlap_compound_supported {
                         let tmp = LatticeEdge {
                             start: start_pos,
                             end: sp.end,
@@ -2345,7 +2360,7 @@ fn rescue_pruned_edges_with_bigrams(
                     } else {
                         false
                     };
-                    if bigram_supported || head_vo_supported || vo_supported {
+                    if bigram_supported || head_vo_supported || overlap_compound_supported || vo_supported {
                         to_add.push(cand_edge.unwrap_or_else(|| LatticeEdge {
                             start: start_pos,
                             end: sp.end,

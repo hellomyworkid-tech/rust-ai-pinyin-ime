@@ -35,12 +35,10 @@ final class AppModel: ObservableObject {
         // 新版本装好之后，旧版本的词库文件就不要了
         lexicon.onCompleted = { release in LexiconCatalog.removeOtherVersions(keeping: release) }
 
-        // 从蜂窝网络或个人热点切回 Wi‑Fi 时自动开始下载完整词库
-        networkCancellable = network.$isExpensive
-            .removeDuplicates()
-            .dropFirst()
-            .sink { [weak self] expensive in
-                if !expensive {
+        // 从蜂窝网络、个人热点或无网络状态切回可用 Wi‑Fi 时自动开始/续传下载完整词库
+        networkCancellable = network.pathChanged
+            .sink { [weak self] status in
+                if !status.isExpensive && status.isConnected {
                     self?.ensureLexicon()
                 }
             }
@@ -70,7 +68,7 @@ final class AppModel: ObservableObject {
     }
 
     private func startLexiconIfNeeded() {
-        guard !network.isExpensive else { return }
+        guard network.isConnected, !network.isExpensive else { return }
         guard let release = lexicon.catalog.first else { return }
         switch lexicon.state(of: release) {
         // .paused：词库没有暂停按钮，这只会是上次下载失败（留下了续传数据）之后 App 被关掉，

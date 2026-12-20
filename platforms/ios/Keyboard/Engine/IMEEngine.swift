@@ -58,10 +58,15 @@ struct IMECandidate: Decodable, Equatable {
     let consumedLen: Int
     /// 说明标签，如 "[整句]"、"[简拼]"、"[AI 优选]"
     let tag: String
-    /// 是否由 AI 提到首位
+    /// 是否由真实 AI 模型（端侧 / Apple / 云端，含缓存）提到或确认为首位
     let aiBoosted: Bool
     /// 常见易读错字词的正确读音提示（如输 `hundun` 出「馄饨」时为 `"馄 (hun) 饨 (tun)"`）；常规词为 nil
     var pronunciationHint: String? = nil
+
+    /// 排除纯规则语境标签的真实模型命中判定，供空格 AI 诊断统计使用
+    var isModelBoosted: Bool {
+        aiBoosted && !tag.contains("语境规则") && !tag.contains("语境优选") && !tag.contains("语境逆转")
+    }
 }
 
 /// 整句预览里的一段：(文字, 是否已被用户选定锁定)。Rust 侧是元组，JSON 里是 ["文字", true]

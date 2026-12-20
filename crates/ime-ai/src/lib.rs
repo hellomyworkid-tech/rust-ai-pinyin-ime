@@ -1713,4 +1713,38 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn rule_only_rerank_never_sets_ai_boosted_when_models_disabled() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
+        let core = ImeCoreEngine::new(lexicon);
+        let mut ai = DualModeAiOrchestrator::default();
+        ai.cloud_client.config.enabled = false;
+
+        for (ctx, py, expected) in [
+            ("账号密码", "denglu", "登录"),
+            ("把这个数学", "gongshi", "公式"),
+            ("公民享有选举的", "quanli", "权利"),
+        ] {
+            let l1 = core.decode(py, AppScene::General, ctx);
+            let report = ai.rerank(py, ctx, AppScene::General, l1.candidates);
+            assert_eq!(report.candidates[0].text, expected, "{ctx}|{py}");
+            assert!(
+                !report.candidates[0].ai_boosted,
+                "模型关闭时规则重排不应把 ai_boosted 设为 true ({ctx}|{py}, tag={})",
+                report.candidates[0].tag
+            );
+            assert!(
+                !report.candidates[0].tag.contains("AI"),
+                "模型关闭时规则重排标签不应含 AI ({ctx}|{py}, tag={})",
+                report.candidates[0].tag
+            );
+        }
+    }
 }
