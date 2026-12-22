@@ -11,6 +11,9 @@ enum VoiceRulePolisher {
     private static let leadingInterjections = ["嗯", "呃", "额", "啊", "哎", "诶"]
     private static let leadingDiscourseFillers = ["怎么说呢", "就是说", "然后呢", "其实呢"]
     private static let preservedAiFollowers: Set<Character> = ["呀", "哟", "呦"]
+    private static let preservedAhFollowers: Set<Character> = ["哈", "呀", "哟", "呦"]
+    private static let ePauseChars: Set<Character> = ["，", ",", "、", "。", ".", "…", " "]
+    private static let eFollowFillers = ["那个", "就是说", "嗯", "呃"]
 
     /// 句首「那个」后接这些明显非名词修饰起点时才视为口头禅（避免误删「那个苹果」「那个方案」）
     private static let safeNaGeFollowers = [
@@ -26,7 +29,13 @@ enum VoiceRulePolisher {
         pattern: "(这个|那个|就是|然后|因为|所以|我们|你们|他们|如果|但是|其实)(?:[，,、\\s]*\\1)+"
     )
     private static let stutterOneCharRegex = try! NSRegularExpression(
-        pattern: "([我你他她它这那嗯呃额])\\1+"
+        pattern: "([我你他她它这那呃额])\\1+|(嗯)\\2{2,}"
+    )
+    private static let leadingIsolatedErRegex = try! NSRegularExpression(
+        pattern: "^呃+\\s*[，,、。\\.…]+\\s*"
+    )
+    private static let postPunctIsolatedErRegex = try! NSRegularExpression(
+        pattern: "([。？！?!；;，,、：:\\.])\\s*呃+\\s*[，,、。\\.…]+\\s*"
     )
     private static let midPauseInterjectionRegex = try! NSRegularExpression(
         pattern: "([，,、])\\s*(?:嗯|呃|额|啊|就是说|那个)\\s*(?=[，,、])"
@@ -80,12 +89,67 @@ enum VoiceRulePolisher {
         let base = VoiceTextNormalizer.normalize(raw)
         guard !base.isEmpty else { return "" }
 
-        var text = stripLeadingFillers(base)
+        var text = stripIsolatedEr(base)
+        text = stripLeadingFillers(text)
         text = collapseStutters(text)
         text = removeMidSentenceFillers(text)
         text = applyExplicitSelfRepairs(text)
         text = stripLeadingFillers(text)
+        text = stripIsolatedEr(text)
         text = cleanupPunctuation(text)
+
+        let final = VoiceTextNormalizer.normalize(text)
+        return final.isEmpty ? base : final
+    }
+
+    /// 窄范围、幂等的孤立「呃」清理：
+    /// 仅删除非引用语境下、位于句首或标点之后、后接停顿/句界标点、且后方仍有 ≥ 2 个有效内容字符的孤立「呃」。
+    /// 保护「呃逆」「呃，9」「额度不足」「额外费用」「嗯嗯」「那个，放这里」及引号内引述内容。
+    static func stripIsolatedEr(_ raw: String) -> String {
+        let base = VoiceTextNormalizer.normalize(raw)
+        guard !base.isEmpty else { return "" }
+
+        var text = base
+        for _ in 0..<6 {
+            var changed = false
+
+            // 1) 句首独立「呃，/呃、/呃。」（后方需有 ≥ 2 个有效内容字符）
+            if let match = firstMatch(leadingIsolatedErRegex, in: text),
+               let swiftRange = Range(match.range, in: text) {
+                let after = dropLeadingPauses(String(text[swiftRange.upperBound...]))
+                if hasSubstantialContent(after) {
+                    text = after
+                    changed = true
+                    continue
+                }
+            }
+
+            // 2) 中英文标点后的独立「呃，/呃、/呃。」（跳过引号内引述；保留前标点；后方需有 ≥ 2 个有效内容字符）
+            let quotes = quotedRanges(in: text)
+            let ns = text as NSString
+            let matches = postPunctIsolatedErRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            for match in matches {
+                guard let fullRange = Range(match.range, in: text),
+                      let punctRange = Range(match.range(at: 1), in: text) else {
+                    continue
+                }
+                if overlapsQuotedRange(fullRange, in: quotes) {
+                    continue
+                }
+                let after = String(text[fullRange.upperBound...])
+                guard hasSubstantialContent(after) else {
+                    continue
+                }
+                let punct = String(text[punctRange])
+                let before = String(text[..<fullRange.lowerBound])
+                let needsSpace = isASCIIPunct(punct) && (after.first.map(isASCIIAlnumChar) == true)
+                text = before + punct + (needsSpace ? " " : "") + after
+                changed = true
+                break
+            }
+
+            if !changed { break }
+        }
 
         let final = VoiceTextNormalizer.normalize(text)
         return final.isEmpty ? base : final
@@ -123,12 +187,33 @@ enum VoiceRulePolisher {
             }
             if changed { continue }
 
-            // 2) 句首单字语气词（嗯 / 呃 / 额 / 啊 / 哎 / 诶）
+            // 2) 句首单字语气词（嗯 / 呃 / 额 / 啊 / 哎 / 诶），保护实词前缀与独立应答
             for filler in leadingInterjections {
                 if current.hasPrefix(filler) {
                     let afterFiller = String(current.dropFirst(filler.count))
                     if filler == "哎", let first = afterFiller.first, preservedAiFollowers.contains(first) {
                         continue
+                    }
+                    if filler == "啊", let first = afterFiller.first, preservedAhFollowers.contains(first) {
+                        continue
+                    }
+                    if filler == "呃", afterFiller.first == "逆" {
+                        continue
+                    }
+                    if filler == "额" {
+                        // 保护「额度」「额外」「额头」「额定」「额满」等实词：仅当后接停顿标点或明确口头禅时才视作语气词
+                        let hasPauseAfter = afterFiller.first.map { ePauseChars.contains($0) } ?? false
+                        let hasFillerAfter = eFollowFillers.contains { afterFiller.hasPrefix($0) }
+                        guard hasPauseAfter || hasFillerAfter else {
+                            continue
+                        }
+                    }
+                    if filler == "嗯", afterFiller.first == "嗯" {
+                        // 保护独立应答「嗯嗯」「嗯嗯。」
+                        let afterDouble = dropLeadingPauses(String(afterFiller.dropFirst()))
+                        if !hasSubstantialContent(afterDouble) {
+                            continue
+                        }
                     }
                     let rest = dropLeadingPauses(afterFiller)
                     if hasSubstantialContent(rest) {
@@ -163,30 +248,30 @@ enum VoiceRulePolisher {
     // MARK: - 2. 口吃与无意义重复折叠
 
     private static func collapseStutters(_ input: String) -> String {
-        var text = replaceAll(stutterTwoCharRegex, in: input, template: "$1")
-        text = replaceAll(stutterOneCharRegex, in: text, template: "$1")
+        var text = replaceAllOutsideQuotes(stutterTwoCharRegex, in: input, groupIndex: 1)
+        text = replaceStutterOneCharOutsideQuotes(in: text)
         return text
     }
 
     // MARK: - 3. 句中明确口头禅
 
     private static func removeMidSentenceFillers(_ input: String) -> String {
-        var text = input
+        var text = stripIsolatedEr(input)
 
-        // 标点夹住的纯停顿口头禅：，嗯， / ，那个， / ，就是说， -> ，
+        // 标点夹住的纯停顿口头禅：，嗯， / ，那个， / ，就是说， -> ，（跳过引号内引述）
         for _ in 0..<4 {
-            let next = replaceAll(midPauseInterjectionRegex, in: text, template: "$1")
+            let next = replaceAllOutsideQuotes(midPauseInterjectionRegex, in: text, groupIndex: 1)
             if next == text { break }
             text = next
         }
 
-        // 「呢就是说」直接去除
-        text = replaceAll(midNeJiuShiShuoRegex, in: text, template: "")
+        // 「呢就是说」直接去除（跳过引号内引述）
+        text = replaceAllOutsideQuotes(midNeJiuShiShuoRegex, in: text, literalReplacement: "")
 
-        // 句中独立「就是说」（不碰「也就是说」「这就是说」「那就是说」）
+        // 句中独立「就是说」（不碰「也就是说」「这就是说」「那就是说」及引号内引述）
         text = replaceMidJiuShiShuo(text)
 
-        // 句中「然后呢」（前后均有实质内容时转为逗号；句末「然后呢？」保留）
+        // 句中「然后呢」（前后均有实质内容时转为逗号；句末「然后呢？」及引号内引述保留）
         text = replaceMidRanHouNe(text)
 
         return text
@@ -195,21 +280,26 @@ enum VoiceRulePolisher {
     private static func replaceMidJiuShiShuo(_ input: String) -> String {
         var text = input
         for _ in 0..<4 {
+            let quotes = quotedRanges(in: text)
             let ns = text as NSString
-            let range = NSRange(location: 0, length: ns.length)
-            guard let match = midJiuShiShuoRegex.firstMatch(in: text, range: range),
-                  let swiftRange = Range(match.range, in: text) else {
+            let matches = midJiuShiShuoRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            var replaced = false
+            for match in matches {
+                guard let swiftRange = Range(match.range, in: text) else { continue }
+                if overlapsQuotedRange(swiftRange, in: quotes) { continue }
+                let before = String(text[..<swiftRange.lowerBound])
+                let after = String(text[swiftRange.upperBound...])
+                guard hasSubstantialContent(after) else { continue }
+
+                let needsComma = !before.isEmpty
+                    && !before.last.map({ clauseBreakChars.contains($0) })!
+                    && isShortGreeting(before)
+                let sep = needsComma ? "，" : ""
+                text = before + sep + after
+                replaced = true
                 break
             }
-            let before = String(text[..<swiftRange.lowerBound])
-            let after = String(text[swiftRange.upperBound...])
-            guard hasSubstantialContent(after) else { break }
-
-            let needsComma = !before.isEmpty
-                && !before.last.map({ clauseBreakChars.contains($0) })!
-                && isShortGreeting(before)
-            let sep = needsComma ? "，" : ""
-            text = before + sep + after
+            if !replaced { break }
         }
         return text
     }
@@ -217,17 +307,22 @@ enum VoiceRulePolisher {
     private static func replaceMidRanHouNe(_ input: String) -> String {
         var text = input
         for _ in 0..<4 {
+            let quotes = quotedRanges(in: text)
             let ns = text as NSString
-            let range = NSRange(location: 0, length: ns.length)
-            guard let match = midRanHouNeRegex.firstMatch(in: text, range: range),
-                  let swiftRange = Range(match.range, in: text) else {
+            let matches = midRanHouNeRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+            var replaced = false
+            for match in matches {
+                guard let swiftRange = Range(match.range, in: text) else { continue }
+                if overlapsQuotedRange(swiftRange, in: quotes) { continue }
+                let before = String(text[..<swiftRange.lowerBound])
+                let after = String(text[swiftRange.upperBound...])
+                guard contentCount(before) >= 2, contentCount(after) >= 2 else { continue }
+                let sep = before.last.map({ clauseBreakChars.contains($0) }) == true ? "" : "，"
+                text = before + sep + after
+                replaced = true
                 break
             }
-            let before = String(text[..<swiftRange.lowerBound])
-            let after = String(text[swiftRange.upperBound...])
-            guard contentCount(before) >= 2, contentCount(after) >= 2 else { break }
-            let sep = before.last.map({ clauseBreakChars.contains($0) }) == true ? "" : "，"
-            text = before + sep + after
+            if !replaced { break }
         }
         return text
     }
@@ -239,12 +334,17 @@ enum VoiceRulePolisher {
         var searchStartOffset = 0
 
         for _ in 0..<4 {
+            let quotes = quotedRanges(in: text)
             let ns = text as NSString
             guard searchStartOffset < ns.length else { break }
             let searchRange = NSRange(location: searchStartOffset, length: ns.length - searchStartOffset)
             guard let match = repairMarkerRegex.firstMatch(in: text, range: searchRange),
                   let swiftRange = Range(match.range, in: text) else {
                 break
+            }
+            if overlapsQuotedRange(swiftRange, in: quotes) {
+                searchStartOffset = match.range.location + match.range.length
+                continue
             }
 
             let before = String(text[..<swiftRange.lowerBound])
@@ -360,6 +460,17 @@ enum VoiceRulePolisher {
         return String(text[idx...])
     }
 
+    private static func isASCIIPunct(_ str: String) -> Bool {
+        guard str.count == 1, let ch = str.first else { return false }
+        return ch == "." || ch == "," || ch == "?" || ch == "!" || ch == ";" || ch == ":"
+    }
+
+    private static func isASCIIAlnumChar(_ ch: Character) -> Bool {
+        guard ch.unicodeScalars.count == 1, let scalar = ch.unicodeScalars.first else { return false }
+        let v = scalar.value
+        return (0x30...0x39).contains(v) || (0x41...0x5A).contains(v) || (0x61...0x7A).contains(v)
+    }
+
     private static func isShortGreeting(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         return ["大家好", "你好", "您好", "哈喽", "各位好", "喂"].contains(trimmed)
@@ -371,6 +482,102 @@ enum VoiceRulePolisher {
 
     private static func contentCount(_ text: String) -> Int {
         VoicePolishGuard.contentCount(text)
+    }
+
+    private static func quotedRanges(in text: String) -> [Range<String.Index>] {
+        let pairs: [(open: Character, close: Character)] = [
+            ("“", "”"),
+            ("「", "」"),
+            ("『", "』"),
+            ("\"", "\""),
+        ]
+        var ranges: [Range<String.Index>] = []
+        var idx = text.startIndex
+        while idx < text.endIndex {
+            let ch = text[idx]
+            if let pair = pairs.first(where: { $0.open == ch }) {
+                let searchStart = text.index(after: idx)
+                if searchStart < text.endIndex,
+                   let closeIdx = text[searchStart...].firstIndex(of: pair.close) {
+                    let afterClose = text.index(after: closeIdx)
+                    ranges.append(idx..<afterClose)
+                    idx = afterClose
+                    continue
+                }
+            }
+            idx = text.index(after: idx)
+        }
+        return ranges
+    }
+
+    private static func overlapsQuotedRange(_ range: Range<String.Index>, in quotes: [Range<String.Index>]) -> Bool {
+        quotes.contains { $0.overlaps(range) }
+    }
+
+    private static func replaceAllOutsideQuotes(
+        _ regex: NSRegularExpression,
+        in text: String,
+        groupIndex: Int
+    ) -> String {
+        let quotes = quotedRanges(in: text)
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        var out = text
+        for match in matches.reversed() {
+            guard let fullRange = Range(match.range, in: out),
+                  let grpRange = Range(match.range(at: groupIndex), in: out),
+                  !overlapsQuotedRange(fullRange, in: quotes) else {
+                continue
+            }
+            let replacement = String(out[grpRange])
+            out.replaceSubrange(fullRange, with: replacement)
+        }
+        return out
+    }
+
+    private static func replaceAllOutsideQuotes(
+        _ regex: NSRegularExpression,
+        in text: String,
+        literalReplacement: String
+    ) -> String {
+        let quotes = quotedRanges(in: text)
+        let ns = text as NSString
+        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        var out = text
+        for match in matches.reversed() {
+            guard let fullRange = Range(match.range, in: out),
+                  !overlapsQuotedRange(fullRange, in: quotes) else {
+                continue
+            }
+            out.replaceSubrange(fullRange, with: literalReplacement)
+        }
+        return out
+    }
+
+    private static func replaceStutterOneCharOutsideQuotes(in text: String) -> String {
+        let quotes = quotedRanges(in: text)
+        let ns = text as NSString
+        let matches = stutterOneCharRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        var out = text
+        for match in matches.reversed() {
+            guard let fullRange = Range(match.range, in: out),
+                  !overlapsQuotedRange(fullRange, in: quotes) else {
+                continue
+            }
+            let captured: String
+            if match.range(at: 1).location != NSNotFound, let r = Range(match.range(at: 1), in: out) {
+                captured = String(out[r])
+            } else if match.range(at: 2).location != NSNotFound, let r = Range(match.range(at: 2), in: out) {
+                captured = String(out[r])
+            } else {
+                continue
+            }
+            out.replaceSubrange(fullRange, with: captured)
+        }
+        return out
     }
 
     private static func firstMatch(_ regex: NSRegularExpression, in text: String) -> NSTextCheckingResult? {

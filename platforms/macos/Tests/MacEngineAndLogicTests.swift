@@ -648,4 +648,31 @@ final class MacEngineAndLogicTests: XCTestCase {
             .none
         )
     }
+
+    func testCandidatePanelBannerShowsUpdatePromptForOlderFullLexicon() {
+        let olderURL = URL(fileURLWithPath: "/tmp/merged_lexicon-2026.12.05.bin")
+        let latestURL = URL(fileURLWithPath: "/tmp/merged_lexicon-\(MacLexiconCatalog.current.version).bin")
+        let olderSource = MacLexiconCatalog.LexiconSource.full(url: olderURL, version: "2026.12.05", isLatest: false)
+        let latestSource = MacLexiconCatalog.LexiconSource.full(url: latestURL, version: MacLexiconCatalog.current.version, isLatest: true)
+
+        XCTAssertEqual(
+            MacLexiconCatalog.candidatePanelBanner(lexiconState: .downloading(received: 50, total: 100), lexiconSource: olderSource),
+            "词库下载 50%"
+        )
+        XCTAssertEqual(
+            MacLexiconCatalog.candidatePanelBanner(lexiconState: .verifying("正在校验词库…"), lexiconSource: olderSource),
+            "正在校验词库…"
+        )
+        XCTAssertEqual(
+            MacLexiconCatalog.candidatePanelBanner(lexiconState: .notDownloaded, lexiconSource: olderSource),
+            "有新版词库可更新"
+        )
+        XCTAssertEqual(
+            MacLexiconCatalog.candidatePanelBanner(lexiconState: .failed("网络超时"), lexiconSource: olderSource),
+            "有新版词库可更新"
+        )
+        XCTAssertNil(
+            MacLexiconCatalog.candidatePanelBanner(lexiconState: .downloaded, lexiconSource: latestSource)
+        )
+    }
 }

@@ -125,4 +125,87 @@ final class VoiceRulePolisherTests: XCTestCase {
             )
         }
     }
+
+    func testProtectsRealWordPrefixesQuotesAndStandaloneReplies() {
+        let protected = [
+            "额度不足请充值",
+            "额外费用另算请知悉",
+            "额头有点烫去量一下体温",
+            "额定功率是五百瓦",
+            "金额一共是320元",
+            "呃逆持续了多久",
+            "嗯？",
+            "嗯嗯",
+            "嗯嗯。",
+            "嗯嗯！",
+            "他说“呃，我再想想”。",
+            "别老说「呃，那个」了。",
+            "不要在文案里写\"明天，不对，后天\"。",
+        ]
+        for sentence in protected {
+            XCTAssertEqual(VoiceRulePolisher.polish(sentence), sentence, "不得误删保护词/引述/应答：\(sentence)")
+        }
+
+        // 「额」后跟明确停顿标点或口头禅时仍正常清理
+        XCTAssertEqual(VoiceRulePolisher.polish("额，我明天去公司"), "我明天去公司")
+        XCTAssertEqual(VoiceRulePolisher.polish("额那个我明天去公司"), "我明天去公司")
+    }
+
+    func testRemovesIsolatedErAfterSentenceAndClausePunctuation() {
+        XCTAssertEqual(
+            VoiceRulePolisher.polish("我上网查了一下这个东西他是能。问一个。呃，9公分。"),
+            "我上网查了一下这个东西他是能。问一个。9公分。"
+        )
+        XCTAssertEqual(
+            VoiceRulePolisher.polish("我上网查了一下这个东西他是能，问一个，呃，9公分。"),
+            "我上网查了一下这个东西他是能，问一个，9公分。"
+        )
+        XCTAssertEqual(
+            VoiceRulePolisher.polish("明天开会。呃，下午三点。"),
+            "明天开会。下午三点。"
+        )
+        XCTAssertEqual(
+            VoiceRulePolisher.polish("这个方案行吗？呃，应该可以。"),
+            "这个方案行吗？应该可以。"
+        )
+        XCTAssertEqual(
+            VoiceRulePolisher.polish("太好了！呃，我们出发吧。"),
+            "太好了！我们出发吧。"
+        )
+        XCTAssertEqual(
+            VoiceRulePolisher.polish("OK. 呃, let's go."),
+            "OK. let's go."
+        )
+        // 「。呃逆」不得误删
+        XCTAssertEqual(
+            VoiceRulePolisher.polish("吃太快了。呃逆持续了十分钟。"),
+            "吃太快了。呃逆持续了十分钟。"
+        )
+    }
+
+    func testNarrowStripIsolatedErForShortUtterancesAndIdempotency() {
+        XCTAssertEqual(VoiceRulePolisher.stripIsolatedEr("呃，320"), "320")
+        XCTAssertEqual(VoiceRulePolisher.stripIsolatedEr("呃，9公分。"), "9公分。")
+        XCTAssertEqual(VoiceRulePolisher.stripIsolatedEr("呃，呃，320"), "320")
+        XCTAssertEqual(VoiceRulePolisher.stripIsolatedEr("问一个。呃，9公分。"), "问一个。9公分。")
+
+        // 剩余不足 2 个内容字符或非「呃」短句必须保守保留
+        let untouched = [
+            "呃，9",
+            "呃逆",
+            "额度不足",
+            "额外费用",
+            "嗯嗯",
+            "嗯？",
+            "那个，放这里",
+            "他说“呃，320”。",
+        ]
+        for s in untouched {
+            XCTAssertEqual(VoiceRulePolisher.stripIsolatedEr(s), s, "窄范围清理不应误改：\(s)")
+        }
+
+        // 幂等性校验
+        let once = VoiceRulePolisher.stripIsolatedEr("问一个。呃，9公分。")
+        XCTAssertEqual(VoiceRulePolisher.stripIsolatedEr(once), once)
+    }
 }

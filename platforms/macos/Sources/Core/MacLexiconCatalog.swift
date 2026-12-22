@@ -104,6 +104,25 @@ enum MacLexiconCatalog {
         }
     }
 
+    /// 候选窗顶栏轻量词库状态横幅：下载/校验中优先展示进度，未在下载且存在新版完整词库时提示可更新
+    static func candidatePanelBanner(
+        lexiconState: AssetTransferState,
+        lexiconSource: LexiconSource?
+    ) -> String? {
+        switch lexiconState {
+        case .downloading(let received, let total) where total > 0:
+            let pct = Int(round(Double(received) * 100.0 / Double(total)))
+            return "词库下载 \(pct)%"
+        case .verifying(let msg):
+            return msg
+        default:
+            if case .full(_, _, isLatest: false) = lexiconSource {
+                return "有新版词库可更新"
+            }
+            return nil
+        }
+    }
+
     private static func fileSize(_ url: URL, _ fileManager: FileManager) -> Int64? {
         (try? fileManager.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
     }

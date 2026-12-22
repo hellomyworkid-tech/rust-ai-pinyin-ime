@@ -190,15 +190,10 @@ final class IMEAppRuntime: ObservableObject {
     }
 
     var downloadBannerText: String? {
-        switch downloader.lexiconState {
-        case .downloading(let received, let total) where total > 0:
-            let pct = Int(round(Double(received) * 100.0 / Double(total)))
-            return "词库下载 \(pct)%"
-        case .verifying(let msg):
-            return msg
-        default:
-            return nil
-        }
+        MacLexiconCatalog.candidatePanelBanner(
+            lexiconState: downloader.lexiconState,
+            lexiconSource: lexiconSource
+        )
     }
 
     func reloadEngineWithBestLexicon() {

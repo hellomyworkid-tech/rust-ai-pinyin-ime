@@ -908,19 +908,16 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// 还没有完整词库时，状态栏提示去 App 里下载（比 AI 选词的状态要紧）
+    /// 还没有完整词库或存在新版完整词库待更新时，状态栏提示去 App 里下载/更新（比 AI 选词的状态要紧）
     private var lexiconNote: String? {
         guard input.engine != nil else { return nil }
-        switch input.engineLexicon {
-        case .downloaded, .bundledFull: return nil
-        case .fallback: return "基础词库，打开 AI 拼音 App 下载完整词库"
-        case nil: return "还没有中文词库，打开 AI 拼音 App 下载"
-        }
+        return LexiconSource.keyboardStatusNote(for: input.engineLexicon)
     }
 
     private var diagnosticsLexiconLabel: String {
         switch input.engineLexicon {
-        case .downloaded: return "完整词库（已下载）"
+        case .downloaded(let url):
+            return LexiconCatalog.isOlderThanCurrent(url) ? "完整词库（旧版，待更新）" : "完整词库（已下载）"
         case .bundledFull: return "完整词库（内置）"
         case .fallback: return "基础词库"
         case nil: return "未加载"

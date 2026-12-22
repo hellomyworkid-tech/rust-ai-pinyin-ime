@@ -183,6 +183,43 @@ final class VoicePolisherChainTests: XCTestCase {
         XCTAssertEqual(resCached, "明天下午三点开会。")
     }
 
+    func testFallbackPostCleansIsolatedErProtectsRealWordsAndBlocksNumericCorruptions() async {
+        let modelURL = URL(fileURLWithPath: "/tmp/qwen2.5-0.5b-instruct-q4_k_m.gguf")
+        let loraURL = URL(fileURLWithPath: "/tmp/qwen2.5-0.5b-voice-polish-lora.gguf")
+
+        // 1) 截图二回放：LoRA 漏删实词「这个东西」被 EditGuard 拒收后，回退规则仍能稳定去掉「。呃，」
+        let rejectingLora = LocalLLMVoicePolisher(
+            resolveModel: { LocalLLMVoicePolisher.ResolvedModel(modelURL: modelURL, loraURL: loraURL) },
+            generateText: { _, _, _ in "我上网查了一下，他能。问一个。9公分。" }
+        )
+        let chain1 = FallbackVoicePolisher(
+            apple: StubPolisher(available: false, result: nil),
+            local: rejectingLora
+        )
+        let out1 = await chain1.polish("我上网查了一下这个东西他是能。问一个。呃，9公分。")
+        XCTAssertEqual(out1, "我上网查了一下这个东西他是能。问一个。9公分。")
+
+        // 2) Apple 后端若漏留「。呃，」，统一出口安全清理仍能清除且通过原始文本护栏
+        let leakyApple = StubPolisher(available: true, result: "明天开会。呃，下午三点。")
+        let chain2 = FallbackVoicePolisher(apple: leakyApple, local: StubPolisher(available: false, result: nil))
+        let out2 = await chain2.polish("明天开会。呃，下午三点。")
+        XCTAssertEqual(out2, "明天开会。下午三点。")
+
+        // 3) 保护词经完整回退链不被误删
+        let timeoutLocal = StubPolisher(available: true, result: nil)
+        let chain3 = FallbackVoicePolisher(apple: StubPolisher(available: false, result: nil), local: timeoutLocal)
+        let out3 = await chain3.polish("额度不足请充值")
+        XCTAssertEqual(out3, "额度不足请充值")
+        let out4 = await chain3.polish("呃逆持续了多久")
+        XCTAssertEqual(out4, "呃逆持续了多久")
+
+        // 4) 后端破坏小数点/负号/百分号时被外层护栏拦截，回退至安全结果
+        let badNumericApple = StubPolisher(available: true, result: "这里的距离是95公分。")
+        let chain4 = FallbackVoicePolisher(apple: badNumericApple, local: StubPolisher(available: false, result: nil))
+        let out5 = await chain4.polish("这里的距离是9.5公分。")
+        XCTAssertEqual(out5, "这里的距离是9.5公分。")
+    }
+
     private static func contentText(_ text: String) -> String {
         let excluded = CharacterSet.whitespacesAndNewlines
             .union(.punctuationCharacters)

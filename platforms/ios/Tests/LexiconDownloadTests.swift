@@ -506,4 +506,39 @@ final class LexiconDownloadTests: XCTestCase {
         network.simulatePathChange(isExpensive: false, isConnected: true)
         XCTAssertEqual(transport.starts.map(\.url), [item.downloadURL])
     }
+
+    func testKeyboardStatusNotePromptsUpdateWhenOlderFullLexiconIsInstalled() throws {
+        let current = LexiconCatalog.current
+        let olderURL = lexiconDirectory.appendingPathComponent("merged_lexicon-2026.12.05.bin")
+        let currentURL = lexiconDirectory.appendingPathComponent(current.fileName)
+        let newerURL = lexiconDirectory.appendingPathComponent("merged_lexicon-2099.1.1.bin")
+
+        XCTAssertTrue(LexiconCatalog.isOlderThanCurrent(olderURL, current: current))
+        XCTAssertFalse(LexiconCatalog.isOlderThanCurrent(currentURL, current: current))
+        XCTAssertFalse(LexiconCatalog.isOlderThanCurrent(newerURL, current: current))
+
+        // 仅装有旧版完整词库：hasOlderInstalledVersion 为 true，键盘空闲栏提示更新
+        try placeLexicon("merged_lexicon-2026.12.05.bin", bytes: 100)
+        XCTAssertTrue(LexiconCatalog.hasOlderInstalledVersion(in: lexiconDirectory, current: current))
+        XCTAssertTrue(LexiconSource.downloaded(olderURL).hasNewerVersion(current: current))
+        XCTAssertEqual(
+            LexiconSource.keyboardStatusNote(for: .downloaded(olderURL), current: current),
+            "有新版词库，打开 AI 拼音 App 更新"
+        )
+
+        // 最新完整词库装好后：不再提示更新
+        try placeLexicon(current.fileName, bytes: current.installedBytes)
+        XCTAssertFalse(LexiconCatalog.hasOlderInstalledVersion(in: lexiconDirectory, current: current))
+        XCTAssertFalse(LexiconSource.downloaded(currentURL).hasNewerVersion(current: current))
+        XCTAssertNil(LexiconSource.keyboardStatusNote(for: .downloaded(currentURL), current: current))
+        XCTAssertNil(LexiconSource.keyboardStatusNote(for: .bundledFull(currentURL), current: current))
+        XCTAssertEqual(
+            LexiconSource.keyboardStatusNote(for: .fallback(URL(fileURLWithPath: "/fallback.bin")), current: current),
+            "基础词库，打开 AI 拼音 App 下载完整词库"
+        )
+        XCTAssertEqual(
+            LexiconSource.keyboardStatusNote(for: nil, current: current),
+            "还没有中文词库，打开 AI 拼音 App 下载"
+        )
+    }
 }

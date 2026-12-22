@@ -150,4 +150,91 @@ final class VoicePolishEditGuardTests: XCTestCase {
         XCTAssertFalse(VoicePolishEditGuard.accept(source: "你好", polished: "。。。"))
         XCTAssertFalse(VoicePolishEditGuard.accept(source: "   ", polished: "你好"))
     }
+
+    func testRejectsNumericDecimalSignPercentMergeAndUnitCorruptions() {
+        XCTAssertFalse(
+            VoicePolishEditGuard.accept(
+                source: "这里的距离是9.5公分。",
+                polished: "这里的距离是95公分。"
+            )
+        )
+        XCTAssertFalse(
+            VoicePolishEditGuard.accept(
+                source: "实际误差为-3.20%。",
+                polished: "实际误差为320。"
+            )
+        )
+        XCTAssertFalse(
+            VoicePolishEditGuard.accept(
+                source: "距离大概是3。20公分。",
+                polished: "距离大概是320公分。"
+            )
+        )
+        XCTAssertFalse(
+            VoicePolishEditGuard.accept(
+                source: "这里的距离是9公分。",
+                polished: "这里的距离是9厘米。"
+            )
+        )
+        XCTAssertFalse(
+            VoicePolishEditGuard.accept(
+                source: "预计需要3-5天完成。",
+                polished: "预计需要35天完成。"
+            )
+        )
+    }
+
+    func testAcceptsNumericPreservationAndExplicitNumericSelfRepair() {
+        XCTAssertTrue(
+            VoicePolishEditGuard.accept(
+                source: "那就是中心点离墙，大概是，320。",
+                polished: "那就是中心点离墙，大概是320。"
+            )
+        )
+        XCTAssertTrue(
+            VoicePolishEditGuard.accept(
+                source: "一共买了3箱，错了，是5箱矿泉水",
+                polished: "一共买了5箱矿泉水"
+            )
+        )
+        XCTAssertTrue(
+            VoicePolishEditGuard.accept(
+                source: "距离是3.5米，不对，是4.5米",
+                polished: "距离是4.5米"
+            )
+        )
+        XCTAssertFalse(
+            VoicePolishEditGuard.accept(
+                source: "距离是3.5米，不对，是4.5米",
+                polished: "距离是45米"
+            )
+        )
+    }
+
+    func testRejectsDeletingProtectedMorphemesAndQuotedFillers() {
+        XCTAssertFalse(
+            VoicePolishEditGuard.accept(
+                source: "呃逆持续了多久",
+                polished: "逆持续了多久？"
+            )
+        )
+        XCTAssertFalse(
+            VoicePolishEditGuard.accept(
+                source: "额度不足请充值",
+                polished: "度不足请充值"
+            )
+        )
+        XCTAssertFalse(
+            VoicePolishEditGuard.accept(
+                source: "金额一共是320元",
+                polished: "金一共是320元"
+            )
+        )
+        XCTAssertFalse(
+            VoicePolishEditGuard.accept(
+                source: "他说“呃，我再想想”。",
+                polished: "他说“我再想想”。"
+            )
+        )
+    }
 }

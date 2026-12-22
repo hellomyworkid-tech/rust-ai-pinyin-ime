@@ -37,6 +37,14 @@ enum VoicePolishEditGuard {
         guard !src.isEmpty, !pol.isEmpty else {
             return false
         }
+        // 先校验阿拉伯数值、正负号、小数点、百分号、范围符及量纲单位保真，防止仅因标点/符号被忽略而放行 9.5→95、-3.20%→320、3。20→320
+        guard preservesNumericExpressions(source: source, polished: polished) else {
+            return false
+        }
+        // 保护原文引号内的引述文本不被删改（如「他说“呃，我再想想”。」）
+        guard preservesQuotedSpans(source: source, polished: polished) else {
+            return false
+        }
         if src == pol {
             return true
         }
@@ -57,6 +65,205 @@ enum VoicePolishEditGuard {
                     return false
                 }
             }
+        }
+        return true
+    }
+
+    // MARK: - Numeric Expression Fidelity (Self-Contained for Standalone CLI)
+
+    private static let numericMultiCharCJKUnits = [
+        "摄氏度",
+        "公分", "厘米", "毫米", "微米", "纳米", "千米", "公里",
+        "千克", "公斤", "毫升", "分钟", "小时",
+    ]
+    private static let numericSingleCharCJKUnits: Set<Character> = [
+        "米", "寸", "尺", "克", "斤", "两", "吨", "升", "度",
+        "元", "块", "角", "分", "万", "亿", "秒", "点",
+        "天", "周", "月", "年", "个", "只", "箱", "件", "份",
+        "次", "台", "张", "本", "条", "套", "层", "楼", "号",
+    ]
+    private static let numericASCIIUnits = [
+        "ghz", "mhz", "khz", "mm", "cm", "km", "kg", "mg", "ml", "ms", "px", "gb", "mb", "kb", "db", "hz",
+    ]
+    private static let numericTrailingSymbols: Set<Character> = ["%", "‰", "℃", "℉", "°"]
+
+    private static func preservesNumericExpressions(source: String, polished: String) -> Bool {
+        let srcTokens = extractNumericTokens(source)
+        let polTokens = extractNumericTokens(polished)
+        if srcTokens == polTokens {
+            return true
+        }
+        guard !srcTokens.isEmpty, !polTokens.isEmpty else {
+            return false
+        }
+        guard repairMarkers.contains(where: { source.contains($0) }) else {
+            return false
+        }
+        var idx = 0
+        for item in srcTokens {
+            if idx < polTokens.count && item == polTokens[idx] {
+                idx += 1
+            }
+        }
+        return idx == polTokens.count
+    }
+
+    private static func extractNumericTokens(_ text: String) -> [String] {
+        let rawChars = Array(text)
+        let n = rawChars.count
+        guard n > 0 else { return [] }
+
+        func normalizedDigit(_ ch: Character) -> Character? {
+            guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return nil }
+            let v = scalar.value
+            if (0x30...0x39).contains(v) { return ch }
+            if (0xFF10...0xFF19).contains(v), let ascii = UnicodeScalar(v - 0xFF10 + 0x30) {
+                return Character(ascii)
+            }
+            return nil
+        }
+
+        func normalizedConnector(_ ch: Character) -> Character? {
+            switch ch {
+            case ".", "．": return "."
+            case "-", "−", "–": return "-"
+            case "~", "～": return "~"
+            case ":", "：": return ":"
+            case "/", "／": return "/"
+            default: return nil
+            }
+        }
+
+        func normalizedSign(_ ch: Character) -> Character? {
+            switch ch {
+            case "+", "＋": return "+"
+            case "-", "−", "–": return "-"
+            default: return nil
+            }
+        }
+
+        func normalizedTrailingSymbol(_ ch: Character) -> Character? {
+            if ch == "％" { return "%" }
+            return numericTrailingSymbols.contains(ch) ? ch : nil
+        }
+
+        func isASCIILetter(_ ch: Character) -> Bool {
+            guard let scalar = ch.unicodeScalars.first, ch.unicodeScalars.count == 1 else { return false }
+            let v = scalar.value
+            return (0x41...0x5A).contains(v) || (0x61...0x7A).contains(v)
+        }
+
+        var tokens: [String] = []
+        var i = 0
+        while i < n {
+            var token = ""
+            var startIdx = i
+
+            if let sign = normalizedSign(rawChars[i]),
+               i + 1 < n,
+               normalizedDigit(rawChars[i + 1]) != nil {
+                let prevIsAlnum = i > 0 && (normalizedDigit(rawChars[i - 1]) != nil || isASCIILetter(rawChars[i - 1]))
+                if !prevIsAlnum {
+                    token.append(sign)
+                    startIdx = i + 1
+                }
+            }
+
+            guard startIdx < n, normalizedDigit(rawChars[startIdx]) != nil else {
+                i += 1
+                continue
+            }
+
+            var j = startIdx
+            while j < n {
+                if let d = normalizedDigit(rawChars[j]) {
+                    token.append(d)
+                    j += 1
+                } else if let conn = normalizedConnector(rawChars[j]),
+                          j + 1 < n,
+                          normalizedDigit(rawChars[j + 1]) != nil {
+                    token.append(conn)
+                    j += 1
+                } else {
+                    break
+                }
+            }
+
+            if j < n, let sym = normalizedTrailingSymbol(rawChars[j]) {
+                token.append(sym)
+                j += 1
+            } else {
+                let unitStart = (j < n && rawChars[j] == " ") ? j + 1 : j
+                if unitStart < n {
+                    var matchedUnit: String?
+                    for u in numericMultiCharCJKUnits {
+                        let uChars = Array(u)
+                        if unitStart + uChars.count <= n && Array(rawChars[unitStart..<(unitStart + uChars.count)]) == uChars {
+                            matchedUnit = u
+                            j = unitStart + uChars.count
+                            break
+                        }
+                    }
+                    if matchedUnit == nil && numericSingleCharCJKUnits.contains(rawChars[unitStart]) {
+                        matchedUnit = String(rawChars[unitStart])
+                        j = unitStart + 1
+                    }
+                    if matchedUnit == nil {
+                        for u in numericASCIIUnits {
+                            let uLen = u.count
+                            if unitStart + uLen <= n {
+                                let slice = String(rawChars[unitStart..<(unitStart + uLen)]).lowercased()
+                                let nextIsLetter = (unitStart + uLen < n) && isASCIILetter(rawChars[unitStart + uLen])
+                                if slice == u && !nextIsLetter {
+                                    matchedUnit = u
+                                    j = unitStart + uLen
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    if let matchedUnit {
+                        token.append(matchedUnit)
+                    }
+                }
+            }
+
+            tokens.append(token)
+            i = j
+        }
+        return tokens
+    }
+
+    private static let preservedEFollowers: Set<UnicodeScalar> = Set("度外头定满角手济尔骨娘".unicodeScalars)
+    private static let preservedEPreceders: Set<UnicodeScalar> = Set("金余配定超总名全差份限高巨数税满足缺大小净票面银发".unicodeScalars)
+
+    private static func preservesQuotedSpans(source: String, polished: String) -> Bool {
+        let pairs: [(open: Character, close: Character)] = [
+            ("“", "”"),
+            ("「", "」"),
+            ("『", "』"),
+            ("\"", "\""),
+        ]
+        var idx = source.startIndex
+        while idx < source.endIndex {
+            let ch = source[idx]
+            if let pair = pairs.first(where: { $0.open == ch }) {
+                let innerStart = source.index(after: idx)
+                if innerStart < source.endIndex,
+                   let closeIdx = source[innerStart...].firstIndex(of: pair.close) {
+                    let afterClose = source.index(after: closeIdx)
+                    let coversWholeSource = (idx == source.startIndex && afterClose == source.endIndex)
+                    if !coversWholeSource {
+                        let inner = String(source[innerStart..<closeIdx])
+                        if !inner.isEmpty && !polished.contains(inner) {
+                            return false
+                        }
+                    }
+                    idx = afterClose
+                    continue
+                }
+            }
+            idx = source.index(after: idx)
         }
         return true
     }
@@ -242,7 +449,19 @@ enum VoicePolishEditGuard {
             }
         }
 
-        // (b) 最长优先反复剥离口头禅 -> 剥完为空则放行
+        // (b) 最长优先反复剥离口头禅 -> 剥完为空则放行（先保护「呃逆」「额度」「额外」「金额」等实词语素）
+        let prevScalar = srcStart > 0 ? src[srcStart - 1] : nil
+        let nextScalar = srcEnd < src.count ? src[srcEnd] : nil
+        if r.hasSuffix("呃"), nextScalar == "逆" {
+            return false
+        }
+        if r.hasSuffix("额"), let next = nextScalar, preservedEFollowers.contains(next) {
+            return false
+        }
+        if r.hasPrefix("额"), let prev = prevScalar, preservedEPreceders.contains(prev) {
+            return false
+        }
+
         var remaining = r
         while !remaining.isEmpty {
             var matched = false

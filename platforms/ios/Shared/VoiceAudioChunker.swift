@@ -6,10 +6,71 @@ import Foundation
 /// 1. **内存安全（177 MiB 红线）**：单段严格不超过 `maxChunkSamples`（5.5 秒），将 SenseVoice
 ///    前向激活峰值稳控在约 75–85 MiB（含键盘常驻约 110 MiB ≪ 177 MiB）；
 /// 2. **短句零截断**：5.5 秒以内的常见口语不经过 Silero VAD 硬切，避免丢失开头 200–300 ms 字头；
-/// 3. **停顿自然出字**：连续说话中停顿 ≥ 0.48 秒时在静音中点切分，保留两侧约 240 ms 保护边距；
-/// 4. **长语音能量谷底切分**：一口气说满 5.5 秒无明显停顿时，在末尾 1.5 秒内寻找最安静的 100 ms 谷底切开；
-/// 5. **静音过滤**：纯静音片段不送入推理，防止模型输出孤立标点幻觉（如 `。`）。
+/// 3. **停顿自然出字**：连续说话中停顿 ≥ 0.72 秒时在静音中点切分，保留两侧约 360 ms 保护边距，
+///    同时记录切分原因、停顿时长与谷底置信度，供转写拼接阶段区分思考停顿与真实句界；
+/// 4. **长语音多频带谷底切分**：一口气说满 5.5 秒无明显停顿时，结合宽带与 200–2000 Hz 语音频带
+///    在末尾 1.5 秒内寻找持续低能量谷底切开；
+/// 5. **静音与环境噪声过滤**：结合语音频带基频周期性与非人声滑动低分位底噪估计，阻挡纯白噪/风声/发动机底噪，
+///    同时完整保留未开 AGC 时的轻声与极弱手持人声。
 struct VoiceAudioChunker {
+    enum SplitReason: String, Equatable {
+        case pauseSplit
+        case hardCapSplit
+        case pauseFlush
+        case finish
+
+        var shortCode: String {
+            switch self {
+            case .pauseSplit: return "P"
+            case .hardCapSplit: return "C"
+            case .pauseFlush: return "M"
+            case .finish: return "F"
+            }
+        }
+    }
+
+    struct EmittedSegment: Equatable {
+        let samples: [Int16]
+        let reason: SplitReason
+        /// 触发自然停顿切分时的检测静音总时长（毫秒；非停顿切分为 0）
+        let pauseDurationMs: Int
+        /// 本段尾端保留的静音时长（毫秒；用于与下段前导静音相加估算真实段间停顿）
+        let trailingSilenceMs: Int
+        /// 本段开头之前累积的静音时长（毫秒，含期间裁剪的纯静音）
+        let leadingSilenceMs: Int
+        /// 硬切谷底置信度（0...1；停顿切分为 1.0，手动/结束为 0）
+        let valleyConfidence: Float
+    }
+
+    struct CommittedSegment: Equatable {
+        let text: String
+        let reason: SplitReason
+        let pauseDurationMs: Int
+        let trailingSilenceMs: Int
+        let leadingSilenceMs: Int
+        let valleyConfidence: Float
+        /// 在本段与上一段有效文本之间是否发生过被拒绝/空返回/推理失败的片段
+        let hadInterveningGap: Bool
+
+        init(
+            text: String,
+            reason: SplitReason,
+            pauseDurationMs: Int = 0,
+            trailingSilenceMs: Int = 0,
+            leadingSilenceMs: Int = 0,
+            valleyConfidence: Float = 0,
+            hadInterveningGap: Bool = false
+        ) {
+            self.text = text
+            self.reason = reason
+            self.pauseDurationMs = pauseDurationMs
+            self.trailingSilenceMs = trailingSilenceMs
+            self.leadingSilenceMs = leadingSilenceMs
+            self.valleyConfidence = valleyConfidence
+            self.hadInterveningGap = hadInterveningGap
+        }
+    }
+
     /// 纯数值诊断快照（绝不包含任何音频采样或转写文字），供定位空结果与真机排查使用。
     struct Diagnostics: Equatable {
         var totalAppendedSamples: Int = 0
@@ -29,8 +90,8 @@ struct VoiceAudioChunker {
     static let maxChunkSamples = Int(5.5 * Double(sampleRate))
     /// 允许触发「停顿出字」的最小累计时长：1.8 秒
     static let minPauseSplitSamples = Int(1.8 * Double(sampleRate))
-    /// 判定自然停顿所需的连续低能量时长：0.48 秒
-    static let pauseSilenceSamples = Int(0.48 * Double(sampleRate))
+    /// 判定自然停顿所需的连续低能量时长：0.72 秒（兼顾短暂思考停顿不误切与预览及时性）
+    static let pauseSilenceSamples = Int(0.72 * Double(sampleRate))
     /// 触及硬上限时，回溯寻找最安静谷底的窗口宽度：1.5 秒
     static let valleySearchWindowSamples = Int(1.5 * Double(sampleRate))
     /// 能量窗口长度：100 ms
@@ -46,21 +107,25 @@ struct VoiceAudioChunker {
     static let speechRMSThreshold: Float = 0.00045
     /// 语音频带（200–2000 Hz）有声帧判定阈值与连续时长约束：
     /// - 过滤宽带白噪（lag-1 自相关 r1 ≈ 0，无法形成有声帧）
+    /// - 过滤非周期宽带风声/发动机底噪（语音频带 75–500 Hz 基频周期性相关性 < 0.42）
     /// - 过滤单点/触屏瞬态脉冲（波峰因数高且无法跨越 ≥ 4 个连续 20 ms 步长即 100 ms）
     static let minVoicedBandRMS: Float = 0.00028
     static let minVoicedAutocorr: Float = 0.25
+    static let minVoicedPitchCorr: Float = 0.42
     static let maxVoicedCrestFactor: Float = 12.0
     static let minConsecutiveVoicedHops = 4
 
-    /// 自适应语音频带底噪初始值与合法区间（仅在连续 ≥ 1.0 s 平稳时抬升，避免吞掉轻声人声）
+    /// 自适应语音频带底噪初始值与合法区间：
+    /// 仅基于非人声帧的滑动低分位（P20）上调，避免在波动街头底噪下卡死于 0.0020，也绝不被真实人声抬高。
     private static let initialSpeechBandFloorRMS: Float = 0.00012
     private static let minSpeechBandFloorRMS: Float = 0.00005
-    private static let maxSpeechBandFloorRMS: Float = 0.0020
+    private static let maxSpeechBandFloorRMS: Float = 0.0150
     /// 40 ms 分析窗与 20 ms 步长
     private static let analysisFrameSamples = 640
     private static let analysisHopSamples = 320
-    /// 平稳环境噪声自适应收敛所需的最少连续平稳帧数（25 × 40 ms = 1.0 s）
-    private static let stationaryFramesForFloorRise = 25
+    /// 滑动非人声底噪窗口容量（25 × 40 ms = 1.0 s）及开始上调所需最少非人声帧数（18 帧 ≈ 0.72 s）
+    private static let noiseFloorWindowCapacity = 25
+    private static let minNonVoicedFramesForFloorRise = 18
     /// 已建立说话人音量后，过滤句末残留环境底噪/呼吸声的相对比例与上限（-24 dB，最高 0.0030）
     private static let sessionRelativeFloorRatio: Float = 0.06
     private static let sessionRelativeFloorCap: Float = 0.0030
@@ -69,9 +134,9 @@ struct VoiceAudioChunker {
     /// 跨 `append` 累积不足 640 点的尾数，确保底噪估计与分块大小完全无关
     private var analysisRemainder: [Int16] = []
     private var speechBandFloorRMS: Float = VoiceAudioChunker.initialSpeechBandFloorRMS
-    private var stationaryFrameCount: Int = 0
-    private var stationaryMinBP: Float = .greatestFiniteMagnitude
-    private var stationaryMaxBP: Float = 0
+    private var recentNonVoicedBP: [Float] = []
+    /// 距上一次送出有效片段期间被裁剪掉的纯静音采样数，用于准确累计段间总停顿时长
+    private var trimmedSilenceSamplesSinceLastEmit: Int = 0
     /// 本会话已确认发出的最强语音频带能量，用于拦截正常音量说话后拖尾的极低环境音（如误吐 `The.`）
     private var sessionSpeechBPRMS: Float = 0
     /// 底噪分析通道的连续 200–2000 Hz IIR 滤波状态
@@ -79,30 +144,37 @@ struct VoiceAudioChunker {
     private var nfPrevX: Float = 0
     private var nfLP1: Float = 0
     private var nfLP2: Float = 0
+    private var nfFrameBP: [Float] = [Float](repeating: 0, count: VoiceAudioChunker.analysisFrameSamples)
     private(set) var diagnostics = Diagnostics()
 
     init() {
         pending.reserveCapacity(Self.maxChunkSamples + 4096)
         analysisRemainder.reserveCapacity(Self.analysisFrameSamples * 2)
+        recentNonVoicedBP.reserveCapacity(Self.noiseFloorWindowCapacity)
     }
 
     var bufferedSampleCount: Int { pending.count }
     var estimatedNoiseFloorRMS: Float { speechBandFloorRMS }
 
-    /// 追加一段 16 kHz 单声道 Int16 PCM 采样，返回所有已就绪可立即送入 SenseVoice 推理的分段。
+    /// 追加一段 16 kHz 单声道 Int16 PCM 采样，返回所有已就绪可立即送入 SenseVoice 推理的分段（兼容旧接口）。
     mutating func append(_ samples: [Int16]) -> [[Int16]] {
+        appendSegments(samples).map(\.samples)
+    }
+
+    /// 追加一段 16 kHz 单声道 Int16 PCM 采样，返回带切分原因与停顿元数据的已就绪分段。
+    mutating func appendSegments(_ samples: [Int16]) -> [EmittedSegment] {
         guard !samples.isEmpty else { return [] }
         diagnostics.totalAppendedSamples += samples.count
         updateNoiseFloor(with: samples)
         pending.append(contentsOf: samples)
 
-        var ready: [[Int16]] = []
+        var ready: [EmittedSegment] = []
 
         // 1) 硬上限循环保护：无论一次塞入多少采样，每段都不会超过 maxChunkSamples
         while pending.count >= Self.maxChunkSamples {
-            let cut = findLowestEnergyCut(in: pending, limit: Self.maxChunkSamples)
-            let segment = Array(pending[0..<cut])
-            pending.removeFirst(cut)
+            let valley = findBestValleyCut(in: pending, limit: Self.maxChunkSamples)
+            let segment = Array(pending[0..<valley.cut])
+            pending.removeFirst(valley.cut)
             let eval = Self.analyzeSpeech(
                 segment,
                 speechBandFloor: speechBandFloorRMS,
@@ -110,15 +182,24 @@ struct VoiceAudioChunker {
             )
             recordEvaluation(eval)
             if eval.isSpeech {
+                let leadMs = consumeLeadingSilenceMs(for: segment, peakVoicedBP: eval.peakVoicedBPRMS)
                 sessionSpeechBPRMS = max(sessionSpeechBPRMS, eval.peakVoicedBPRMS)
                 diagnostics.hardCapSplitCount += 1
-                ready.append(segment)
+                ready.append(EmittedSegment(
+                    samples: segment,
+                    reason: .hardCapSplit,
+                    pauseDurationMs: 0,
+                    trailingSilenceMs: 0,
+                    leadingSilenceMs: leadMs,
+                    valleyConfidence: valley.confidence
+                ))
             } else {
+                trimmedSilenceSamplesSinceLastEmit += segment.count
                 diagnostics.rejectedSegmentCount += 1
             }
         }
 
-        // 2) 自然停顿切分：累计 >= 1.8 秒且末尾持续低于动态静音阈值 >= 0.48 秒时在静音中点切分
+        // 2) 自然停顿切分：累计 >= 1.8 秒且末尾持续低于动态静音阈值 >= 0.72 秒时在静音中点切分
         if pending.count >= Self.minPauseSplitSamples {
             let cut = pending.count - (Self.pauseSilenceSamples / 2)
             let prefixEnd = pending.count - Self.pauseSilenceSamples
@@ -146,17 +227,38 @@ struct VoiceAudioChunker {
                             length: Self.pauseSilenceSamples,
                             thresholdBP: dynamicSilenceLimit
                         ) {
+                            let trailingSilenceSamples = Self.measureTrailingSilenceSamples(
+                                pending,
+                                minimumSamples: Self.pauseSilenceSamples,
+                                thresholdBP: dynamicSilenceLimit
+                            )
+                            let keptInPrevSamples = max(
+                                Self.pauseSilenceSamples / 2,
+                                trailingSilenceSamples - (Self.pauseSilenceSamples / 2)
+                            )
+                            let pauseMs = Self.samplesToMs(trailingSilenceSamples)
+                            let tailKeptMs = Self.samplesToMs(keptInPrevSamples)
                             let prefix = Array(pending[0..<cut])
+                            let leadMs = consumeLeadingSilenceMs(for: prefix, peakVoicedBP: eval.peakVoicedBPRMS)
                             sessionSpeechBPRMS = max(sessionSpeechBPRMS, eval.peakVoicedBPRMS)
                             diagnostics.pauseSplitCount += 1
-                            ready.append(prefix)
+                            ready.append(EmittedSegment(
+                                samples: prefix,
+                                reason: .pauseSplit,
+                                pauseDurationMs: pauseMs,
+                                trailingSilenceMs: tailKeptMs,
+                                leadingSilenceMs: leadMs,
+                                valleyConfidence: 1.0
+                            ))
                             pending.removeFirst(cut)
                         }
                     }
                 } else if pending.count >= Int(2.4 * Double(Self.sampleRate)) {
                     // 长时间无有效人声（纯静音或平稳底噪）：仅裁剪最旧头部，保留 0.6 秒前导缓冲以防丢字头
                     let keep = min(pending.count, Int(0.6 * Double(Self.sampleRate)))
-                    pending.removeFirst(pending.count - keep)
+                    let removed = pending.count - keep
+                    pending.removeFirst(removed)
+                    trimmedSilenceSamplesSinceLastEmit += removed
                     diagnostics.silentTrimCount += 1
                 }
             }
@@ -165,22 +267,32 @@ struct VoiceAudioChunker {
         return ready
     }
 
-    /// 暂停录音时主动冲刷当前已录到的有效人声，让用户在暂停状态下即可提前看到转写预览。
+    /// 暂停录音时主动冲刷当前已录到的有效人声，让用户在暂停状态下即可提前看到转写预览（兼容旧接口）。
     mutating func flushForPause() -> [Int16]? {
-        guard let segment = drainRemaining(isPauseFlush: true) else { return nil }
-        return segment
+        flushSegmentForPause()?.samples
     }
 
-    /// 结束收音并冲刷剩余缓冲区。若尾段长度足够且包含真实人声则返回，否则返回 nil。
+    /// 暂停录音时主动冲刷当前已录到的有效人声（带元数据）。
+    mutating func flushSegmentForPause() -> EmittedSegment? {
+        drainRemaining(isPauseFlush: true)
+    }
+
+    /// 结束收音并冲刷剩余缓冲区。若尾段长度足够且包含真实人声则返回，否则返回 nil（兼容旧接口）。
     mutating func finish() -> [Int16]? {
+        finishSegment()?.samples
+    }
+
+    /// 结束收音并冲刷剩余缓冲区（带元数据）。
+    mutating func finishSegment() -> EmittedSegment? {
         drainRemaining(isPauseFlush: false)
     }
 
-    private mutating func drainRemaining(isPauseFlush: Bool) -> [Int16]? {
+    private mutating func drainRemaining(isPauseFlush: Bool) -> EmittedSegment? {
         guard !pending.isEmpty else { return nil }
         let remaining = pending
         pending.removeAll(keepingCapacity: false)
         guard remaining.count >= Self.minFinalSamples else {
+            trimmedSilenceSamplesSinceLastEmit += remaining.count
             diagnostics.rejectedSegmentCount += 1
             return nil
         }
@@ -191,16 +303,25 @@ struct VoiceAudioChunker {
         )
         recordEvaluation(eval)
         guard eval.isSpeech else {
+            trimmedSilenceSamplesSinceLastEmit += remaining.count
             diagnostics.rejectedSegmentCount += 1
             return nil
         }
+        let leadMs = consumeLeadingSilenceMs(for: remaining, peakVoicedBP: eval.peakVoicedBPRMS)
         sessionSpeechBPRMS = max(sessionSpeechBPRMS, eval.peakVoicedBPRMS)
         if isPauseFlush {
             diagnostics.pauseFlushCount += 1
         } else {
             diagnostics.finishEmitCount += 1
         }
-        return remaining
+        return EmittedSegment(
+            samples: remaining,
+            reason: isPauseFlush ? .pauseFlush : .finish,
+            pauseDurationMs: 0,
+            trailingSilenceMs: 0,
+            leadingSilenceMs: leadMs,
+            valleyConfidence: 0
+        )
     }
 
     /// 丢弃所有缓冲采样并重置自适应底噪与会话状态。
@@ -208,15 +329,29 @@ struct VoiceAudioChunker {
         pending.removeAll(keepingCapacity: false)
         analysisRemainder.removeAll(keepingCapacity: false)
         speechBandFloorRMS = Self.initialSpeechBandFloorRMS
-        stationaryFrameCount = 0
-        stationaryMinBP = .greatestFiniteMagnitude
-        stationaryMaxBP = 0
+        recentNonVoicedBP.removeAll(keepingCapacity: true)
+        trimmedSilenceSamplesSinceLastEmit = 0
         sessionSpeechBPRMS = 0
         nfHP = 0
         nfPrevX = 0
         nfLP1 = 0
         nfLP2 = 0
         diagnostics = Diagnostics()
+    }
+
+    private mutating func consumeLeadingSilenceMs(for segment: [Int16], peakVoicedBP: Float) -> Int {
+        let thresholdBP = min(
+            max(peakVoicedBP * 0.25, Self.minVoicedBandRMS),
+            max(speechBandFloorRMS * 1.65, Self.silenceRMSThreshold)
+        )
+        let leadSamples = Self.measureLeadingSilenceSamples(segment, thresholdBP: thresholdBP)
+        let totalMs = Self.samplesToMs(leadSamples + trimmedSilenceSamplesSinceLastEmit)
+        trimmedSilenceSamplesSinceLastEmit = 0
+        return totalMs
+    }
+
+    private static func samplesToMs(_ samples: Int) -> Int {
+        max(0, Int((Double(samples) * 1000.0 / Double(sampleRate)).rounded()))
     }
 
     private mutating func recordEvaluation(_ eval: SpeechEvaluation) {
@@ -242,7 +377,8 @@ struct VoiceAudioChunker {
         }
     }
 
-    /// 拼接多段 SenseVoice 转写结果：相邻两段均为英文/数字边界时补一个空格，中文边界直接拼接。
+    /// 拼接多段 SenseVoice 转写结果（无边界元数据的简单接口）：
+    /// 相邻两段均为英文/数字边界时补一个空格，中文边界直接拼接。
     static func joinSegments(_ segments: [String]) -> String {
         var result = ""
         for raw in segments {
@@ -258,6 +394,170 @@ struct VoiceAudioChunker {
             result.append(piece)
         }
         return result
+    }
+
+    /// 明确未完的近似/数值引导短语后缀：后接数值或非新起句成分时可直接消去段间假句号（如「大概是。」+「320。」→「大概是320。」）。
+    /// 不对泛化高频尾字（如「是」「能」「的」「一个」）一刀切去句号，避免误合「我只要一个。明天送到。」。
+    private static let directJoinIntroducerSuffixes = [
+        "差不多是", "差不多有",
+        "大概是", "大约是", "应该是", "也就是", "指的是", "约等于", "一共是", "总共是", "分别是",
+        "大概有", "大约有", "等于",
+    ]
+    private static let newClauseStarterPrefixes = [
+        "我们", "你们", "他们", "但是", "不过", "然后", "所以", "而且", "因为", "如果",
+        "明天", "今天", "昨天", "另外", "还有",
+        "我", "你", "他", "她", "它",
+    ]
+    private static let pauseBoundarySoftenThresholdMs = 1_350
+    private static let introducerDirectJoinMaxPauseMs = 2_000
+
+    /// 基于切分原因、停顿时长、谷底置信度与间隔标志的结构化转写拼接：
+    /// - 保留问号/叹号、最后一段末尾标点、用户手动暂停（`.pauseFlush`）及有中间空/失败段（`hadInterveningGap`）的边界；
+    /// - 绝不在数字与数字之间去掉分隔标点（防止 `3。` + `20` 粘成 `320`）；
+    /// - 后段以孤立「呃，」开头时保留逗号锚点（不删为空串），保证后续整理规则稳定识别且关闭整理时不丢失原词；
+    /// - 对思考停顿造成的段间假句号：先按未完数值引导词做直接接续，其余中等停顿弱化为逗号；长停顿保留句号。
+    static func joinCommittedSegments(_ segments: [CommittedSegment], isFinal: Bool = true) -> String {
+        _ = isFinal
+        var result = ""
+        var prevSeg: CommittedSegment?
+        var gapBeforeNext = false
+
+        for seg in segments {
+            let piece = seg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard isMeaningfulTranscript(piece) else {
+                if prevSeg != nil {
+                    gapBeforeNext = true
+                }
+                continue
+            }
+
+            guard let prev = prevSeg else {
+                result = piece
+                prevSeg = seg
+                gapBeforeNext = false
+                continue
+            }
+
+            let hasGap = seg.hadInterveningGap || gapBeforeNext
+            gapBeforeNext = false
+
+            if !hasGap, result.hasSuffix("。") {
+                let prevBody = String(result.dropLast())
+                let isDigitBoundary = endsWithASCIIDigit(prevBody) && startsWithASCIIDigit(piece)
+                let nextStartsWithEr = startsWithIsolatedEr(piece)
+
+                switch prev.reason {
+                case .pauseFlush, .finish:
+                    break
+                case .pauseSplit:
+                    let totalPauseMs = effectivePauseMs(prev: prev, next: seg)
+                    if !isDigitBoundary,
+                       !nextStartsWithEr,
+                       totalPauseMs <= introducerDirectJoinMaxPauseMs,
+                       shouldDirectJoinIncompleteIntroducer(prevBody: prevBody, nextPiece: piece) {
+                        result = prevBody
+                    } else if totalPauseMs < pauseBoundarySoftenThresholdMs {
+                        result = prevBody + "，"
+                    }
+                case .hardCapSplit:
+                    if !isDigitBoundary, !nextStartsWithEr {
+                        if shouldDirectJoinIncompleteIntroducer(prevBody: prevBody, nextPiece: piece) {
+                            result = prevBody
+                        } else if prev.valleyConfidence < 0.35,
+                                  endsWithHan(prevBody),
+                                  startsWithHan(piece) {
+                            // 连续说话无明显低能量谷底的硬上限切分：去除窗口边缘合成句号
+                            result = prevBody
+                        } else {
+                            // 存在谷底或边界不确定时弱化为逗号，不盲删句号
+                            result = prevBody + "，"
+                        }
+                    } else {
+                        result = prevBody + "，"
+                    }
+                }
+            }
+
+            if !result.isEmpty,
+               let last = result.unicodeScalars.last,
+               let first = piece.unicodeScalars.first,
+               isASCIIAlnum(last),
+               isASCIIAlnum(first) {
+                result.append(" ")
+            }
+            result.append(piece)
+            prevSeg = seg
+        }
+
+        return result
+    }
+
+    private static func effectivePauseMs(prev: CommittedSegment, next: CommittedSegment) -> Int {
+        if prev.trailingSilenceMs > 0 || next.leadingSilenceMs > 0 {
+            return max(prev.pauseDurationMs, prev.trailingSilenceMs + next.leadingSilenceMs)
+        }
+        return prev.pauseDurationMs
+    }
+
+    private static func shouldDirectJoinIncompleteIntroducer(prevBody: String, nextPiece: String) -> Bool {
+        guard directJoinIntroducerSuffixes.contains(where: { prevBody.hasSuffix($0) }) else {
+            return false
+        }
+        guard let first = nextPiece.first else { return false }
+        let boundaryPunct: Set<Character> = ["，", ",", "、", "。", ".", "？", "?", "！", "!", "；", ";", "：", ":"]
+        if boundaryPunct.contains(first) || first == "呃" || first == "嗯" || first == "额" {
+            return false
+        }
+        if newClauseStarterPrefixes.contains(where: { nextPiece.hasPrefix($0) }) {
+            return false
+        }
+        return true
+    }
+
+    private static func startsWithIsolatedEr(_ piece: String) -> Bool {
+        guard piece.hasPrefix("呃") else { return false }
+        var rest = piece.dropFirst()
+        while rest.first == "呃" {
+            rest = rest.dropFirst()
+        }
+        guard let next = rest.first else { return false }
+        return next == "，" || next == "," || next == "、" || next == "。" || next == "." || next == "…" || next == " "
+    }
+
+    private static func endsWithASCIIDigit(_ text: String) -> Bool {
+        guard let last = text.unicodeScalars.last else { return false }
+        return (0x30...0x39).contains(last.value) || (0xFF10...0xFF19).contains(last.value)
+    }
+
+    private static func startsWithASCIIDigit(_ text: String) -> Bool {
+        guard let first = text.unicodeScalars.first else { return false }
+        return (0x30...0x39).contains(first.value) || (0xFF10...0xFF19).contains(first.value)
+    }
+
+    private static func endsWithHan(_ text: String) -> Bool {
+        guard let last = text.unicodeScalars.last else { return false }
+        let v = last.value
+        return (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v)
+    }
+
+    private static func startsWithHan(_ text: String) -> Bool {
+        guard let first = text.unicodeScalars.first else { return false }
+        let v = first.value
+        return (0x4E00...0x9FFF).contains(v) || (0x3400...0x4DBF).contains(v)
+    }
+
+    /// 返回段末标点类别单字符编码（不含原文，仅供诊断日志定位假句界来源）。
+    static func trailingPunctuationCode(_ text: String) -> String {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let last = trimmed.last else { return "n" }
+        switch last {
+        case "。", ".": return "p"
+        case "，", ",", "、": return "c"
+        case "？", "?": return "q"
+        case "！", "!": return "e"
+        case "；", ";": return "s"
+        default: return "n"
+        }
     }
 
     // MARK: - 语音频带能量、有声连续性与自适应底噪
@@ -346,12 +646,12 @@ struct VoiceAudioChunker {
             let r1 = sumSq > 1e-12 ? Float(sumX1 / sumSq) : 0
             let crest = rawRMS > 1e-7 ? (framePeakNorm / rawRMS) : 0
 
-            // 明显高于底噪上限的真实语音直接通过能量检查（仍需满足句尾相对底线与有声连续性，阻挡强脉冲与白噪）
-            let passesEnergy = (bpRMS >= 0.0035 && bpRMS >= sessionFloor) || (bpRMS >= requiredBP)
+            let passesEnergy = bpRMS >= requiredBP
             if passesEnergy
                 && rawRMS >= speechRMSThreshold
                 && r1 >= minVoicedAutocorr
-                && crest <= maxVoicedCrestFactor {
+                && crest <= maxVoicedCrestFactor
+                && Self.pitchPeriodicity(bp, offset: pos, frameLength: win) >= minVoicedPitchCorr {
                 run += 1
                 if run > bestRun { bestRun = run }
                 if bpRMS > peakVoicedBP { peakVoicedBP = bpRMS }
@@ -370,60 +670,176 @@ struct VoiceAudioChunker {
         )
     }
 
+    /// 估算 40 ms 语音频带帧内 75–500 Hz（lag 32...208）的归一化自相关基频峰值：
+    /// 真实语音元音与测试正弦波均 ≥ 0.45–1.00，而宽带白噪/风声/车流发动机非周期底噪通常 ≤ 0.20–0.38。
+    private static func pitchPeriodicity(_ bp: [Float], offset: Int, frameLength: Int) -> Float {
+        let corrLen = min(320, frameLength - 208)
+        guard corrLen >= 160, offset + corrLen + 208 <= bp.count else { return 0 }
+        var e0: Double = 0
+        for i in 0..<corrLen {
+            let v = Double(bp[offset + i])
+            e0 += v * v
+        }
+        guard e0 > 1e-12 else { return 0 }
+
+        var best: Double = 0
+        var lag = 32
+        while lag <= 208 {
+            var dot: Double = 0
+            var e1: Double = 0
+            let shifted = offset + lag
+            for i in 0..<corrLen {
+                let a = Double(bp[offset + i])
+                let b = Double(bp[shifted + i])
+                dot += a * b
+                e1 += b * b
+            }
+            let denom = sqrt(e0 * e1)
+            if denom > 1e-12 {
+                let c = dot / denom
+                if c > best {
+                    best = c
+                    if best >= 0.70 {
+                        return Float(best)
+                    }
+                }
+            }
+            lag += 4
+        }
+        return Float(best)
+    }
+
     private mutating func updateNoiseFloor(with samples: [Int16]) {
         let frame = Self.analysisFrameSamples
         analysisRemainder.append(contentsOf: samples)
         var offset = 0
         while offset + frame <= analysisRemainder.count {
             var sumSqBP: Double = 0
-            for i in offset..<(offset + frame) {
-                let x = Float(analysisRemainder[i]) / 32768.0
+            for i in 0..<frame {
+                let x = Float(analysisRemainder[offset + i]) / 32768.0
                 nfHP = 0.925 * (nfHP + x - nfPrevX)
                 nfPrevX = x
                 nfLP1 += 0.45 * (nfHP - nfLP1)
                 nfLP2 += 0.45 * (nfLP1 - nfLP2)
+                nfFrameBP[i] = nfLP2
                 let b = Double(nfLP2)
                 sumSqBP += b * b
             }
             let e = Float(sqrt(sumSqBP / Double(frame)))
             offset += frame
 
-            // 发现更安静帧：快速下调底噪估计（排除纯 0 数字断帧）
+            // 环境突降（更安静帧）：快速下调底噪估计，并在能量骤降时重置历史高噪声滑窗
             if e >= Self.minSpeechBandFloorRMS && e < speechBandFloorRMS {
+                if e < speechBandFloorRMS * 0.50 {
+                    recentNonVoicedBP.removeAll(keepingCapacity: true)
+                }
                 speechBandFloorRMS = max(Self.minSpeechBandFloorRMS, speechBandFloorRMS * 0.72 + e * 0.28)
-                stationaryFrameCount = 0
-                stationaryMinBP = .greatestFiniteMagnitude
-                stationaryMaxBP = 0
                 continue
             }
 
-            // 仅在连续 >= 1.0 s 语音频带能量高度平稳（起伏 < 1.35 倍）且低于 maxSpeechBandFloorRMS 时抬升底噪
+            // 疑似真实人声帧（具有明显 75–500 Hz 周期性）：冻结底噪上调，绝不让说话声抬高底噪
+            if e >= Self.minVoicedBandRMS {
+                let pitch = Self.pitchPeriodicity(nfFrameBP, offset: 0, frameLength: frame)
+                if pitch >= Self.minVoicedPitchCorr {
+                    continue
+                }
+            }
+
+            // 非人声背景帧：滑动窗口取 20% 低分位平滑收敛（适配波动风声/车流，上限 0.015）
             if e > 0 && e <= Self.maxSpeechBandFloorRMS {
-                let nextMin = min(stationaryMinBP, e)
-                let nextMax = max(stationaryMaxBP, e)
-                if stationaryFrameCount == 0 || (nextMin > 0 && nextMax <= nextMin * 1.35) {
-                    stationaryFrameCount += 1
-                    stationaryMinBP = nextMin
-                    stationaryMaxBP = nextMax
-                    if stationaryFrameCount >= Self.stationaryFramesForFloorRise {
-                        let target = min(Self.maxSpeechBandFloorRMS, (stationaryMinBP + stationaryMaxBP) * 0.5)
+                if recentNonVoicedBP.count >= Self.noiseFloorWindowCapacity {
+                    recentNonVoicedBP.removeFirst()
+                }
+                recentNonVoicedBP.append(e)
+                if recentNonVoicedBP.count >= Self.minNonVoicedFramesForFloorRise {
+                    let sorted = recentNonVoicedBP.sorted()
+                    let p20Idx = max(0, min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.20)))
+                    let target = min(Self.maxSpeechBandFloorRMS, sorted[p20Idx])
+                    if target > speechBandFloorRMS {
                         speechBandFloorRMS = min(Self.maxSpeechBandFloorRMS, speechBandFloorRMS * 0.75 + target * 0.25)
                     }
-                } else {
-                    stationaryFrameCount = 1
-                    stationaryMinBP = e
-                    stationaryMaxBP = e
                 }
-            } else {
-                stationaryFrameCount = 0
-                stationaryMinBP = .greatestFiniteMagnitude
-                stationaryMaxBP = 0
             }
         }
         if offset > 0 {
             analysisRemainder.removeFirst(offset)
         }
         diagnostics.estimatedSpeechBandFloorRMS = speechBandFloorRMS
+    }
+
+    private static func measureLeadingSilenceSamples(_ samples: [Int16], thresholdBP: Float) -> Int {
+        let subFrame = analysisFrameSamples
+        guard samples.count >= subFrame else { return 0 }
+        var hp: Float = 0
+        var prevX: Float = 0
+        var lp1: Float = 0
+        var lp2: Float = 0
+        var offset = 0
+        while offset + subFrame <= samples.count {
+            var sumSqBP: Double = 0
+            for i in offset..<(offset + subFrame) {
+                let x = Float(samples[i]) / 32768.0
+                hp = 0.925 * (hp + x - prevX)
+                prevX = x
+                lp1 += 0.45 * (hp - lp1)
+                lp2 += 0.45 * (lp1 - lp2)
+                let b = Double(lp2)
+                sumSqBP += b * b
+            }
+            let e = Float(sqrt(sumSqBP / Double(subFrame)))
+            if e >= thresholdBP {
+                return offset
+            }
+            offset += subFrame
+        }
+        return offset
+    }
+
+    private static func measureTrailingSilenceSamples(_ samples: [Int16], minimumSamples: Int, thresholdBP: Float) -> Int {
+        let subFrame = analysisFrameSamples
+        guard samples.count >= subFrame else { return minimumSamples }
+        // 只需检查末尾最多 3.0 秒即可区分思考停顿与长停顿
+        let maxLookback = min(samples.count, Int(3.0 * Double(sampleRate)))
+        let start = samples.count - maxLookback
+        let primeStart = max(0, start - 160)
+        var hp: Float = 0
+        var prevX: Float = 0
+        var lp1: Float = 0
+        var lp2: Float = 0
+        for i in primeStart..<start {
+            let x = Float(samples[i]) / 32768.0
+            hp = 0.925 * (hp + x - prevX)
+            prevX = x
+            lp1 += 0.45 * (hp - lp1)
+            lp2 += 0.45 * (lp1 - lp2)
+        }
+        var frameEnergies: [(len: Int, rms: Float)] = []
+        frameEnergies.reserveCapacity(maxLookback / subFrame + 1)
+        var offset = start
+        while offset < samples.count {
+            let end = min(offset + subFrame, samples.count)
+            var sumSqBP: Double = 0
+            for i in offset..<end {
+                let x = Float(samples[i]) / 32768.0
+                hp = 0.925 * (hp + x - prevX)
+                prevX = x
+                lp1 += 0.45 * (hp - lp1)
+                lp2 += 0.45 * (lp1 - lp2)
+                let b = Double(lp2)
+                sumSqBP += b * b
+            }
+            frameEnergies.append((end - offset, Float(sqrt(sumSqBP / Double(end - offset)))))
+            offset = end
+        }
+        var silentSamples = 0
+        for item in frameEnergies.reversed() {
+            if item.rms < thresholdBP {
+                silentSamples += item.len
+            } else {
+                break
+            }
+        }
+        return max(minimumSamples, silentSamples)
     }
 
     private static func isTrailingSilenceBand(_ samples: [Int16], length: Int, thresholdBP: Float) -> Bool {
@@ -465,25 +881,87 @@ struct VoiceAudioChunker {
         return true
     }
 
-    /// 在 `[limit - valleySearchWindowSamples, limit]` 中找平均能量最低的 100 ms 窗口中点。
-    private func findLowestEnergyCut(in samples: [Int16], limit: Int) -> Int {
+    /// 在 `[limit - valleySearchWindowSamples, limit]` 中结合归一化宽带能量与 200–2000 Hz 语音频带能量，
+    /// 优先寻找持续 150–200 ms 的低能量谷底，并返回切点及谷底置信度（0...1）。
+    private func findBestValleyCut(in samples: [Int16], limit: Int) -> (cut: Int, confidence: Float) {
         let windowStart = max(Self.minFinalSamples, limit - Self.valleySearchWindowSamples)
         let frame = Self.valleyFrameSamples
         let step = frame / 2
-        guard limit - windowStart >= frame else { return limit }
+        guard limit - windowStart >= frame else { return (limit, 0) }
 
-        var bestCut = limit
-        var bestRMS = Float.greatestFiniteMagnitude
+        // 先对搜索窗口做 200–2000 Hz 滤波（含 10 ms 预热），兼顾风声（宽带占优）与发动机声（语音频带占优）
+        let primeStart = max(0, windowStart - 160)
+        let windowLen = limit - windowStart
+        var bpWindow = [Float](repeating: 0, count: windowLen)
+        var hp: Float = 0
+        var prevX: Float = 0
+        var lp1: Float = 0
+        var lp2: Float = 0
+        for i in primeStart..<limit {
+            let x = Float(samples[i]) / 32768.0
+            hp = 0.925 * (hp + x - prevX)
+            prevX = x
+            lp1 += 0.45 * (hp - lp1)
+            lp2 += 0.45 * (lp1 - lp2)
+            if i >= windowStart {
+                bpWindow[i - windowStart] = lp2
+            }
+        }
+
+        var rawEnergies: [Float] = []
+        var bpEnergies: [Float] = []
+        var cuts: [Int] = []
         var pos = windowStart
         while pos + frame <= limit {
-            let e = Self.rms(samples, start: pos, end: pos + frame)
-            if e < bestRMS {
-                bestRMS = e
-                bestCut = pos + frame / 2
+            rawEnergies.append(Self.rms(samples, start: pos, end: pos + frame))
+            let bpOffset = pos - windowStart
+            var sumSqBP: Double = 0
+            for k in 0..<frame {
+                let v = Double(bpWindow[bpOffset + k])
+                sumSqBP += v * v
             }
+            bpEnergies.append(Float(sqrt(sumSqBP / Double(frame))))
+            cuts.append(pos + frame / 2)
             pos += step
         }
-        return bestCut
+        let n = cuts.count
+        guard n > 0 else { return (limit, 0) }
+
+        let rawSorted = rawEnergies.sorted()
+        let bpSorted = bpEnergies.sorted()
+        let p75Idx = min(n - 1, Int(Double(n - 1) * 0.75))
+        let rawRef = max(rawSorted[p75Idx], 1e-6)
+        let bpRef = max(bpSorted[p75Idx], 1e-6)
+
+        var frameScores = [Float](repeating: 0, count: n)
+        for i in 0..<n {
+            let normRaw = min(2.0, rawEnergies[i] / rawRef)
+            let normBP = min(2.0, bpEnergies[i] / bpRef)
+            frameScores[i] = 0.5 * normRaw + 0.5 * normBP
+        }
+
+        // 结合相邻 50 ms 步长形成 150–200 ms 持续谷底评分，降低单帧瞬时抖动误切
+        var bestIdx = 0
+        var bestScore = Float.greatestFiniteMagnitude
+        for i in 0..<n {
+            let sustained: Float
+            if n == 1 {
+                sustained = frameScores[i]
+            } else if i == 0 {
+                sustained = 0.65 * frameScores[0] + 0.35 * frameScores[1]
+            } else if i == n - 1 {
+                sustained = 0.65 * frameScores[n - 1] + 0.35 * frameScores[n - 2]
+            } else {
+                sustained = 0.50 * frameScores[i] + 0.25 * frameScores[i - 1] + 0.25 * frameScores[i + 1]
+            }
+            if sustained < bestScore {
+                bestScore = sustained
+                bestIdx = i
+            }
+        }
+
+        let confidence = max(0, min(1, (1.0 - bestScore) / 0.80))
+        return (cuts[bestIdx], confidence)
     }
 
     private static func rms(_ samples: [Int16], start: Int, end: Int) -> Float {

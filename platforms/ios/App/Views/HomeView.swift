@@ -124,9 +124,10 @@ private struct LexiconSection: View {
     }
 
     @ViewBuilder
-    private func cellularNotice(_ release: LexiconRelease) -> some View {
+    private func cellularNotice(_ release: LexiconRelease, isUpdate: Bool) -> some View {
         if network.isExpensive {
-            Label("当前是蜂窝网络或个人热点：连上 Wi‑Fi 后会自动下载完整词库（约 \(ByteFormat.string(release.bytes))），也可以点下面的按钮用流量下载。",
+            let verb = isUpdate ? "更新" : "下载"
+            Label("当前是蜂窝网络或个人热点：连上 Wi‑Fi 后会自动\(verb)完整词库（约 \(ByteFormat.string(release.bytes))），也可以点下面的按钮用流量\(verb)。",
                   systemImage: "antenna.radiowaves.left.and.right")
                 .font(.footnote)
                 .foregroundStyle(.orange)
@@ -135,31 +136,35 @@ private struct LexiconSection: View {
 
     @ViewBuilder
     private func row(_ release: LexiconRelease) -> some View {
+        let isUpdate = LexiconCatalog.hasOlderInstalledVersion(current: release)
         switch lexicon.state(of: release) {
         case .downloaded:
             Label("完整词库已就绪", systemImage: "checkmark.circle.fill")
                 .foregroundStyle(.green)
         case .downloading(let received, let total):
-            progress("正在下载完整词库", received: received, total: total)
+            progress(isUpdate ? "正在更新完整词库（\(release.version)）" : "正在下载完整词库",
+                     received: received, total: total)
         case .paused(let received, let total):
             VStack(alignment: .leading, spacing: 6) {
-                progress("完整词库下载已暂停", received: received, total: total)
-                cellularNotice(release)
-                Button("继续下载") { lexicon.start(release) }
+                progress(isUpdate ? "新版词库更新已暂停" : "完整词库下载已暂停",
+                         received: received, total: total)
+                cellularNotice(release, isUpdate: isUpdate)
+                Button(isUpdate ? "继续更新" : "继续下载") { lexicon.start(release) }
             }
         case .finishing:
             HStack(spacing: 10) {
                 ProgressView()
-                Text("正在校验、解压词库")
+                Text(isUpdate ? "正在校验、安装新版词库" : "正在校验、解压词库")
             }
         case .failed(let failure):
             VStack(alignment: .leading, spacing: 6) {
-                Label("完整词库下载失败", systemImage: "exclamationmark.triangle.fill")
+                Label(isUpdate ? "新版词库更新失败" : "完整词库下载失败",
+                      systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
                 Text(failure.message)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                cellularNotice(release)
+                cellularNotice(release, isUpdate: isUpdate)
                 Button("重试") { lexicon.start(release) }
                     .accessibilityIdentifier("lexiconRetry")
             }
@@ -170,10 +175,16 @@ private struct LexiconSection: View {
                     Text("调试构建：键盘自带完整词库，不自动下载")
                 }
                 #endif
-                Text("完整词库还没有下载")
-                cellularNotice(release)
-                Button("下载（约 \(ByteFormat.string(release.bytes))）") { lexicon.start(release) }
-                    .accessibilityIdentifier("lexiconDownload")
+                Text(isUpdate
+                     ? "发现新版完整词库（\(release.version)），更新完成前继续使用旧版完整词库"
+                     : "完整词库还没有下载")
+                cellularNotice(release, isUpdate: isUpdate)
+                Button(isUpdate
+                       ? "更新完整词库（约 \(ByteFormat.string(release.bytes))）"
+                       : "下载（约 \(ByteFormat.string(release.bytes))）") {
+                    lexicon.start(release)
+                }
+                .accessibilityIdentifier("lexiconDownload")
             }
         }
     }

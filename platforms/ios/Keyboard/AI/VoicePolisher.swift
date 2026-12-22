@@ -214,6 +214,7 @@ final class LocalLLMVoicePolisher: VoicePolishing {
         ("原文：帮我查一下最近的咖啡店", "帮我查一下最近的咖啡店。"),
     ]
 
+    private static let logger = Logger(subsystem: "com.zengji.aipinyin", category: "voice")
     private let resolveModel: ModelResolver
     private let supportsLocalModel: () -> Bool
     private let isModelCached: @Sendable (URL) -> Bool
@@ -340,13 +341,21 @@ final class LocalLLMVoicePolisher: VoicePolishing {
             group.cancelAll()
             return first
         }
-        guard let raw else { return nil }
-        let cleaned = Self.stripThinkBlocks(raw)
-        guard !cleaned.isEmpty else { return nil }
-        if model.loraURL != nil,
-           !VoicePolishEditGuard.accept(source: inputForModel, polished: cleaned) {
+        guard let raw else {
+            Self.logger.info("voice_polish_local outcome=timeout_or_nil lora=\(model.loraURL != nil ? 1 : 0) inChars=\(inputForModel.count)")
             return nil
         }
+        let cleaned = Self.stripThinkBlocks(raw)
+        guard !cleaned.isEmpty else {
+            Self.logger.info("voice_polish_local outcome=empty lora=\(model.loraURL != nil ? 1 : 0) inChars=\(inputForModel.count)")
+            return nil
+        }
+        if model.loraURL != nil,
+           !VoicePolishEditGuard.accept(source: inputForModel, polished: cleaned) {
+            Self.logger.info("voice_polish_local outcome=edit_guard_reject lora=1 inChars=\(inputForModel.count) outChars=\(cleaned.count)")
+            return nil
+        }
+        Self.logger.info("voice_polish_local outcome=ok lora=\(model.loraURL != nil ? 1 : 0) inChars=\(inputForModel.count) outChars=\(cleaned.count)")
         return cleaned
     }
 }
@@ -357,6 +366,7 @@ final class LocalLLMVoicePolisher: VoicePolishing {
 /// 3. 内置确定性口语规则清洗（零模型、`< 1 ms`，任何机型均立即可用，且兼作 AI 超时或护栏拒收时的安全保底）
 @MainActor
 final class FallbackVoicePolisher: VoicePolishing {
+    private static let logger = Logger(subsystem: "com.zengji.aipinyin", category: "voice")
     private let apple: VoicePolishing
     private let local: VoicePolishing
     private let rule: VoicePolishing
@@ -396,10 +406,14 @@ final class FallbackVoicePolisher: VoicePolishing {
         } else {
             appleReady = await apple.refreshAvailability()
         }
-        if appleReady,
-           let appleResult = await apple.polish(text),
-           let accepted = VoicePolishGuard.accept(original: text, polished: appleResult) {
-            return accepted
+        if appleReady, let appleResult = await apple.polish(text) {
+            // 各后端成功出口采用一致且幂等的安全孤立「呃」清洗，仍以原始文本 text 过外层护栏
+            let safeCandidate = VoiceRulePolisher.stripIsolatedEr(appleResult)
+            if let accepted = VoicePolishGuard.accept(original: text, polished: safeCandidate) {
+                Self.logger.info("voice_polish_chain backend=apple outcome=accepted inChars=\(text.count) outChars=\(accepted.count)")
+                return accepted
+            }
+            Self.logger.info("voice_polish_chain backend=apple outcome=outer_guard_reject inChars=\(text.count)")
         }
 
         let localReady: Bool
@@ -408,16 +422,21 @@ final class FallbackVoicePolisher: VoicePolishing {
         } else {
             localReady = await local.refreshAvailability()
         }
-        if localReady,
-           let localResult = await local.polish(text),
-           let accepted = VoicePolishGuard.accept(original: text, polished: localResult) {
-            return accepted
+        if localReady, let localResult = await local.polish(text) {
+            let safeCandidate = VoiceRulePolisher.stripIsolatedEr(localResult)
+            if let accepted = VoicePolishGuard.accept(original: text, polished: safeCandidate) {
+                Self.logger.info("voice_polish_chain backend=local outcome=accepted inChars=\(text.count) outChars=\(accepted.count)")
+                return accepted
+            }
+            Self.logger.info("voice_polish_chain backend=local outcome=outer_guard_reject inChars=\(text.count)")
         }
 
         if let ruleResult = await rule.polish(text),
            let accepted = VoicePolishGuard.accept(original: text, polished: ruleResult) {
+            Self.logger.info("voice_polish_chain backend=rule outcome=accepted inChars=\(text.count) outChars=\(accepted.count)")
             return accepted
         }
+        Self.logger.info("voice_polish_chain backend=none outcome=fallback_raw inChars=\(text.count)")
         return nil
     }
 }

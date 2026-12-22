@@ -64,6 +64,26 @@ enum LexiconCatalog {
         return others.last.map { directory.appendingPathComponent($0.0) }
     }
 
+    /// 某个已安装词库 URL 是否早于当前 App 期望的版本（即存在新版词库可更新）
+    static func isOlderThanCurrent(_ url: URL, current: LexiconRelease = current) -> Bool {
+        guard url.lastPathComponent != current.fileName else { return false }
+        guard let installed = version(ofFile: url.lastPathComponent),
+              let expected = version(ofFile: current.fileName) else {
+            return true
+        }
+        return installed.lexicographicallyPrecedes(expected)
+    }
+
+    /// 目录里是否正使用旧版完整词库（最新完整词库尚未装好，用于区分「首次下载」与「有新版词库可更新」）
+    static func hasOlderInstalledVersion(in directory: URL? = AppGroup.lexiconDirectory,
+                                         current: LexiconRelease = current,
+                                         fileManager: FileManager = .default) -> Bool {
+        guard let url = installedLexiconURL(in: directory, current: current, fileManager: fileManager) else {
+            return false
+        }
+        return isOlderThanCurrent(url, current: current)
+    }
+
     /// merged_lexicon-<版本>.bin 里的版本号，按点分成数字；不是这个格式的文件名返回 nil
     static func version(ofFile name: String) -> [Int]? {
         guard name.hasPrefix(filePrefix), name.hasSuffix(".bin") else { return nil }

@@ -190,7 +190,7 @@ extension SenseVoiceTranscriber: VoiceStreamingTranscribing {
         let summary = await finishWithSummary()
         let c = summary.chunkerDiagnostics
         let diag = String(
-            format: "inChunks=%d inSamples=%d convSamples=%d segs=%d segSamples=%d nativeFail=%d emptyRet=%d filtEmpty=%d okSeg=%d peak=%d maxBP=%.5f floor=%.5f splitP=%d splitCap=%d flushP=%d emitF=%d rej=%d trim=%d",
+            format: "inChunks=%d inSamples=%d convSamples=%d segs=%d segSamples=%d nativeFail=%d emptyRet=%d filtEmpty=%d okSeg=%d peak=%d maxBP=%.5f floor=%.5f splitP=%d splitCap=%d flushP=%d emitF=%d rej=%d trim=%d tl=%@",
             summary.receivedChunks,
             summary.receivedInputSamples,
             summary.convertedSamples,
@@ -208,7 +208,8 @@ extension SenseVoiceTranscriber: VoiceStreamingTranscribing {
             c.pauseFlushCount,
             c.finishEmitCount,
             c.rejectedSegmentCount,
-            c.silentTrimCount
+            c.silentTrimCount,
+            summary.segmentTimeline
         )
         return (summary.transcript, summary.status, diag)
     }

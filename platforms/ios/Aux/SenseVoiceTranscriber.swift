@@ -117,6 +117,8 @@ final class SenseVoiceTranscriber {
         let emptyReturnCount: Int
         let filteredEmptyCount: Int
         let meaningfulSegmentCount: Int
+        /// 仅含切分原因、停顿/谷底数值与段末标点编码（不含任何原文），用于定位假句界来源
+        let segmentTimeline: String
         let chunkerDiagnostics: VoiceAudioChunker.Diagnostics
     }
 
@@ -127,7 +129,10 @@ final class SenseVoiceTranscriber {
     private var converter: AVAudioConverter?
     private var converterInputRate: Double = 0
     private var chunker = VoiceAudioChunker()
-    private var committedSegments: [String] = []
+    private var committedSegments: [VoiceAudioChunker.CommittedSegment] = []
+    private var lastObservedRejectedCount = 0
+    private var hadRejectedBeforeNextDispatch = false
+    private var hadGapBeforeNextCommitted = false
     private var decodeTailTask: Task<Void, Never>?
     private var isFinished = false
 
@@ -186,7 +191,8 @@ final class SenseVoiceTranscriber {
         let samples16k = resampleTo16kPCM16(data, sampleRate: sampleRate)
         guard !samples16k.isEmpty else { return }
         convertedSamples += samples16k.count
-        let segments = chunker.append(samples16k)
+        let segments = chunker.appendSegments(samples16k)
+        observeChunkerRejections()
         for seg in segments {
             enqueueSegmentDecode(seg)
         }
@@ -197,14 +203,17 @@ final class SenseVoiceTranscriber {
         let drained = flushConverter()
         if !drained.isEmpty {
             convertedSamples += drained.count
-            let ready = chunker.append(drained)
+            let ready = chunker.appendSegments(drained)
+            observeChunkerRejections()
             for seg in ready {
                 enqueueSegmentDecode(seg)
             }
         }
         // 重建重采样滤波器状态，避免暂停前后的残余抽头互相污染
         converter?.reset()
-        if let segment = chunker.flushForPause() {
+        let segment = chunker.flushSegmentForPause()
+        observeChunkerRejections()
+        if let segment {
             enqueueSegmentDecode(segment)
         }
     }
@@ -221,12 +230,15 @@ final class SenseVoiceTranscriber {
             let drained = flushConverter()
             if !drained.isEmpty {
                 convertedSamples += drained.count
-                let ready = chunker.append(drained)
+                let ready = chunker.appendSegments(drained)
+                observeChunkerRejections()
                 for seg in ready {
                     enqueueSegmentDecode(seg)
                 }
             }
-            if let tail = chunker.finish() {
+            let tail = chunker.finishSegment()
+            observeChunkerRejections()
+            if let tail {
                 enqueueSegmentDecode(tail)
             }
 
@@ -239,7 +251,8 @@ final class SenseVoiceTranscriber {
             await runtime.release()
         }
 
-        let joined = VoiceAudioChunker.joinSegments(committedSegments)
+        let joined = VoiceAudioChunker.joinCommittedSegments(committedSegments, isFinal: true)
+        let timeline = Self.formatSegmentTimeline(committedSegments)
         let status: VoiceFinishStatus
         if !joined.isEmpty {
             status = nativeFailureCount > 0 ? .partialRecognitionFailure : .ok
@@ -267,6 +280,7 @@ final class SenseVoiceTranscriber {
             emptyReturnCount: emptyReturnCount,
             filteredEmptyCount: filteredEmptyCount,
             meaningfulSegmentCount: meaningfulSegmentCount,
+            segmentTimeline: timeline,
             chunkerDiagnostics: chunker.diagnostics
         )
     }
@@ -286,33 +300,79 @@ final class SenseVoiceTranscriber {
 
     // MARK: - 串行分段调度
 
-    private func enqueueSegmentDecode(_ samples: [Int16]) {
+    private func observeChunkerRejections() {
+        let currentRejected = chunker.diagnostics.rejectedSegmentCount
+        if currentRejected > lastObservedRejectedCount {
+            lastObservedRejectedCount = currentRejected
+            if dispatchedSegments > 0 {
+                hadRejectedBeforeNextDispatch = true
+            }
+        }
+    }
+
+    private func enqueueSegmentDecode(_ segment: VoiceAudioChunker.EmittedSegment) {
+        let hadRejectedBefore = hadRejectedBeforeNextDispatch
+        hadRejectedBeforeNextDispatch = false
         dispatchedSegments += 1
-        dispatchedSamples += samples.count
+        dispatchedSamples += segment.samples.count
         let previous = decodeTailTask
         let runtime = self.runtime
         decodeTailTask = Task { @MainActor [weak self] in
             await previous?.value
             guard let self, !Task.isCancelled, !runtime.isCancelled else { return }
-            let decoded = await runtime.decodeSegment(samples, language: "auto")
+            let decoded = await runtime.decodeSegment(segment.samples, language: "auto")
             guard !Task.isCancelled, !runtime.isCancelled else { return }
             guard let text = decoded else {
                 self.nativeFailureCount += 1
+                if !self.committedSegments.isEmpty {
+                    self.hadGapBeforeNextCommitted = true
+                }
                 return
             }
             if text.isEmpty {
                 self.emptyReturnCount += 1
+                if !self.committedSegments.isEmpty {
+                    self.hadGapBeforeNextCommitted = true
+                }
                 return
             }
             if VoiceAudioChunker.isMeaningfulTranscript(text) {
                 self.meaningfulSegmentCount += 1
-                self.committedSegments.append(text)
-                let joined = VoiceAudioChunker.joinSegments(self.committedSegments)
+                let hasGap = !self.committedSegments.isEmpty && (hadRejectedBefore || self.hadGapBeforeNextCommitted)
+                self.hadGapBeforeNextCommitted = false
+                self.committedSegments.append(VoiceAudioChunker.CommittedSegment(
+                    text: text,
+                    reason: segment.reason,
+                    pauseDurationMs: segment.pauseDurationMs,
+                    trailingSilenceMs: segment.trailingSilenceMs,
+                    leadingSilenceMs: segment.leadingSilenceMs,
+                    valleyConfidence: segment.valleyConfidence,
+                    hadInterveningGap: hasGap
+                ))
+                let joined = VoiceAudioChunker.joinCommittedSegments(self.committedSegments, isFinal: false)
                 self.onTranscript(joined)
             } else {
                 self.filteredEmptyCount += 1
+                if !self.committedSegments.isEmpty {
+                    self.hadGapBeforeNextCommitted = true
+                }
             }
         }
+    }
+
+    private static func formatSegmentTimeline(_ segments: [VoiceAudioChunker.CommittedSegment]) -> String {
+        guard !segments.isEmpty else { return "none" }
+        return segments.map { seg in
+            let metric: Int
+            switch seg.reason {
+            case .pauseSplit: metric = seg.pauseDurationMs
+            case .hardCapSplit: metric = Int((seg.valleyConfidence * 100).rounded())
+            case .pauseFlush, .finish: metric = seg.leadingSilenceMs
+            }
+            let punct = VoiceAudioChunker.trailingPunctuationCode(seg.text)
+            let gap = seg.hadInterveningGap ? "g" : ""
+            return "\(seg.reason.shortCode)\(metric)\(punct)\(gap)"
+        }.joined(separator: ",")
     }
 
     // MARK: - 16 kHz 重采样

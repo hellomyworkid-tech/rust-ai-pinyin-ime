@@ -20,6 +20,31 @@ enum LexiconSource: Equatable {
         if case .fallback = self { return false }
         return true
     }
+
+    /// 已装有旧版完整词库，但当前 App 对应的新版完整词库尚未下载完成
+    func hasNewerVersion(current: LexiconRelease = LexiconCatalog.current) -> Bool {
+        if case .downloaded(let url) = self {
+            return LexiconCatalog.isOlderThanCurrent(url, current: current)
+        }
+        return false
+    }
+
+    /// 键盘空闲状态栏词库提示：完整词库已是最新或调试内置时返回 nil
+    static func keyboardStatusNote(for source: LexiconSource?,
+                                   current: LexiconRelease = LexiconCatalog.current) -> String? {
+        switch source {
+        case .downloaded(let url):
+            return LexiconCatalog.isOlderThanCurrent(url, current: current)
+                ? "有新版词库，打开 AI 拼音 App 更新"
+                : nil
+        case .bundledFull:
+            return nil
+        case .fallback:
+            return "基础词库，打开 AI 拼音 App 下载完整词库"
+        case nil:
+            return "还没有中文词库，打开 AI 拼音 App 下载"
+        }
+    }
 }
 
 /// 引擎只从这里创建。

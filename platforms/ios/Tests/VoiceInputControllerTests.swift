@@ -304,6 +304,56 @@ final class VoiceInputControllerTests: XCTestCase {
         XCTAssertTrue(polisherShort.calls.isEmpty)
     }
 
+    func testShortUtteranceAppliesNarrowErCleanupOnlyWhenPolishEnabled() {
+        // 整理开启：窄范围清理「呃，320」「呃，9公分。」，不进入异步大模型；保守保留「呃，9」「额度不足」「嗯嗯」「那个，放这里」
+        let cases: [(input: String, expected: String)] = [
+            ("呃，320", "320"),
+            ("呃，9公分。", "9公分。"),
+            ("呃，9", "呃，9"),
+            ("额度不足", "额度不足"),
+            ("嗯嗯", "嗯嗯"),
+            ("那个，放这里", "那个，放这里"),
+        ]
+        for (input, expected) in cases {
+            let fake = FakeVoiceSession()
+            let polisher = FakePolisher(available: true)
+            var committed: [String] = []
+            let controller = VoiceInputController(
+                makeSession: { _ in fake },
+                availableMemory: { 128 * 1024 * 1024 },
+                evictHeavyModels: {},
+                polisher: polisher,
+                polishEnabled: { true }
+            )
+            controller.onCommit = { committed.append($0) }
+            controller.begin(hasFullAccess: true)
+            controller.voiceSessionDidBeginListening()
+            controller.finish()
+            controller.voiceSessionDidFinish(transcript: input)
+            XCTAssertEqual(committed, [expected], "短句整理开启期望：\(input) -> \(expected)")
+            XCTAssertTrue(polisher.calls.isEmpty, "短句不应走异步大模型整理")
+            XCTAssertEqual(controller.phase, .idle)
+        }
+
+        // 整理关闭时尊重原样，不清理「呃，320」
+        let fakeOff = FakeVoiceSession()
+        let polisherOff = FakePolisher(available: true)
+        var committedOff: [String] = []
+        let controllerOff = VoiceInputController(
+            makeSession: { _ in fakeOff },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {},
+            polisher: polisherOff,
+            polishEnabled: { false }
+        )
+        controllerOff.onCommit = { committedOff.append($0) }
+        controllerOff.begin(hasFullAccess: true)
+        controllerOff.voiceSessionDidBeginListening()
+        controllerOff.finish()
+        controllerOff.voiceSessionDidFinish(transcript: "呃，320")
+        XCTAssertEqual(committedOff, ["呃，320"])
+    }
+
     func testPolishRecoversWhenAvailabilityChangesFromFalseToTrue() async {
         let fake = FakeVoiceSession()
         let polisher = FakePolisher(available: false)

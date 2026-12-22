@@ -1,4 +1,5 @@
 import Foundation
+import os
 import UIKit
 
 /// 键盘扩展侧的语音输入状态机，解耦 `AuxVoiceSession` 实现细节以便单元测试。
@@ -89,6 +90,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         case failed(VoiceFailure)
     }
 
+    private static let logger = Logger(subsystem: "com.zengji.aipinyin", category: "voice")
     private static let evictThresholdBytes = 48 * 1024 * 1024
     private static let minRequiredBytes = 24 * 1024 * 1024
     /// 本地 SenseVoice（只读 mmap + ≤ 5.5 秒分段）推理峰值需约 75–85 MiB，叠加安全余量要求卸载重模型后剩余 ≥ 88 MiB
@@ -271,6 +273,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             polishTask?.cancel()
             polishTask = nil
             let base = transcript
+            Self.logger.info("voice_polish_commit outcome=manual_skip chars=\(base.count)")
             let notice = pendingPartialNotice
             pendingPartialNotice = nil
             resetElapsedClock()
@@ -418,37 +421,62 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         }
 
         let partialNotice = (finishStatus == .partialRecognitionFailure) ? "部分语音片段未识别" : nil
+        let contentLen = VoicePolishGuard.contentCount(base)
 
         if polishEnabled(),
            let polisher,
-           polisher.knownAvailability == true,
-           Self.polishLengthRange.contains(VoicePolishGuard.contentCount(base)) {
-            phase = .polishing
-            transcript = base
-            pendingPartialNotice = partialNotice
-            onChange?()
+           polisher.knownAvailability == true {
+            if Self.polishLengthRange.contains(contentLen) {
+                phase = .polishing
+                transcript = base
+                pendingPartialNotice = partialNotice
+                onChange?()
 
-            polishGeneration &+= 1
-            let gen = polishGeneration
-            polishTask?.cancel()
-            polishTask = Task { @MainActor [weak self] in
-                let raw = await polisher.polish(base)
-                guard let self, self.polishGeneration == gen, self.phase == .polishing else { return }
-                self.polishTask = nil
-                let notice = self.pendingPartialNotice
-                self.pendingPartialNotice = nil
-                let final = raw.flatMap { VoicePolishGuard.accept(original: base, polished: $0) } ?? base
-                self.phase = .idle
-                self.transcript = ""
-                if !final.isEmpty {
-                    self.onCommit?(final)
+                polishGeneration &+= 1
+                let gen = polishGeneration
+                polishTask?.cancel()
+                polishTask = Task { @MainActor [weak self] in
+                    let raw = await polisher.polish(base)
+                    guard let self, self.polishGeneration == gen, self.phase == .polishing else { return }
+                    self.polishTask = nil
+                    let notice = self.pendingPartialNotice
+                    self.pendingPartialNotice = nil
+                    let accepted = raw.flatMap { VoicePolishGuard.accept(original: base, polished: $0) }
+                    let final = accepted ?? base
+                    Self.logger.info(
+                        "voice_polish_commit outcome=\(accepted != nil ? "polished" : "guard_fallback", privacy: .public) inChars=\(base.count) outChars=\(final.count)"
+                    )
+                    self.phase = .idle
+                    self.transcript = ""
+                    if !final.isEmpty {
+                        self.onCommit?(final)
+                    }
+                    if let notice {
+                        self.onNotice?(notice)
+                    }
+                    self.onChange?()
                 }
-                if let notice {
-                    self.onNotice?(notice)
+                return
+            } else if contentLen < Self.polishLengthRange.lowerBound {
+                // 短句（< 6 字）仅开放窄范围孤立「呃」清理，不进入整套口语规则与 LLM，避免误伤「额度不足」「嗯嗯」「那个，放这里」
+                let narrow = VoiceRulePolisher.stripIsolatedEr(base)
+                let final: String
+                if narrow != base, let accepted = VoicePolishGuard.accept(original: base, polished: narrow) {
+                    final = accepted
+                    Self.logger.info("voice_polish_commit outcome=short_er_clean inChars=\(base.count) outChars=\(final.count)")
+                } else {
+                    final = base
                 }
-                self.onChange?()
+                pendingPartialNotice = nil
+                phase = .idle
+                transcript = ""
+                onCommit?(final)
+                if let partialNotice {
+                    onNotice?(partialNotice)
+                }
+                onChange?()
+                return
             }
-            return
         }
 
         pendingPartialNotice = nil

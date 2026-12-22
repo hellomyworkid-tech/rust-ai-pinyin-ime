@@ -33,16 +33,23 @@ final class VoiceAudioChunkerTests: XCTestCase {
     func testPauseAfterSpeechSplitsAtSilenceMidpointWithPadding() {
         var chunker = VoiceAudioChunker()
         let speech = makeTone(seconds: 2.0)
-        let silence = makeSilence(seconds: 0.60)
+        let briefThinkingPause = makeSilence(seconds: 0.60)
+        let extraSilence = makeSilence(seconds: 0.25)
 
-        let first = chunker.append(speech)
+        let first = chunker.appendSegments(speech)
         XCTAssertTrue(first.isEmpty)
 
-        let ready = chunker.append(silence)
-        XCTAssertEqual(ready.count, 1, "说完 >=1.8 秒且停顿 >=0.48 秒时应自动切分出字")
+        // 0.60 秒短暂思考停顿（< 0.72 秒）不提前切段，减少思考中强插句号
+        let afterBrief = chunker.appendSegments(briefThinkingPause)
+        XCTAssertTrue(afterBrief.isEmpty, "0.60 秒短暂思考停顿不应过早切段")
+
+        let ready = chunker.appendSegments(extraSilence)
+        XCTAssertEqual(ready.count, 1, "说完 >=1.8 秒且停顿 >=0.72 秒时应自动切分出字")
+        XCTAssertEqual(ready[0].reason, .pauseSplit)
+        XCTAssertGreaterThanOrEqual(ready[0].pauseDurationMs, 720)
         // 切点应在末尾静音中点附近，给第一段留出保护尾白，也给下一段留出前导静音
-        XCTAssertGreaterThan(ready[0].count, speech.count)
-        XCTAssertLessThan(ready[0].count, speech.count + silence.count)
+        XCTAssertGreaterThan(ready[0].samples.count, speech.count)
+        XCTAssertLessThan(ready[0].samples.count, speech.count + briefThinkingPause.count + extraSilence.count)
         XCTAssertGreaterThan(chunker.bufferedSampleCount, 0)
         XCTAssertNil(chunker.finish(), "剩余纯静音段不应触发推理")
     }
@@ -219,7 +226,7 @@ final class VoiceAudioChunkerTests: XCTestCase {
     func testTrailingRoomToneAfterStrongSpeechIsRejected() {
         var chunker = VoiceAudioChunker()
         let speech = makeTone(seconds: 2.2, amplitude: 4500, freqHz: 320)
-        let pauseSilence = makeSilence(seconds: 0.65)
+        let pauseSilence = makeSilence(seconds: 0.85)
         let trailingHum = makeTone(seconds: 1.2, amplitude: 90, freqHz: 260)
 
         let ready = chunker.append(speech + pauseSilence)
@@ -272,6 +279,191 @@ final class VoiceAudioChunkerTests: XCTestCase {
             VoiceAudioChunker.joinSegments(["这是", "iPhone", "测试"]),
             "这是iPhone测试"
         )
+    }
+
+    func testStructuredSegmentJoiningHandlesThinkingPausesCounterexamplesAndDigits() {
+        // 1) 截图一：0.80 秒思考停顿三段 -> 第一处弱化为逗号，第二处「大概是 + 320」直接接续
+        let shot1 = [
+            VoiceAudioChunker.CommittedSegment(text: "那就是中心点离墙。", reason: .pauseSplit, pauseDurationMs: 720, trailingSilenceMs: 360, leadingSilenceMs: 80),
+            VoiceAudioChunker.CommittedSegment(text: "大概是。", reason: .pauseSplit, pauseDurationMs: 720, trailingSilenceMs: 360, leadingSilenceMs: 440),
+            VoiceAudioChunker.CommittedSegment(text: "320。", reason: .finish, leadingSilenceMs: 440),
+        ]
+        XCTAssertEqual(
+            VoiceAudioChunker.joinCommittedSegments(shot1, isFinal: true),
+            "那就是中心点离墙，大概是320。"
+        )
+
+        // 2) 截图二：思考停顿后接「呃，9公分。」保留逗号锚点（关闭整理保留原词，开启整理后规则可彻底去掉「呃，」）
+        let shot2 = [
+            VoiceAudioChunker.CommittedSegment(text: "我上网查了一下这个东西他是能。", reason: .pauseSplit, pauseDurationMs: 720, trailingSilenceMs: 360),
+            VoiceAudioChunker.CommittedSegment(text: "问一个。", reason: .pauseSplit, pauseDurationMs: 720, trailingSilenceMs: 360, leadingSilenceMs: 440),
+            VoiceAudioChunker.CommittedSegment(text: "呃，9公分。", reason: .finish, leadingSilenceMs: 440),
+        ]
+        let joinedShot2 = VoiceAudioChunker.joinCommittedSegments(shot2, isFinal: true)
+        XCTAssertEqual(joinedShot2, "我上网查了一下这个东西他是能，问一个，呃，9公分。")
+        XCTAssertEqual(VoiceRulePolisher.polish(joinedShot2), "我上网查了一下这个东西他是能，问一个，9公分。")
+
+        // 3) 反例：长停顿 / 手动暂停 / 泛化尾词「一个」不得误把两句粘在一起
+        let longPauseTwoSentences = [
+            VoiceAudioChunker.CommittedSegment(text: "我只要一个。", reason: .pauseSplit, pauseDurationMs: 1_500),
+            VoiceAudioChunker.CommittedSegment(text: "明天送到。", reason: .finish),
+        ]
+        XCTAssertEqual(
+            VoiceAudioChunker.joinCommittedSegments(longPauseTwoSentences, isFinal: true),
+            "我只要一个。明天送到。"
+        )
+        let manualPauseTwoSentences = [
+            VoiceAudioChunker.CommittedSegment(text: "我只要一个。", reason: .pauseFlush),
+            VoiceAudioChunker.CommittedSegment(text: "明天送到。", reason: .finish),
+        ]
+        XCTAssertEqual(
+            VoiceAudioChunker.joinCommittedSegments(manualPauseTwoSentences, isFinal: true),
+            "我只要一个。明天送到。"
+        )
+        let shortPauseTwoClauses = [
+            VoiceAudioChunker.CommittedSegment(text: "我只要一个。", reason: .pauseSplit, pauseDurationMs: 800),
+            VoiceAudioChunker.CommittedSegment(text: "明天送到。", reason: .finish),
+        ]
+        XCTAssertEqual(
+            VoiceAudioChunker.joinCommittedSegments(shortPauseTwoClauses, isFinal: true),
+            "我只要一个，明天送到。"
+        )
+
+        // 4) 数字与数字边界绝不直接粘连（防止 3。+ 20 变成 320）
+        let digitPause = [
+            VoiceAudioChunker.CommittedSegment(text: "距离大概是3。", reason: .pauseSplit, pauseDurationMs: 800),
+            VoiceAudioChunker.CommittedSegment(text: "20公分。", reason: .finish),
+        ]
+        XCTAssertEqual(
+            VoiceAudioChunker.joinCommittedSegments(digitPause, isFinal: true),
+            "距离大概是3，20公分。"
+        )
+        let digitHardCap = [
+            VoiceAudioChunker.CommittedSegment(text: "距离大概是3。", reason: .hardCapSplit, valleyConfidence: 0.1),
+            VoiceAudioChunker.CommittedSegment(text: "20公分。", reason: .finish),
+        ]
+        XCTAssertEqual(
+            VoiceAudioChunker.joinCommittedSegments(digitHardCap, isFinal: true),
+            "距离大概是3，20公分。"
+        )
+
+        // 5) 问号、叹号与中间有空/失败段（hadInterveningGap）时必须保留句界
+        let questionSegs = [
+            VoiceAudioChunker.CommittedSegment(text: "今天还去吗？", reason: .pauseSplit, pauseDurationMs: 800),
+            VoiceAudioChunker.CommittedSegment(text: "应该去。", reason: .finish),
+        ]
+        XCTAssertEqual(
+            VoiceAudioChunker.joinCommittedSegments(questionSegs, isFinal: true),
+            "今天还去吗？应该去。"
+        )
+        let gappedSegs = [
+            VoiceAudioChunker.CommittedSegment(text: "前半句结束了。", reason: .pauseSplit, pauseDurationMs: 800),
+            VoiceAudioChunker.CommittedSegment(text: "后半句在这里。", reason: .finish, hadInterveningGap: true),
+        ]
+        XCTAssertEqual(
+            VoiceAudioChunker.joinCommittedSegments(gappedSegs, isFinal: true),
+            "前半句结束了。后半句在这里。"
+        )
+
+        // 6) 硬切：无谷底连续人声去合成句号；有可信谷底时弱化为逗号不盲删
+        let hardCapContinuous = [
+            VoiceAudioChunker.CommittedSegment(text: "我们今天下午讨论。", reason: .hardCapSplit, valleyConfidence: 0.15),
+            VoiceAudioChunker.CommittedSegment(text: "下个季度的计划。", reason: .finish),
+        ]
+        XCTAssertEqual(
+            VoiceAudioChunker.joinCommittedSegments(hardCapContinuous, isFinal: true),
+            "我们今天下午讨论下个季度的计划。"
+        )
+        let hardCapValley = [
+            VoiceAudioChunker.CommittedSegment(text: "今天上午先开会。", reason: .hardCapSplit, valleyConfidence: 0.85),
+            VoiceAudioChunker.CommittedSegment(text: "下午再看进展。", reason: .finish),
+        ]
+        XCTAssertEqual(
+            VoiceAudioChunker.joinCommittedSegments(hardCapValley, isFinal: true),
+            "今天上午先开会，下午再看进展。"
+        )
+    }
+
+    func testFluctuatingStreetWindAndEngineNoiseAreBlockedWhileQuietRecoveryAndNoisySpeechWork() {
+        // 1) 波动风声（宽带 RMS ≈ 0.020，含阵风起伏）不应触发误识别，且滑动低分位底噪应突破旧 0.0020 上限
+        var windChunker = VoiceAudioChunker()
+        let count5s = 5 * VoiceAudioChunker.sampleRate
+        var state: UInt32 = 0x2468ACE1
+        var b: Double = 0
+        var windRaw = [Double](repeating: 0, count: count5s)
+        for i in 0..<count5s {
+            state = state &* 1664525 &+ 1013904223
+            let u = (Double((state >> 16) & 0xFFFF) / 32768.0) - 1.0
+            b = 0.96 * b + u
+            let gust = 0.6 + 0.8 * (0.5 + 0.5 * sin(2.0 * .pi * 0.7 * Double(i) / Double(VoiceAudioChunker.sampleRate)))
+            windRaw[i] = b * gust
+        }
+        let windRMS = sqrt(windRaw.reduce(0.0) { $0 + $1 * $1 } / Double(count5s))
+        let windPCM: [Int16] = windRaw.map {
+            Int16(clamping: Int(round(($0 / max(windRMS, 1e-9)) * 0.020 * 32768.0)))
+        }
+
+        var windEmitted: [VoiceAudioChunker.EmittedSegment] = []
+        var off = 0
+        while off < windPCM.count {
+            let end = min(off + 682, windPCM.count)
+            windEmitted.append(contentsOf: windChunker.appendSegments(Array(windPCM[off..<end])))
+            off = end
+        }
+        if let tail = windChunker.finishSegment() {
+            windEmitted.append(tail)
+        }
+        XCTAssertTrue(windEmitted.isEmpty, "纯波动风声（RMS=0.020）不应触发 SenseVoice 推理")
+        XCTAssertGreaterThan(windChunker.estimatedNoiseFloorRMS, 0.0020, "滑动低分位底噪应在波动风声下突破旧 0.0020 上限")
+
+        // 2) 环境突降（从高风噪切入安静环境）：底噪应迅速回落且不吞掉随后的轻声人声
+        var recoverChunker = VoiceAudioChunker()
+        let windPrefix = Array(windPCM.prefix(2 * VoiceAudioChunker.sampleRate))
+        let quietGap = makeTone(seconds: 1.0, amplitude: 18, freqHz: 120)
+        let quietSpeech = makeTone(seconds: 2.0, amplitude: 140, freqHz: 320)
+        let recoverStream = windPrefix + quietGap + quietSpeech
+        var recEmitted: [VoiceAudioChunker.EmittedSegment] = []
+        var rOff = 0
+        while rOff < recoverStream.count {
+            let end = min(rOff + 682, recoverStream.count)
+            recEmitted.append(contentsOf: recoverChunker.appendSegments(Array(recoverStream[rOff..<end])))
+            rOff = end
+        }
+        if let tail = recoverChunker.finishSegment() {
+            recEmitted.append(tail)
+        }
+        XCTAssertFalse(recEmitted.isEmpty, "高噪环境切回安静后，轻声人声（amp=140）仍须被完整保留")
+
+        // 3) 发动机低频轰鸣背景下的 200 ms 语音空隙：多频带谷底切分应精准命中空隙区间
+        var engineChunker = VoiceAudioChunker()
+        let total57 = Int(5.7 * Double(VoiceAudioChunker.sampleRate))
+        var engState: UInt32 = 0x13579BDF
+        var engLP: Double = 0
+        var engRaw = [Double](repeating: 0, count: total57)
+        for i in 0..<total57 {
+            engState = engState &* 1664525 &+ 1013904223
+            let u = (Double((engState >> 16) & 0xFFFF) / 32768.0) - 1.0
+            engLP = 0.96 * engLP + u
+            let rumble = 1.6 * sin(2.0 * .pi * 70.0 * Double(i) / Double(VoiceAudioChunker.sampleRate))
+            engRaw[i] = engLP + rumble
+        }
+        let engRMS = sqrt(engRaw.reduce(0.0) { $0 + $1 * $1 } / Double(total57))
+        var mix = [Int16](repeating: 0, count: total57)
+        let gapStart = Int(4.60 * Double(VoiceAudioChunker.sampleRate))
+        let gapEnd = Int(4.80 * Double(VoiceAudioChunker.sampleRate))
+        for i in 0..<total57 {
+            let noiseVal = (engRaw[i] / max(engRMS, 1e-9)) * 0.04 * 32768.0
+            let speechVal: Double = (i >= gapStart && i < gapEnd)
+                ? 0
+                : 3500.0 * sin(2.0 * .pi * 440.0 * Double(i) / Double(VoiceAudioChunker.sampleRate))
+            mix[i] = Int16(clamping: Int(round(noiseVal + speechVal)))
+        }
+        let hardCuts = engineChunker.appendSegments(mix)
+        XCTAssertEqual(hardCuts.count, 1)
+        XCTAssertEqual(hardCuts[0].reason, .hardCapSplit)
+        let cutSec = Double(hardCuts[0].samples.count) / Double(VoiceAudioChunker.sampleRate)
+        XCTAssertGreaterThanOrEqual(cutSec, 4.55, "低频发动机轰鸣下多频带谷底应落入 4.60..4.80s 语音空隙，实际：\(cutSec)")
+        XCTAssertLessThanOrEqual(cutSec, 4.85, "低频发动机轰鸣下多频带谷底应落入 4.60..4.80s 语音空隙，实际：\(cutSec)")
     }
 
     func testIMESettingsVoiceASRModeDefaultsAndRoundTrips() throws {
