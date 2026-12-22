@@ -25,15 +25,15 @@ private func ime_sv_free_string(_ text: UnsafeMutablePointer<CChar>?)
 /// 特点：
 /// - 权重文件通过只读 `mmap` 映射，不计入 iOS 键盘扩展的 `phys_footprint`；
 /// - 说话期间经由 `VoiceAudioChunker` 控制实时预览窗口 ≤ 5.5 秒，保证边说边出字；
-/// - 编码器与 CTC 内存优化后 20 秒整段峰值仅 ~51 MiB：单段连续说话（≤ 20 秒）且触发过分段切分时，
-///   在松手结束前额外做一次整段重新识别并用无接缝结果替换分段拼接文本，消除“在说话中间被切断”的断句与错字问题；
+/// - 编码器与 CTC 内存优化后 25 秒整段峰值仅 ~57 MiB：单段连续说话（≤ 25 秒）且触发过分段切分时，
+///   在松手结束前跳过重复尾段解码、直接做一次整段重新识别并用无接缝结果替换分段拼接文本，消除“在说话中间被切断”的断句与错字问题；
 /// - `finish()` / `cancel()` 完成后立即调用 `ime_sv_free` 释放计算图缓冲，把内存交还给后续的本地 LLM 整理或选词。
 @MainActor
 final class SenseVoiceTranscriber {
     nonisolated private static let targetSampleRate: Double = 16_000
     nonisolated private static let inferenceThreads: Int32 = 4
-    /// 整段重解连续音频缓冲上限（20 秒 @ 16 kHz ≈ 640 KB Int16；对应 SenseVoice 峰值内存 ~51 MB）
-    nonisolated private static let maxFullUtteranceSamples: Int = 16_000 * 20
+    /// 整段重解连续音频缓冲上限（25 秒 @ 16 kHz ≈ 800 KB Int16；真模型实测 20 秒峰值 50.8 MiB、30 秒峰值 63.3 MiB，25 秒约 57 MiB）
+    nonisolated private static let maxFullUtteranceSamples: Int = 16_000 * 25
     nonisolated private static let minFullUtteranceSamples: Int = 1_600
 
     /// 跨线程共享的原生句柄与取消标志：所有 `ime_sv_*` 调用都在同一条串行队列上执行，确保无数据竞争。
@@ -134,7 +134,7 @@ final class SenseVoiceTranscriber {
     private var converterInputRate: Double = 0
     private var chunker = VoiceAudioChunker()
     private var committedSegments: [VoiceAudioChunker.CommittedSegment] = []
-    /// 当前连续说话区间的完整 16 kHz PCM 缓冲（至多 20 秒），供结束时整段重解以消除分段切口
+    /// 当前连续说话区间的完整 16 kHz PCM 缓冲（至多 25 秒），供结束时整段重解以消除分段切口
     private var currentSpanPCM: [Int16] = []
     private var spanExceededCap = false
     private var spanDispatchedCount = 0
@@ -242,12 +242,10 @@ final class SenseVoiceTranscriber {
         converter?.reset()
         let segment = chunker.flushSegmentForPause()
         observeChunkerRejections()
-        if let segment {
-            enqueueSegmentDecode(segment)
-        }
-        // 手动暂停前若该段已跨越多个切片且在 20 秒内，在串行解码队列末尾做一次整段重解并重置下一段缓冲
+        // 手动暂停前若该段已跨越多个切片且在 25 秒内，跳过尾段重复解码、直接做一次整段重解（仅在重解失败时回退解码尾段）
+        let totalPausedChunks = spanDispatchedCount + (segment != nil ? 1 : 0)
         let shouldRedecodePaused = !spanExceededCap
-            && spanDispatchedCount >= 2
+            && totalPausedChunks >= 2
             && currentSpanPCM.count >= Self.minFullUtteranceSamples
         let pausedPCM = shouldRedecodePaused ? currentSpanPCM : []
         currentSpanPCM.removeAll(keepingCapacity: false)
@@ -255,15 +253,23 @@ final class SenseVoiceTranscriber {
         spanDispatchedCount = 0
         if shouldRedecodePaused {
             let startIdx = spanStartSegmentIndex
+            let fallbackRejected = hadRejectedBeforeNextDispatch
+            hadRejectedBeforeNextDispatch = false
             let previous = decodeTailTask
             let runtime = self.runtime
             decodeTailTask = Task { @MainActor [weak self] in
                 await previous?.value
                 guard let self, !Task.isCancelled, !runtime.isCancelled else { return }
-                await self.applyFullUtteranceRedecode(samples: pausedPCM, replacingFrom: startIdx, isFinal: false)
+                let ok = await self.applyFullUtteranceRedecode(samples: pausedPCM, replacingFrom: startIdx, isFinal: false)
+                if !ok, let segment {
+                    await self.decodeAndCommitSegment(segment, hadRejectedBefore: fallbackRejected)
+                }
                 self.spanStartSegmentIndex = self.committedSegments.count
             }
         } else {
+            if let segment {
+                enqueueSegmentDecode(segment)
+            }
             let previous = decodeTailTask
             decodeTailTask = Task { @MainActor [weak self] in
                 await previous?.value
@@ -294,29 +300,40 @@ final class SenseVoiceTranscriber {
             }
             let tail = chunker.finishSegment()
             observeChunkerRejections()
-            if let tail {
-                enqueueSegmentDecode(tail)
-            }
 
-            if let pending = decodeTailTask {
-                await pending.value
-                decodeTailTask = nil
-            }
-
-            // 连续说话触发过 ≥ 2 次分段切分且总长 ≤ 20 秒时，在释放模型前做一次整段重新识别，
-            // 用无切口整句替换分段拼接结果（若整段识别失败或为空则保留原有分段拼接兜底）。
+            // 连续说话触发过 ≥ 2 次分段（含尾段）且总长 ≤ 25 秒时，跳过单独解码尾段，直接整段重解以节省收尾等待耗时；
+            // 仅当整段重解失败或返回空串时，才回退解码尾段兜底，保证绝不丢字。
+            let totalSpanChunks = spanDispatchedCount + (tail != nil ? 1 : 0)
             let shouldRedecode = !spanExceededCap
-                && spanDispatchedCount >= 2
+                && totalSpanChunks >= 2
                 && currentSpanPCM.count >= Self.minFullUtteranceSamples
                 && !runtime.isCancelled
             let fullSamples = shouldRedecode ? currentSpanPCM : []
             currentSpanPCM.removeAll(keepingCapacity: false)
+
             if shouldRedecode {
-                await applyFullUtteranceRedecode(
+                let fallbackRejected = hadRejectedBeforeNextDispatch
+                hadRejectedBeforeNextDispatch = false
+                if let pending = decodeTailTask {
+                    await pending.value
+                    decodeTailTask = nil
+                }
+                let ok = await applyFullUtteranceRedecode(
                     samples: fullSamples,
                     replacingFrom: spanStartSegmentIndex,
                     isFinal: true
                 )
+                if !ok, let tail {
+                    await decodeAndCommitSegment(tail, hadRejectedBefore: fallbackRejected)
+                }
+            } else {
+                if let tail {
+                    enqueueSegmentDecode(tail)
+                }
+                if let pending = decodeTailTask {
+                    await pending.value
+                    decodeTailTask = nil
+                }
             }
 
             // 立即释放 SenseVoice 计算图缓冲与 mmap，把内存空间还给后续本地 LLM 语音整理与选词
@@ -397,56 +414,69 @@ final class SenseVoiceTranscriber {
         decodeTailTask = Task { @MainActor [weak self] in
             await previous?.value
             guard let self, !Task.isCancelled, !runtime.isCancelled else { return }
-            let decoded = await runtime.decodeSegment(segment.samples, language: "auto")
-            guard !Task.isCancelled, !runtime.isCancelled else { return }
-            guard let text = decoded else {
-                self.nativeFailureCount += 1
-                if !self.committedSegments.isEmpty {
-                    self.hadGapBeforeNextCommitted = true
-                }
-                return
+            await self.decodeAndCommitSegment(segment, hadRejectedBefore: hadRejectedBefore, alreadyCounted: true)
+        }
+    }
+
+    private func decodeAndCommitSegment(
+        _ segment: VoiceAudioChunker.EmittedSegment,
+        hadRejectedBefore: Bool,
+        alreadyCounted: Bool = false
+    ) async {
+        if !alreadyCounted {
+            dispatchedSegments += 1
+            dispatchedSamples += segment.samples.count
+        }
+        let decoded = await runtime.decodeSegment(segment.samples, language: "auto")
+        guard !Task.isCancelled, !runtime.isCancelled else { return }
+        guard let text = decoded else {
+            nativeFailureCount += 1
+            if !committedSegments.isEmpty {
+                hadGapBeforeNextCommitted = true
             }
-            if text.isEmpty {
-                self.emptyReturnCount += 1
-                if !self.committedSegments.isEmpty {
-                    self.hadGapBeforeNextCommitted = true
-                }
-                return
+            return
+        }
+        if text.isEmpty {
+            emptyReturnCount += 1
+            if !committedSegments.isEmpty {
+                hadGapBeforeNextCommitted = true
             }
-            if VoiceAudioChunker.isMeaningfulTranscript(text) {
-                self.meaningfulSegmentCount += 1
-                let hasGap = !self.committedSegments.isEmpty && (hadRejectedBefore || self.hadGapBeforeNextCommitted)
-                self.hadGapBeforeNextCommitted = false
-                self.committedSegments.append(VoiceAudioChunker.CommittedSegment(
-                    text: text,
-                    reason: segment.reason,
-                    pauseDurationMs: segment.pauseDurationMs,
-                    trailingSilenceMs: segment.trailingSilenceMs,
-                    leadingSilenceMs: segment.leadingSilenceMs,
-                    valleyConfidence: segment.valleyConfidence,
-                    hadInterveningGap: hasGap
-                ))
-                let joined = VoiceAudioChunker.joinCommittedSegments(self.committedSegments, isFinal: false)
-                self.onTranscript(joined)
-            } else {
-                self.filteredEmptyCount += 1
-                if !self.committedSegments.isEmpty {
-                    self.hadGapBeforeNextCommitted = true
-                }
+            return
+        }
+        if VoiceAudioChunker.isMeaningfulTranscript(text) {
+            meaningfulSegmentCount += 1
+            let hasGap = !committedSegments.isEmpty && (hadRejectedBefore || hadGapBeforeNextCommitted)
+            hadGapBeforeNextCommitted = false
+            committedSegments.append(VoiceAudioChunker.CommittedSegment(
+                text: text,
+                reason: segment.reason,
+                pauseDurationMs: segment.pauseDurationMs,
+                trailingSilenceMs: segment.trailingSilenceMs,
+                leadingSilenceMs: segment.leadingSilenceMs,
+                valleyConfidence: segment.valleyConfidence,
+                hadInterveningGap: hasGap
+            ))
+            let joined = VoiceAudioChunker.joinCommittedSegments(committedSegments, isFinal: false)
+            onTranscript(joined)
+        } else {
+            filteredEmptyCount += 1
+            if !committedSegments.isEmpty {
+                hadGapBeforeNextCommitted = true
             }
         }
     }
 
+    @discardableResult
     private func applyFullUtteranceRedecode(
         samples: [Int16],
         replacingFrom startIndex: Int,
         isFinal: Bool
-    ) async {
-        guard !samples.isEmpty, !runtime.isCancelled else { return }
+    ) async -> Bool {
+        guard !samples.isEmpty, !runtime.isCancelled else { return false }
         guard let redecoded = await runtime.decodeSegment(samples, language: "auto"),
               !runtime.isCancelled,
               VoiceAudioChunker.isMeaningfulTranscript(redecoded) else {
-            return
+            return false
         }
         let clampedStart = min(max(0, startIndex), committedSegments.count)
         let hadGap = clampedStart > 0 && (committedSegments[clampedStart...].first?.hadInterveningGap ?? false)
@@ -460,9 +490,13 @@ final class SenseVoiceTranscriber {
             valleyConfidence: 0,
             hadInterveningGap: hadGap
         ))
+        if meaningfulSegmentCount == 0 {
+            meaningfulSegmentCount = 1
+        }
         fullUtteranceRedecoded = true
         let joined = VoiceAudioChunker.joinCommittedSegments(committedSegments, isFinal: isFinal)
         onTranscript(joined)
+        return true
     }
 
     private static func formatSegmentTimeline(_ segments: [VoiceAudioChunker.CommittedSegment]) -> String {
