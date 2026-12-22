@@ -68,7 +68,7 @@ fn run_suite(
     let mut latencies_us: Vec<u128> = Vec::new();
     let mut misses_visible: Vec<(String, String, Vec<String>)> = Vec::new();
 
-    for line in content.lines().skip(1) {
+    for (line_idx, line) in content.lines().enumerate() {
         if let Some(cap) = limit {
             if total >= cap {
                 break;
@@ -76,6 +76,13 @@ fn run_suite(
         }
         let cols: Vec<&str> = line.split('\t').collect();
         if cols.len() < 7 {
+            continue;
+        }
+        if line_idx == 0
+            && (cols[0].eq_ignore_ascii_case("id")
+                || cols[4].eq_ignore_ascii_case("target")
+                || cols[5].eq_ignore_ascii_case("input"))
+        {
             continue;
         }
         let ctx = cols[3];

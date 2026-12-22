@@ -84,11 +84,18 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         created.onLevel = { [weak self] level in self?.rootView.voicePanelIfLoaded?.setLevel(level) }
-        created.onCommit = { [weak self] text in
-            self?.input.commitVoiceTranscript(text)
-            if self?.isVisible == true {
-                self?.aiStorage?.restoreLocalModelIfYielded()
+        created.onCommitWithOriginal = { [weak self] text, original in
+            guard let self else { return }
+            if let original, !original.isEmpty, original != text {
+                self.pendingVoiceOriginal = (committed: text, original: original)
+            } else {
+                self.pendingVoiceOriginal = nil
             }
+            self.input.commitVoiceTranscript(text)
+            if self.isVisible {
+                self.aiStorage?.restoreLocalModelIfYielded()
+            }
+            self.render()
         }
         created.onNotice = { [weak self] note in
             self?.showTemporaryVoiceNotice(note)
@@ -99,6 +106,26 @@ final class KeyboardViewController: UIInputViewController {
 
     private var voiceNotice: String?
     private var voiceNoticeClearTask: Task<Void, Never>?
+    /// 刚刚通过语音整理上屏的文本与整理前原文；仅在下一次输入/切换输入框/点击还原前保留，供工具栏一键还原
+    private var pendingVoiceOriginal: (committed: String, original: String)?
+
+    private func restorePendingVoiceOriginal() {
+        guard let pending = pendingVoiceOriginal else { return }
+        pendingVoiceOriginal = nil
+        feedback.keyDown()
+        let proxy = textDocumentProxy
+        guard let before = proxy.documentContextBeforeInput,
+              before.hasSuffix(pending.committed) else {
+            showTemporaryVoiceNotice("内容已变化，无法还原原文")
+            return
+        }
+        for _ in 0..<pending.committed.count {
+            proxy.deleteBackward()
+        }
+        proxy.insertText(pending.original)
+        input.hostTextDidChange()
+        showTemporaryVoiceNotice("已还原语音原文")
+    }
 
     private func showTemporaryVoiceNotice(_ note: String) {
         voiceNotice = note
@@ -262,6 +289,7 @@ final class KeyboardViewController: UIInputViewController {
             panel.onRetry = { [weak self] in
                 guard let self else { return }
                 self.feedback.keyDown()
+                self.pendingVoiceOriginal = nil
                 self.voiceNotice = nil
                 self.voiceNoticeClearTask?.cancel()
                 self.voice.begin(hasFullAccess: self.effectiveHasFullAccess)
@@ -279,6 +307,9 @@ final class KeyboardViewController: UIInputViewController {
             self.setSettingsExpanded(!self.rootView.isSettingsExpanded)
             self.render()
         }
+        rootView.toolbar.onRestoreOriginal = { [weak self] in
+            self?.restorePendingVoiceOriginal()
+        }
         rootView.toolbar.onToggleVoice = { [weak self] in
             guard let self else { return }
             self.ensureSettingsLoaded()
@@ -286,6 +317,7 @@ final class KeyboardViewController: UIInputViewController {
             if self.voiceStorage?.isActive == true {
                 self.voiceStorage?.finish()
             } else {
+                self.pendingVoiceOriginal = nil
                 self.setSettingsExpanded(false)
                 self.voiceNotice = nil
                 self.voiceNoticeClearTask?.cancel()
@@ -312,6 +344,7 @@ final class KeyboardViewController: UIInputViewController {
             guard let self else { return }
             self.ensureSettingsLoaded()
             self.feedback.keyDown()
+            self.pendingVoiceOriginal = nil
             self.input.commitIdlePrediction(word)
         }
         rootView.toolbar.onIdlePredictionTouchChanged = { [weak self] touching in
@@ -556,6 +589,7 @@ final class KeyboardViewController: UIInputViewController {
         appearSetupPending = false
         resignedWhileVisible = false
         hostInterrupted = true
+        pendingVoiceOriginal = nil
         voiceStorage?.cancel()
         rootView.keyboard.cancelActiveTouches()
         saveCurrentComposition()
@@ -684,6 +718,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func syncField(policy: RestorePolicy = .immediate) {
+        pendingVoiceOriginal = nil
         voiceStorage?.cancel()
         pendingDeferredRestore = nil
         let previousDocID = documentID
@@ -850,10 +885,22 @@ final class KeyboardViewController: UIInputViewController {
                 rootView.layoutIfNeeded()
             }
         }
+        let showSettings = !composing && !voiceActive && rootView.isSettingsExpanded
+        let showSymbols = page == .symbols
+        let canRestoreVoiceOriginal = pendingVoiceOriginal != nil
+            && !composing
+            && !voiceActive
+            && !showSettings
+            && !showSymbols
+            && !rootView.keyboard.isTrackpadActive
+        if canRestoreVoiceOriginal && voiceNotice == nil {
+            status = "已整理语音"
+        }
         #if DEBUG
         status += Self.memoryStatus
         #endif
         rootView.toolbar.setStatus(status)
+        rootView.toolbar.setRestoreOriginalVisible(canRestoreVoiceOriginal)
         rootView.toolbar.setVoiceControl(visible: settings.voiceInput && !composing, active: voiceActive)
         let unfoldedAccessory: IdleToolbarView.UnfoldedAccessory
         if !unfolded {
@@ -864,12 +911,10 @@ final class KeyboardViewController: UIInputViewController {
             unfoldedAccessory = .splitKeyboard(isSplit: split)
         }
         rootView.toolbar.setUnfoldedAccessory(unfoldedAccessory)
-        let showSettings = !composing && !voiceActive && rootView.isSettingsExpanded
         rootView.toolbar.setPanelOpen(showSettings, notice: panelNotice)
         if showSettings {
             rootView.settingsPanel.apply(makeSettingsPanelState(landscape: landscape, isUnfolded: unfolded))
         }
-        let showSymbols = page == .symbols
         rootView.isSymbolPanelVisible = showSymbols
         if showSymbols {
             rootView.symbolPanel.apply(.init(category: symbolCategory, isLocked: isSymbolPanelLocked, landscape: landscape))
@@ -899,6 +944,7 @@ final class KeyboardViewController: UIInputViewController {
                 && !rootView.keyboard.isTrackpadActive
                 && voiceNotice == nil
                 && lexiconNote == nil
+                && !canRestoreVoiceOriginal
             if showPortraitIdlePredictions {
                 input.refreshIdlePredictions(limit: 16)
                 rootView.toolbar.setIdlePredictions(input.idlePredictions)
@@ -1049,6 +1095,7 @@ final class KeyboardViewController: UIInputViewController {
 extension KeyboardViewController: KeyboardViewDelegate {
     func keyboardView(_ keyboardView: KeyboardView, didTrigger action: KeyAction) {
         ensureSettingsLoaded()
+        pendingVoiceOriginal = nil
         switch action {
         case .letter(let c):
             restoreDeferredPendingCompositionIfNeeded()
@@ -1116,6 +1163,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
 
     func keyboardView(_ keyboardView: KeyboardView, didSelectT9Punctuation symbol: String) {
         ensureSettingsLoaded()
+        pendingVoiceOriginal = nil
         input.typeLiteral(symbol)
     }
 
@@ -1126,6 +1174,7 @@ extension KeyboardViewController: KeyboardViewDelegate {
 
     func keyboardView(_ keyboardView: KeyboardView, didTriggerT9Key digit: Character, altDigit: Character?, altPenalty: Float) {
         ensureSettingsLoaded()
+        pendingVoiceOriginal = nil
         restoreDeferredPendingCompositionIfNeeded()
         if isVisible { aiStorage?.restoreLocalModelIfYielded() }
         input.typeT9Key(digit, altDigit: altDigit, altPenalty: altPenalty)
@@ -1174,6 +1223,7 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
 
     func t9CandidatePanel(_ panel: T9CandidatePanelView, didSelectIdleWord word: String) {
         ensureSettingsLoaded()
+        pendingVoiceOriginal = nil
         input.commitIdlePrediction(word)
     }
 

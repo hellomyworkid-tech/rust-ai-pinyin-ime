@@ -368,11 +368,12 @@ impl ImeCoreEngine {
             pinned_segments,
             t9_soft_anchors,
         );
-        if pinned_segments.is_empty() && t9_soft_anchors.is_empty() {
-            self.apply_trigram_postprocess(
+        if t9_soft_anchors.is_empty() {
+            self.apply_trigram_postprocess_with_pins(
                 input,
                 surrounding_context,
                 true,
+                pinned_segments,
                 locked_syllables,
                 &mut candidates,
             );
@@ -589,12 +590,13 @@ impl ImeCoreEngine {
             &self.decoder_config,
             pinned_segments,
         );
-        if pinned_segments.is_empty() && self.shuangpin == ShuangpinScheme::None {
+        if self.shuangpin == ShuangpinScheme::None {
             let empty_locks = HashMap::new();
-            self.apply_trigram_postprocess(
+            self.apply_trigram_postprocess_with_pins(
                 input,
                 surrounding_context,
                 false,
+                pinned_segments,
                 &empty_locks,
                 &mut candidates,
             );
@@ -604,6 +606,298 @@ impl ImeCoreEngine {
             candidates,
             lattice_edge_count,
             elapsed: start.elapsed(),
+        }
+    }
+
+    /// 当用户已选定句首连续前缀词（`pinned_segments` 覆盖 `0..pin_end`）时，把已选前缀拼入上文，
+    /// 对剩余未锁定拼音 `input[pin_end..]` 继续运行三元语言模型，解决「选了第一个词以后三元停用」的问题。
+    fn apply_trigram_postprocess_with_pins(
+        &self,
+        input: &str,
+        surrounding_context: &str,
+        is_t9: bool,
+        pinned_segments: &HashMap<usize, (usize, String)>,
+        locked_syllables: &HashMap<usize, (usize, String)>,
+        candidates: &mut Vec<Candidate>,
+    ) {
+        if pinned_segments.is_empty() {
+            self.apply_trigram_postprocess(
+                input,
+                surrounding_context,
+                is_t9,
+                locked_syllables,
+                candidates,
+            );
+            return;
+        }
+        let Some(lm) = self.trigram_lm.as_ref() else {
+            return;
+        };
+        if candidates.is_empty() {
+            return;
+        }
+
+        // 仅处理从 0 开始的连续已选前缀（中间跳跃局部改词仍由原规则/局部引擎处理）
+        let mut pins: Vec<(usize, usize, &str)> = pinned_segments
+            .iter()
+            .map(|(&s, (e, t))| (s, *e, t.as_str()))
+            .collect();
+        pins.sort_by_key(|&(s, _, _)| s);
+        let bytes = input.as_bytes();
+        let mut cursor = 0usize;
+        let mut pinned_text = String::new();
+        for (s, e, t) in pins {
+            while cursor < bytes.len() && bytes[cursor] == b'\'' {
+                cursor += 1;
+            }
+            if s != cursor || e <= s || e > input.len() || t.is_empty() {
+                return;
+            }
+            pinned_text.push_str(t);
+            cursor = e;
+        }
+        while cursor < bytes.len() && bytes[cursor] == b'\'' {
+            cursor += 1;
+        }
+        let pin_end = cursor;
+        if pin_end == 0 || pin_end >= input.len() {
+            return;
+        }
+        let rem_input = &input[pin_end..];
+        if rem_input.len() < 2 {
+            return;
+        }
+        if is_t9 {
+            if !crate::t9::is_t9_input(rem_input) {
+                return;
+            }
+        } else if !rem_input
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'\'')
+        {
+            return;
+        }
+        // 若存在跨越 pin_end 的音节锁则安全跳过
+        if locked_syllables
+            .iter()
+            .any(|(&ls, &(le, _))| ls < pin_end && le > pin_end)
+        {
+            return;
+        }
+        let rem_locks: HashMap<usize, (usize, String)> = locked_syllables
+            .iter()
+            .filter_map(|(&ls, (le, syl))| {
+                (ls >= pin_end && *le > ls).then(|| (ls - pin_end, (*le - pin_end, syl.clone())))
+            })
+            .collect();
+
+        let top_is_fuzzy_or_misread =
+            candidates[0].tag.starts_with("[纠错") || candidates[0].tag.starts_with("[错音");
+        let input_len = input.len();
+        if candidates[0].consumed_len != input_len
+            || !candidates[0].text.starts_with(&pinned_text)
+            || candidates[0].text.is_ascii()
+            || candidates[0].tag.starts_with("[记忆")
+            || matches!(
+                candidates[0].tag.as_str(),
+                "[中英混输]" | "[英文]" | "[简拼]"
+            )
+        {
+            return;
+        }
+        let has_exact_full_chinese = candidates.iter().any(|c| {
+            c.consumed_len == input_len
+                && c.text.starts_with(&pinned_text)
+                && !c.text.is_ascii()
+                && !c.tag.starts_with("[纠错")
+                && !c.tag.starts_with("[错音")
+                && !matches!(c.tag.as_str(), "[中英混输]" | "[英文]" | "[简拼]")
+        });
+        if top_is_fuzzy_or_misread && !(is_t9 && has_exact_full_chinese) {
+            return;
+        }
+
+        let combined_ctx = format!("{surrounding_context}{pinned_text}");
+        let tri = crate::trigram_decoder::decode_trigram(
+            lm,
+            &self.lexicon,
+            rem_input,
+            &combined_ctx,
+            is_t9,
+            &rem_locks,
+            12,
+        );
+        if tri.candidates.is_empty() {
+            return;
+        }
+
+        for c in candidates.iter_mut() {
+            if c.consumed_len == input_len
+                && c.text.starts_with(&pinned_text)
+                && !c.text.is_ascii()
+                && !c.tag.starts_with("[纠错")
+                && !c.tag.starts_with("[错音")
+            {
+                let rem_text = &c.text[pinned_text.len()..];
+                let sc = tri
+                    .score_by_text
+                    .get(rem_text)
+                    .copied()
+                    .unwrap_or(tri.floor_score);
+                c.trigram_score = Some(sc);
+            }
+        }
+
+        // 从当前首选克隆已锁定前缀的精确分词与音节跨度，拼合剩余段三元路径时保持字节跨度 100% 连续
+        let prefix_seg_spans: Vec<SegmentSpan> = candidates[0]
+            .segment_spans
+            .iter()
+            .filter(|sp| sp.end <= pin_end)
+            .cloned()
+            .collect();
+        let prefix_syl_spans: Vec<SegmentSpan> = candidates[0]
+            .syllable_spans
+            .iter()
+            .filter(|sp| sp.end <= pin_end)
+            .cloned()
+            .collect();
+        let prefix_preedit = prefix_seg_spans
+            .iter()
+            .map(|sp| sp.code_key.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let prefix_segments: Vec<String> = prefix_seg_spans
+            .iter()
+            .map(|sp| sp.text.clone())
+            .collect();
+
+        let build_combined =
+            |tp: &crate::trigram_decoder::TrigramPath, l1_cost: f32, tag: &str| -> Candidate {
+                let mut rem = tp.into_candidate(&self.lexicon, rem_input, l1_cost, tag);
+                for sp in &mut rem.segment_spans {
+                    sp.start += pin_end;
+                    sp.end += pin_end;
+                }
+                for sp in &mut rem.syllable_spans {
+                    sp.start += pin_end;
+                    sp.end += pin_end;
+                }
+                let mut full_seg_spans = prefix_seg_spans.clone();
+                full_seg_spans.extend(rem.segment_spans);
+                let mut full_syl_spans = prefix_syl_spans.clone();
+                full_syl_spans.extend(rem.syllable_spans);
+                let mut full_segments = prefix_segments.clone();
+                full_segments.extend(rem.segments);
+                let preedit = if prefix_preedit.is_empty() {
+                    rem.preedit
+                } else if rem.preedit.is_empty() {
+                    prefix_preedit.clone()
+                } else {
+                    format!("{prefix_preedit} {}", rem.preedit)
+                };
+                Candidate {
+                    text: format!("{pinned_text}{}", rem.text),
+                    preedit,
+                    consumed_len: input_len,
+                    l1_cost,
+                    final_score: 100.0 - l1_cost,
+                    ai_boosted: false,
+                    tag: tag.to_string(),
+                    pronunciation_hint: None,
+                    segments: full_segments,
+                    segment_spans: full_seg_spans,
+                    syllable_spans: full_syl_spans,
+                    l1_colloc_bonus: 0.0,
+                    l1_inferred_colloc_bonus: 0.0,
+                    l1_reading_penalty: rem.l1_reading_penalty,
+                    trigram_score: Some(tp.score),
+                }
+            };
+
+        let rule0_has_explicit_user_choice = candidates[0]
+            .segment_spans
+            .iter()
+            .filter(|sp| sp.start >= pin_end)
+            .any(|sp| {
+                let raw_slice = input.get(sp.start..sp.end).unwrap_or("");
+                self.user_dict.explicit_choice_count(raw_slice, &sp.text) > 0
+                    || self.user_dict.explicit_choice_count(&sp.code_key, &sp.text) > 0
+            });
+        let rule0_uses_supplement_word = candidates[0]
+            .segment_spans
+            .iter()
+            .filter(|sp| sp.start >= pin_end)
+            .any(|sp| {
+                !sp.text.is_empty()
+                    && !sp.text.is_ascii()
+                    && sp.text.chars().count() >= 2
+                    && self
+                        .lexicon
+                        .syllable_trie()
+                        .exact_lookup(&sp.code_key)
+                        .iter()
+                        .all(|id| self.lexicon.entry(id).text() != sp.text)
+            });
+
+        let rule0_l1_cost = candidates[0].l1_cost;
+        let tri_top = &tri.candidates[0];
+        let tri_top_full_text = format!("{pinned_text}{}", tri_top.text);
+        let tri_rule0 = candidates[0].trigram_score.unwrap_or(tri.floor_score);
+        let r0_ev = (candidates[0].l1_colloc_bonus.max(0.0)
+            + candidates[0].l1_inferred_colloc_bonus.max(0.0))
+        .min(6.0);
+        let tri_in_l1_pos = candidates.iter().position(|c| {
+            c.consumed_len == input_len && c.text == tri_top_full_text && !c.tag.starts_with("[纠错")
+        });
+        let ev_advantage = if let Some(pos) = tri_in_l1_pos {
+            let t_ev = (candidates[pos].l1_colloc_bonus.max(0.0)
+                + candidates[pos].l1_inferred_colloc_bonus.max(0.0))
+            .min(6.0);
+            (r0_ev - t_ev).max(0.0)
+        } else if candidates[0].text[pinned_text.len()..].chars().count() <= 6 && r0_ev >= 1.5 {
+            r0_ev
+        } else {
+            0.0
+        };
+        let effective_margin =
+            crate::trigram_decoder::TRIGRAM_FIRST_FRAME_MARGIN + ev_advantage * 1.5;
+
+        if !top_is_fuzzy_or_misread
+            && !rule0_has_explicit_user_choice
+            && !rule0_uses_supplement_word
+            && tri_top_full_text != candidates[0].text
+            && (tri_top.score - tri_rule0) >= effective_margin
+        {
+            let promoted = if let Some(pos) = tri_in_l1_pos {
+                let mut c = candidates.remove(pos);
+                if c.tag == "[整句备选]" {
+                    c.tag = "[整句]".to_string();
+                }
+                c.l1_cost = rule0_l1_cost;
+                c.final_score = 100.0 - rule0_l1_cost;
+                c.trigram_score = Some(tri_top.score);
+                c
+            } else {
+                build_combined(tri_top, rule0_l1_cost, "[整句]")
+            };
+            candidates.insert(0, promoted);
+        }
+
+        for tp in tri
+            .candidates
+            .iter()
+            .take(crate::trigram_decoder::TRIGRAM_POOL_SUPPLEMENT_MAX)
+        {
+            let full_text = format!("{pinned_text}{}", tp.text);
+            if candidates
+                .iter()
+                .any(|c| c.consumed_len == input_len && c.text == full_text)
+            {
+                continue;
+            }
+            let gap = (tri_top.score - tp.score).max(0.05);
+            let synth_cost = rule0_l1_cost + 2.5 + gap * 1.5;
+            candidates.push(build_combined(tp, synth_cost, "[三元备选]"));
         }
     }
 

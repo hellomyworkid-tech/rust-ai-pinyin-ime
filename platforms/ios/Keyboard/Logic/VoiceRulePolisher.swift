@@ -22,6 +22,12 @@ enum VoiceRulePolisher {
         "我们", "你们", "他们", "咱们", "今天", "明天", "后天", "昨天", "上午", "下午", "晚上",
         "一共", "大家", "其实", "另外", "如果", "因为", "所以", "但是",
     ]
+    /// 紧跟无停顿前导语气词后的「嗯那个…」仅在后接非名词整句起手词时视为口头禅
+    /// （保护「嗯那个人是谁啊」「嗯那个苹果是我的」「嗯，那个方案我看过了」「呃，那个男的是谁」等指示代词）
+    private static let safeNaGeAfterFillerStarters = [
+        "我们", "你们", "他们", "咱们", "我", "把", "这个", "今天", "明天", "后天", "昨天",
+        "上午", "下午", "晚上", "大家", "其实", "另外", "如果", "因为", "所以", "但是",
+    ]
     /// 句中「就是说」后面紧接以下语素时属于真实词语（「说明书」「说服」「说话」「说说」「说法」等），严禁拆词误删
     private static let blockedShuoCompoundFollowers: Set<Character> = [
         "明", "服", "话", "法", "说", "书", "唱", "笑", "谎", "媒", "情", "辞", "词",
@@ -31,8 +37,22 @@ enum VoiceRulePolisher {
     private static let blockedJiuShiShuoPreceders: Set<Character> = [
         "也", "这", "那", "不", "的", "思",
     ]
-    /// 「然后呢」前面紧邻转述动词（「他问我然后呢我说没了」）时为引述词，不可误删
-    private static let reportingRanHouNePreceders = ["问我", "问你", "问他", "问她", "问", "说", "讲", "听", "答", "回"]
+    /// 「然后呢」前面紧邻转述动词（「他问我然后呢我说没了」「老师说，然后呢…」「我想问一下然后呢怎么办」）时为引述词，不可误删
+    private static let reportingRanHouNePreceders = [
+        "问一下", "问一问", "问问", "问我", "问你", "问他", "问她", "问", "说", "讲", "听", "答", "回",
+    ]
+    /// 显式改口共享锚点中禁止用作替换锚点的时间/条件/代词前缀
+    /// （防止「他说周五交，不对，周五我不在」「他今天来，不对，今天是周日」「如果答错了，不对，如果没答…」被误删前半句）
+    private static let blockedRepairAnchorPrefixes = [
+        "今天", "明天", "后天", "昨天", "前天",
+        "周一", "周二", "周三", "周四", "周五", "周六", "周日", "周天",
+        "星期", "礼拜", "上午", "下午", "晚上", "早上", "中午",
+        "如果", "要是", "假如", "因为", "所以", "但是", "不过", "虽然",
+        "我们", "你们", "他们", "她们", "咱们", "大家", "这个", "那个",
+    ]
+    private static let repairAspectParticles: Set<String> = [
+        "了", "过", "着", "的", "吗", "呢", "吧", "啊", "呀",
+    ]
 
     private static let punctuationChars: Set<Character> = ["，", ",", "、", "。", "？", "?", "！", "!", "；", ";", "：", ":"]
     private static let clauseBreakChars: Set<Character> = ["，", ",", "、", "。", "？", "?", "！", "!", "；", ";", "：", ":"]
@@ -40,8 +60,10 @@ enum VoiceRulePolisher {
     private static let stutterTwoCharRegex = try! NSRegularExpression(
         pattern: "(这个|那个|就是|然后|因为|所以|我们|你们|他们|如果|但是|其实)(?:[，,、\\s]*\\1)+"
     )
+    /// 单字口吃折叠：仅对「呃/额」2 次及以上折叠；代词与「嗯」必须 3 次及以上才折叠，
+    /// 绝不误删「你告诉我我就去」「你给他他会要吗」「我把书给你你看完还我」「那那个怎么办」中的相邻双字
     private static let stutterOneCharRegex = try! NSRegularExpression(
-        pattern: "([我你他她它这那呃额])\\1+|(嗯)\\2{2,}"
+        pattern: "([呃额])\\1+|([我你他她它这那嗯])\\2{2,}"
     )
     private static let leadingIsolatedErRegex = try! NSRegularExpression(
         pattern: "^呃+\\s*[，,、。\\.…]+\\s*"
@@ -179,6 +201,7 @@ enum VoiceRulePolisher {
     private static func stripLeadingFillers(_ input: String, initialStripped: Bool = false) -> String {
         var current = input
         var strippedAnyFiller = initialStripped
+        var hadPauseAfterLastFiller = initialStripped
 
         while true {
             var changed = false
@@ -188,6 +211,7 @@ enum VoiceRulePolisher {
                 let trimmed = dropLeadingPauses(current)
                 if trimmed != current, hasSubstantialContent(trimmed) {
                     current = trimmed
+                    hadPauseAfterLastFiller = true
                     changed = true
                 }
             }
@@ -195,10 +219,12 @@ enum VoiceRulePolisher {
             // 1) 句首多字口头禅（就是说 / 怎么说呢 / 然后呢 / 其实呢）
             for filler in leadingDiscourseFillers {
                 if current.hasPrefix(filler) {
-                    let rest = dropLeadingPauses(String(current.dropFirst(filler.count)))
+                    let afterFiller = String(current.dropFirst(filler.count))
+                    let rest = dropLeadingPauses(afterFiller)
                     if hasSubstantialContent(rest) {
                         current = rest
                         strippedAnyFiller = true
+                        hadPauseAfterLastFiller = rest != afterFiller
                         changed = true
                         break
                     }
@@ -239,6 +265,7 @@ enum VoiceRulePolisher {
                     if hasSubstantialContent(rest) {
                         current = rest
                         strippedAnyFiller = true
+                        hadPauseAfterLastFiller = rest != afterFiller
                         changed = true
                         break
                     }
@@ -246,19 +273,29 @@ enum VoiceRulePolisher {
             }
             if changed { continue }
 
-            // 3) 句首「那个」：仅在前面已去过语气词（如「嗯那个…」），或后跟停顿且接明确整句起手词时删除；
-            // 保护「那个就行」「那个让人很头疼」「那个给你留着」「那个先放着」「那个，放这里」等指示代词
+            // 3) 句首「那个」：保守收紧，避免误删指示代词（「嗯，那个方案我看过了」「呃，那个男的是谁」「嗯那个苹果是我的」等）：
+            // - 若「那个」后有停顿标点：要求后接明确起句词（如「那个，今天的会…」「呃，那个，把这个…」）；
+            // - 若「那个」后无停顿标点：仅在前导语气词与「那个」直接连说（如「嗯那个我明天…」「嗯那个把这个…」）且后接非名词起句词时删除。
             if current.hasPrefix("那个") {
                 let after = String(current.dropFirst(2))
                 let afterTrimmed = dropLeadingPauses(after)
                 let followedByPause = after.first.map { $0 == "，" || $0 == "," || $0 == "、" || $0 == " " } ?? false
-                let followedByPauseClauseStarter = followedByPause
-                    && safeNaGePauseClauseStarters.contains { afterTrimmed.hasPrefix($0) }
+                let startsWithSafeAfterFiller = safeNaGeAfterFillerStarters.contains { afterTrimmed.hasPrefix($0) }
+                    && !afterTrimmed.hasPrefix("我的")
+                let allowWithPause = followedByPause
                     && contentCount(afterTrimmed) >= 5
-                if (strippedAnyFiller || followedByPauseClauseStarter),
+                    && (safeNaGePauseClauseStarters.contains { afterTrimmed.hasPrefix($0) }
+                        || (strippedAnyFiller && startsWithSafeAfterFiller))
+                let allowFusedAfterFiller = strippedAnyFiller
+                    && !hadPauseAfterLastFiller
+                    && !followedByPause
+                    && startsWithSafeAfterFiller
+                    && contentCount(afterTrimmed) >= 4
+                if (allowWithPause || allowFusedAfterFiller),
                    hasSubstantialContent(afterTrimmed) {
                     current = afterTrimmed
                     strippedAnyFiller = true
+                    hadPauseAfterLastFiller = followedByPause
                     changed = true
                 }
             }
@@ -290,9 +327,17 @@ enum VoiceRulePolisher {
                 continue
             }
             let unit = String(out[grpRange])
+            let before = out[..<fullRange.lowerBound]
+            let after = out[fullRange.upperBound...]
+            // 句尾无后续内容的提及/引述（如「我说的是然后然后」）不折叠
+            guard contentCount(String(after)) >= 1 else {
+                continue
+            }
+            // 「这个这个都给我来一份」表示枚举多件，不折叠
+            if (unit == "这个" || unit == "那个"), after.hasPrefix("都") {
+                continue
+            }
             if unit == "就是" {
-                let before = out[..<fullRange.lowerBound]
-                let after = out[fullRange.upperBound...]
                 let atClauseStart = before.isEmpty || before.last.map({ clauseBreakChars.contains($0) }) == true
                 let followedByBreak = after.isEmpty || after.first.map({ clauseBreakChars.contains($0) }) == true
                 if atClauseStart && followedByBreak {
@@ -354,10 +399,11 @@ enum VoiceRulePolisher {
                    blockedShuoCompoundFollowers.contains(nextChar) {
                     continue
                 }
-                // 仅当位于分句标点之后（如「今天的情况，就是说上午…」）或简短问候语之后（如「大家好就是说我们…」）时才清理
+                // 仅当紧跟简短问候语之后（如「大家好就是说我们…」）才清理无右侧停顿的「就是说」；
+                // 双侧逗号夹住的「，就是说，」与「呢就是说」由上方规则处理，避免误删「他没来，就是说他生病了」「你说你不去，就是说我们也不用去了」等推理连词。
                 let afterClauseBreak = before.isEmpty || before.last.map({ clauseBreakChars.contains($0) }) == true
                 let afterGreeting = isShortGreeting(before)
-                guard afterClauseBreak || afterGreeting else {
+                guard afterGreeting else {
                     continue
                 }
 
@@ -385,8 +431,9 @@ enum VoiceRulePolisher {
                 let before = String(text[..<swiftRange.lowerBound])
                 let after = String(text[swiftRange.upperBound...])
                 guard contentCount(before) >= 2, contentCount(after) >= 2 else { continue }
-                // 保护转述引语中的「他问我然后呢我说没了」
-                if reportingRanHouNePreceders.contains(where: { before.hasSuffix($0) }) {
+                // 保护转述引语中的「他问我然后呢我说没了」「老师说，然后呢要写一篇作文」「我想问一下然后呢怎么办」
+                let trimmedBefore = trimTrailingClauseBreaks(before)
+                if reportingRanHouNePreceders.contains(where: { trimmedBefore.hasSuffix($0) }) {
                     continue
                 }
                 let sep = before.last.map({ clauseBreakChars.contains($0) }) == true ? "" : "，"
@@ -442,10 +489,18 @@ enum VoiceRulePolisher {
             for anchorLen in stride(from: maxAnchorLen, through: 2, by: -1) {
                 let anchor = String(afterChars[0..<anchorLen])
                 guard !anchor.contains(where: { punctuationChars.contains($0) }) else { continue }
+                // 禁止用时间/星期/条件/人称代词做共享锚点（「他说周五交，不对，周五我不在」「他今天来，不对，今天是周日」「如果答错了，不对，如果没答…」）
+                guard !blockedRepairAnchorPrefixes.contains(where: { anchor.hasPrefix($0) }) else { continue }
+                let afterAnchor = String(afterChars[anchorLen...])
+                // 保护「我把钥匙给你了，不对，给你的是门卡」这类「锚点+的…」定语转折结构
+                guard !afterAnchor.hasPrefix("的") else { continue }
                 if let idx = findAnchorInClauseTail(anchor, in: before) {
                     let replacedSpan = String(before[before.index(idx, offsetBy: anchor.count)...])
+                    // 若后半句直接以「锚点 + 被替片段」原样开头（如「二十块，不对，二十块是运费」「八十分，错了，八十分是他弟弟」），
+                    // 说明原值并未被替换，而是重复原值做补充说明，绝不可当改口截断
+                    guard !after.hasPrefix(anchor + replacedSpan) else { continue }
                     let replacedLen = contentCount(replacedSpan)
-                    if replacedLen >= 1 && replacedLen <= 10 {
+                    if replacedLen >= 1 && replacedLen <= 10 && !repairAspectParticles.contains(replacedSpan) {
                         return String(before[..<idx]) + after
                     }
                 }
@@ -456,8 +511,14 @@ enum VoiceRulePolisher {
         let afterCore = stripRepairCopula(after)
         for pair in slotPairs {
             if let endMatch = firstMatch(pair.end, in: before),
-               firstMatch(pair.start, in: afterCore) != nil,
-               let endRange = Range(endMatch.range, in: before) {
+               let startMatch = firstMatch(pair.start, in: afterCore),
+               let endRange = Range(endMatch.range, in: before),
+               let startRange = Range(startMatch.range, in: afterCore) {
+                let beforeSlot = String(before[endRange])
+                let afterSlot = String(afterCore[startRange])
+                let afterRemainder = String(afterCore[startRange.upperBound...])
+                // 前后槽位值相同（如「三点…三点」「今天…今天」）或后半句槽位做「是」字主语（「今天是周日」）时绝不是改口
+                guard beforeSlot != afterSlot, !afterRemainder.hasPrefix("是") else { continue }
                 return String(before[..<endRange.lowerBound]) + afterCore
             }
         }
@@ -467,15 +528,28 @@ enum VoiceRulePolisher {
            let beforeUnitRange = Range(endMatch.range(at: 2), in: before),
            let afterUnitRange = Range(startMatch.range(at: 2), in: afterCore),
            before[beforeUnitRange] == afterCore[afterUnitRange],
-           let endRange = Range(endMatch.range, in: before) {
-            return String(before[..<endRange.lowerBound]) + afterCore
+           let endRange = Range(endMatch.range, in: before),
+           let startRange = Range(startMatch.range, in: afterCore) {
+            let beforeSlot = String(before[endRange])
+            let afterSlot = String(afterCore[startRange])
+            let afterRemainder = String(afterCore[startRange.upperBound...])
+            // 保护「二十块，不对，二十块是运费」「八十分，错了，八十分是他弟弟」「五次，错了，三次是手滑」
+            if beforeSlot != afterSlot && !afterRemainder.hasPrefix("是") {
+                return String(before[..<endRange.lowerBound]) + afterCore
+            }
         }
 
         // 2b) 纯数词槽位改口（例：「价格是三百，不对，是五百」→「价格是五百」）
         if let endMatch = firstMatch(bareNumberEndRegex, in: before),
            let numRange = Range(endMatch.range(at: 1), in: before),
-           firstMatch(bareNumberStartRegex, in: afterCore) != nil {
-            return String(before[..<numRange.lowerBound]) + afterCore
+           let startMatch = firstMatch(bareNumberStartRegex, in: afterCore),
+           let afterNumRange = Range(startMatch.range(at: 1), in: afterCore) {
+            let beforeNum = String(before[numRange])
+            let afterNum = String(afterCore[afterNumRange])
+            let afterRemainder = String(afterCore[afterNumRange.upperBound...])
+            if beforeNum != afterNum && !afterRemainder.hasPrefix("是") {
+                return String(before[..<numRange.lowerBound]) + afterCore
+            }
         }
 
         // 3) 短前句被「改成 / 换成 / 还是」整体推翻（例：「明天下午，不对不对，改成周五开会」）
@@ -537,6 +611,20 @@ enum VoiceRulePolisher {
             }
         }
         return String(text[idx...])
+    }
+
+    private static func trimTrailingClauseBreaks(_ text: String) -> String {
+        var end = text.endIndex
+        while end > text.startIndex {
+            let prev = text.index(before: end)
+            let ch = text[prev]
+            if clauseBreakChars.contains(ch) || ch.isWhitespace {
+                end = prev
+            } else {
+                break
+            }
+        }
+        return String(text[..<end])
     }
 
     private static func isASCIIPunct(_ str: String) -> Bool {

@@ -131,7 +131,7 @@ final class KeyboardSmokeTests: XCTestCase {
         screenshot("light-numbers")
         tap("1")
         tap("。")
-        waitForText("你好你ok1。")
+        waitForText("你好你ok1.")
         tap("符号")
         let backFromSymbols = app.buttons["返回"].firstMatch
         let lockSymbols = app.buttons["锁定符号面板"].firstMatch
@@ -169,9 +169,9 @@ final class KeyboardSmokeTests: XCTestCase {
         mathTab.tap()
         tap("≠")
         tap("∞")
-        waitForText("你好你ok1。≠∞")
+        waitForText("你好你ok1.≠∞")
         app.buttons["删除"].firstMatch.tap()
-        waitForText("你好你ok1。≠")
+        waitForText("你好你ok1.≠")
         XCTAssertTrue(backFromSymbols.exists, "锁定状态下点选符号不应退出面板")
 
         // 解锁后点选一个英文半角符号：中文模式下也原样上屏（不转全角），并自动返回字母主键盘
@@ -179,7 +179,7 @@ final class KeyboardSmokeTests: XCTestCase {
         XCTAssertEqual(lockSymbols.value as? String, "未锁定")
         app.buttons["常用符号"].firstMatch.tap()
         tap("_")
-        waitForText("你好你ok1。≠_")
+        waitForText("你好你ok1.≠_")
         XCTAssertTrue(key("q").waitForExistence(timeout: 2), "未锁定时点选符号后应自动回到主键盘")
 
         // 字母页上划输入数字与标点：q→1、x→.、t→5、b→？、，→。
@@ -188,7 +188,7 @@ final class KeyboardSmokeTests: XCTestCase {
         swipeUpKey("t")
         swipeUpKey("b")
         swipeUpKey("，")
-        waitForText("你好你ok1。≠_1.5？。")
+        waitForText("你好你ok1.≠_1.5？。")
     }
 
     private func syllableChip(_ label: String) -> XCUIElement {
@@ -343,8 +343,8 @@ final class KeyboardSmokeTests: XCTestCase {
         waitForText("今天天气很好馄饨受众人群人设符合女频短剧")
     }
 
-    /// 上文决定同音词：输入框里已有「宪法保障公民的合法」，打 quanli，首选应是带 AI 标记的「权利」
-    /// （不带上文时首选是「权力」或「全力」）。这一条走的是引擎的规则重排，不需要模型。
+    /// 上文决定同音词：输入框里已有「宪法保障公民的合法」，打 quanli，首选应是「权利」
+    /// （不带上文时首选是「权力」或「全力」）。1.3.3 起仅本地模型改选时标 AI 标记，这一条走规则重排，不需要模型。
     func testContextDecidesHomophone() {
         app.terminate()
         app.launchEnvironment["HOST_TEST_TEXT"] = "宪法保障公民的合法"
@@ -356,10 +356,10 @@ final class KeyboardSmokeTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.5)
 
         type("quanli")
-        let boosted = app.buttons["权利，AI 推荐"].firstMatch
-        XCTAssertTrue(boosted.waitForExistence(timeout: 3), "首选应是带 AI 标记的「权利」")
+        let candidate = app.buttons["权利"].firstMatch
+        XCTAssertTrue(candidate.waitForExistence(timeout: 3), "首选应是「权利」")
         screenshot("light-ai-boosted")
-        boosted.tap()
+        candidate.tap()
         waitForText("宪法保障公民的合法权利")
     }
 

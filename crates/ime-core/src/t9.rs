@@ -229,6 +229,18 @@ pub fn can_segment_t9_as_clean_syllables(s: &str) -> bool {
     has_digit && dp[0]
 }
 
+/// 若去掉末尾 1～5 个数字后，前面能切分为合法完整音节，且末尾片段本身是某个合法音节的前缀，
+/// 说明用户大概率还没敲完最后一个音节，此时不应急着把半截输入当作错键强纠。
+fn last_syllable_may_be_unfinished(s: &str) -> bool {
+    let n = s.len();
+    (1..=n.min(5)).any(|k| {
+        let (head, tail) = s.split_at(n - k);
+        !tail.contains('\'')
+            && !prefix_syllables_for_digits(tail).is_empty()
+            && (head.is_empty() || can_segment_t9_as_clean_syllables(head))
+    })
+}
+
 /// 提取九宫格输入串的全部合法/模糊音节跨度（遵循用户已在音节筛选栏中锁定的音节与 `'` 隔音符）。
 ///
 /// - 完整音节锁（如 `"ni"` / `"hao"` / `"a"`）：精确固定 `[ls, le)` 为该音节，过滤同区间其他重码；
@@ -267,6 +279,12 @@ pub fn extract_t9_syllable_spans_with_hints(
         || fuzzy.en_eng
         || fuzzy.an_ang;
     let need_blind_typo = fuzzy.typo_correction && n >= 2 && !can_segment_t9_as_clean_syllables(input);
+    // 末尾音节疑似尚未打完时抬高盲纠错罚分（2.15 → 3.15），显著减少打到一半首选乱跳，同时保留完整错键召回
+    let blind_penalty = if need_blind_typo && last_syllable_may_be_unfinished(input) {
+        3.15
+    } else {
+        2.15
+    };
     let has_touch_hints = fuzzy.typo_correction && !touch_hints.is_empty();
 
     let overlaps_other_lock = |origin: usize, start: usize, end: usize| -> bool {
@@ -471,7 +489,7 @@ pub fn extract_t9_syllable_spans_with_hints(
                     for offset in 0..len {
                         let orig_d = bytes[start + offset];
                         for &nb in t9_orthogonal_neighbors(orig_d) {
-                            try_substitute(offset, nb, 2.15);
+                            try_substitute(offset, nb, blind_penalty);
                         }
                     }
                 }
@@ -2172,6 +2190,54 @@ mod tests {
         eng.learn_bigram("今天天气", "真舒坦");
         let after_learn = eng.predict_next_words("今天天气", 8);
         assert_eq!(after_learn[0], "真舒坦", "个人搭配应优先排在首位: {after_learn:?}");
+    }
+
+    #[test]
+    fn test_t9_unfinished_tail_avoids_blind_typo_jump_and_pinned_prefix_keeps_trigram() {
+        // 3.3：半截音节识别（64429 末尾 9 是 w/x/y/z 开头，故仅温和加罚 +1.0 仍允许纠错到「你好」；644299 末尾 99 无合法前缀）
+        assert!(last_syllable_may_be_unfinished("7487833548484926782")); // shurudejiuhuiwanqu -> 末尾未完
+        assert!(last_syllable_may_be_unfinished("6442")); // niha -> 末尾 ha 可继续打 hao/han
+        assert!(last_syllable_may_be_unfinished("64429")); // 6442(ni'ha) + 9(w/x/y/z)
+        assert!(!last_syllable_may_be_unfinished("644299")); // 末尾 99 无法接续任何音节前缀
+
+        let Some(mut eng) = load_full_engine() else {
+            return;
+        };
+        let lm_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("data/compiled/trigram_lm.bin");
+        if !lm_path.is_file() {
+            return;
+        }
+        let lm = ime_lexicon::TrigramLm::load_mmap(&lm_path).expect("load trigram_lm.bin");
+        eng.set_trigram_lm(Some(lm));
+
+        // 3.5：选定前缀词（pinned_segments）后，剩余拼音仍应继续走三元语言模型，并保持精确音节跨度
+        let mut pins: HashMap<usize, (usize, String)> = HashMap::new();
+        pins.insert(0, (8, "我们要".to_string()));
+        let res = eng.decode_with_pins(
+            "womenyaoqutianjin",
+            AppScene::General,
+            "",
+            &pins,
+        );
+        assert!(
+            !res.candidates.is_empty() && res.candidates[0].text.starts_with("我们要"),
+            "前缀锁定后候选应保留已选前缀: {:?}",
+            res.candidates.iter().take(5).map(|c| &c.text).collect::<Vec<_>>()
+        );
+        assert_eq!(res.candidates[0].consumed_len, "womenyaoqutianjin".len());
+        assert_eq!(res.candidates[0].segment_spans[0].start, 0);
+        assert_eq!(res.candidates[0].segment_spans[0].end, 8);
+        assert_eq!(res.candidates[0].segment_spans[0].text, "我们要");
+        assert!(
+            res.candidates[0].segment_spans.last().is_some_and(|s| s.end == "womenyaoqutianjin".len()),
+            "后缀 segment_spans 必须准确偏移到输入末尾: {:?}",
+            res.candidates[0].segment_spans
+        );
     }
 }
 

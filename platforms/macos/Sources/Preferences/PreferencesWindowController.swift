@@ -571,6 +571,45 @@ private struct LexiconAboutTab: View {
                                 .foregroundStyle(.secondary)
                         }
 
+                        Divider()
+
+                        HStack {
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(runtime.trigramSource?.summary ?? "三元语言模型尚未下载")
+                                    .font(.system(size: 13, weight: .semibold))
+                                Text(MacLexiconCatalog.currentTrigramLM.sources)
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            trigramActionButton
+                        }
+
+                        switch downloader.trigramState {
+                        case .downloading(let received, let total):
+                            VStack(alignment: .leading, spacing: 3) {
+                                ProgressView(value: downloader.trigramState.fraction)
+                                Text("正在下载语言模型：\(ByteCountFormatter.string(fromByteCount: received, countStyle: .file)) / \(ByteCountFormatter.string(fromByteCount: total, countStyle: .file))")
+                                    .font(.system(size: 11.5))
+                                    .foregroundStyle(.secondary)
+                            }
+                        case .verifying(let msg):
+                            HStack(spacing: 6) {
+                                ProgressView().controlSize(.small)
+                                Text(msg).font(.system(size: 11.5)).foregroundStyle(.secondary)
+                            }
+                        case .failed(let err):
+                            Text(err).font(.system(size: 11.5)).foregroundStyle(.red)
+                        case .downloaded:
+                            Text("已安装最新三元语言模型 v\(MacLexiconCatalog.currentTrigramLM.version)（SHA-256 校验通过，与完整词库协同提准）。")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.green)
+                        case .notDownloaded:
+                            Text("三元语言模型尚未下载，连网后将自动后台下载（约 \(ByteCountFormatter.string(fromByteCount: MacLexiconCatalog.currentTrigramLM.bytes, countStyle: .file))）。")
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(.secondary)
+                        }
+
                         HStack {
                             Button("打开词库目录") {
                                 NSWorkspace.shared.open(runtime.paths.lexiconDirectory)
@@ -619,6 +658,25 @@ private struct LexiconAboutTab: View {
         case .notDownloaded, .failed:
             Button("立即下载") {
                 downloader.startLexiconDownload()
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var trigramActionButton: some View {
+        switch downloader.trigramState {
+        case .downloading, .verifying:
+            Button("取消") {
+                downloader.cancelTrigramLMDownload()
+            }
+        case .downloaded:
+            Button("重新检查") {
+                downloader.refreshDiskStates()
+                runtime.reloadEngineWithBestLexicon()
+            }
+        case .notDownloaded, .failed:
+            Button("立即下载") {
+                downloader.startTrigramLMDownload()
             }
         }
     }

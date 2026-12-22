@@ -25,6 +25,7 @@ final class IMEAppRuntime: ObservableObject {
     let modeHUD: ModeHUDPanel
 
     @Published private(set) var lexiconSource: MacLexiconCatalog.LexiconSource?
+    @Published private(set) var trigramSource: MacLexiconCatalog.TrigramSource?
     @Published private(set) var engineError: String?
     @Published private(set) var userDictCount: Int = 0
     @Published private(set) var isEnglishMode: Bool = false
@@ -192,7 +193,9 @@ final class IMEAppRuntime: ObservableObject {
     var downloadBannerText: String? {
         MacLexiconCatalog.candidatePanelBanner(
             lexiconState: downloader.lexiconState,
-            lexiconSource: lexiconSource
+            lexiconSource: lexiconSource,
+            trigramState: downloader.trigramState,
+            trigramSource: trigramSource
         )
     }
 
@@ -218,6 +221,12 @@ final class IMEAppRuntime: ObservableObject {
         downloader.onLexiconInstalled = { [weak self] _ in
             guard let self else { return }
             // 新版完整词库校验并落盘完成后热切换引擎，无需重启输入法
+            self.loadBestEngine()
+        }
+
+        downloader.onTrigramLMInstalled = { [weak self] _ in
+            guard let self else { return }
+            // 三元语言模型下载校验完成后热重载引擎，由 ime_engine_new 自动发现同目录 trigram_lm-*.bin
             self.loadBestEngine()
         }
 
@@ -458,7 +467,8 @@ final class IMEAppRuntime: ObservableObject {
             engineError = "未找到可用词库文件（fallback_lexicon.bin 缺失）"
             return
         }
-        if lexiconSource == resolved, engine != nil {
+        let resolvedTrigram = MacLexiconCatalog.installedTrigramLM(in: paths.lexiconDirectory)
+        if lexiconSource == resolved, trigramSource == resolvedTrigram, engine != nil {
             return
         }
         let wasEnglish = engine?.isEnglish ?? false
@@ -475,6 +485,7 @@ final class IMEAppRuntime: ObservableObject {
             }
             self.engine = newEngine
             self.lexiconSource = resolved
+            self.trigramSource = resolvedTrigram
             self.engineError = nil
             self.aiController.attach(engine: newEngine, settings: settings)
             self.refreshStats()

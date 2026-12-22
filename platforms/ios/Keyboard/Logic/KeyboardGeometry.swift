@@ -560,7 +560,8 @@ struct KeyboardTouchTracker {
         return spec.action
     }
 
-    /// 当手指落在九宫格数字键帽外缘 35% 区域内时，算出距离落点最近的正交/相邻九宫格数字键与对应罚分
+    /// 当手指落在九宫格数字键帽真正贴边区域（`edgeRatio >= 0.82`，约外沿 33% 面积）时，算出最近邻键与对应罚分；
+    /// 避免落点偏中时频繁发射邻键提示引发误纠。
     private func t9NeighborHint(for state: TrackedTouch) -> T9TouchHint? {
         guard !state.isSwipedUp, state.keyIndex < specs.count, state.keyIndex < frames.count else {
             return nil
@@ -574,7 +575,7 @@ struct KeyboardTouchTracker {
         let nx = (p.x - rect.midX) / (rect.width * 0.5)
         let ny = (p.y - rect.midY) / (rect.height * 0.5)
         let edgeRatio = max(abs(nx), abs(ny))
-        guard edgeRatio >= 0.65 else { return nil }
+        guard edgeRatio >= 0.82 else { return nil }
 
         var bestDigit: Character?
         var bestDistSq = CGFloat.greatestFiniteMagnitude
@@ -592,10 +593,10 @@ struct KeyboardTouchTracker {
             }
         }
         guard let altDigit = bestDigit else { return nil }
-        // 越靠近键缝（edgeRatio -> 1.0+），邻键纠偏罚分越低（1.25）；刚过 0.65 边缘时约 1.95
-        let clampedEdge = Float(min(1.0, max(0.65, edgeRatio)))
-        let norm = (clampedEdge - 0.65) / 0.35
-        let penalty = 1.95 - norm * 0.70
+        // 越靠近键缝（edgeRatio -> 1.0+），邻键纠偏罚分越低（1.30）；刚过 0.82 边缘时约 1.95
+        let clampedEdge = Float(min(1.0, max(0.82, edgeRatio)))
+        let norm = (clampedEdge - 0.82) / 0.18
+        let penalty = 1.95 - norm * 0.65
         return T9TouchHint(altDigit: altDigit, penalty: penalty)
     }
 

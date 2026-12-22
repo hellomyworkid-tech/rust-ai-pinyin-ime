@@ -655,4 +655,43 @@ final class VoiceInputControllerTests: XCTestCase {
         XCTAssertEqual(controller.phase, .idle)
         XCTAssertEqual(controller.elapsedSeconds, 0)
     }
+
+    func testOnCommitWithOriginalProvidesRawTranscriptOnlyWhenPolisherModifiesText() async {
+        let fake = FakeVoiceSession()
+        let polisher = FakePolisher(available: true)
+        polisher.handler = { _ in "我明天下午三点到公司。" }
+        var received: [(String, String?)] = []
+        let controller = VoiceInputController(
+            makeSession: { _ in fake },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {},
+            polisher: polisher,
+            polishEnabled: { true }
+        )
+        let firstDone = expectation(description: "first commit")
+        let secondDone = expectation(description: "second commit")
+        controller.onCommitWithOriginal = { finalText, original in
+            received.append((finalText, original))
+            if received.count == 1 { firstDone.fulfill() }
+            else if received.count == 2 { secondDone.fulfill() }
+        }
+
+        controller.begin(hasFullAccess: true)
+        controller.voiceSessionDidBeginListening()
+        controller.finish()
+        controller.voiceSessionDidFinish(transcript: "嗯那个我明天下午三点到公司。")
+        await fulfillment(of: [firstDone], timeout: 2.0)
+        XCTAssertEqual(received[0].0, "我明天下午三点到公司。")
+        XCTAssertEqual(received[0].1, "嗯那个我明天下午三点到公司。", "整理改写了文本时应附带整理前原文供一键还原")
+
+        // 未发生改写时 original 为 nil，不弹出冗余的「还原原文」按钮
+        polisher.handler = { _ in "明天见。" }
+        controller.begin(hasFullAccess: true)
+        controller.voiceSessionDidBeginListening()
+        controller.finish()
+        controller.voiceSessionDidFinish(transcript: "明天见。")
+        await fulfillment(of: [secondDone], timeout: 2.0)
+        XCTAssertEqual(received[1].0, "明天见。")
+        XCTAssertNil(received[1].1, "整理前后完全一致时不应提供还原原文")
+    }
 }

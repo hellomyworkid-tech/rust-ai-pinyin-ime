@@ -253,4 +253,61 @@ final class VoiceRulePolisherTests: XCTestCase {
         XCTAssertEqual(VoiceRulePolisher.polish("我在一号楼，不对，二号楼等你"), "我在二号楼等你")
         XCTAssertEqual(VoiceRulePolisher.polish("你说的是三楼，不对，是四楼吗"), "你说的是四楼吗")
     }
+
+    func testFreshAuditSentencesPreserveMeaningAndCleanSafeFillers() {
+        // 来自 2026-12-22 第二轮独立复审（3.4）的新增不该改样本：原意必须完全保留
+        let mustPreserve = [
+            "他说周五交，不对，周五我不在",
+            "你的意思是周三去，不对，周三我有课",
+            "我以为是三点，不对，三点他还没下班",
+            "我记得是二十块，不对，二十块是运费",
+            "他今天来，不对，今天是周日",
+            "我把钥匙给你了，不对，给你的是门卡",
+            "他考了八十分，错了，八十分是他弟弟",
+            "我做了五次，错了，三次是手滑",
+            "答案选二，错了，扣两分",
+            "如果答错了，不对，如果没答，就给零分",
+            "你告诉我我就去",
+            "他骂我我也不生气",
+            "你给他他会要吗",
+            "我把书给你你看完还我",
+            "谁惹你你找谁去",
+            "这个价格给他他肯定不同意",
+            "这件事告诉她她会难过的",
+            "那那个怎么办",
+            "这个这个都给我来一份",
+            "我说的是然后然后",
+            "他没来，就是说他生病了",
+            "你说你不去，就是说我们也不用去了",
+            "这个意思，就是说谁先到谁先得",
+            "老师说，然后呢要写一篇作文",
+            "你先说然后呢我再说",
+            "我想问一下然后呢怎么办",
+            "不是不是我干的",
+            "他说，不是不是，你误会了",
+            "我说错了，你别介意",
+        ]
+        for s in mustPreserve {
+            XCTAssertEqual(VoiceRulePolisher.polish(s), s, "第二轮复审新例句不得误改：\(s)")
+        }
+
+        // 「嗯/呃/啊/哎」后跟指示代词「那个+名词」时只删语气词、绝不删「那个」
+        XCTAssertEqual(VoiceRulePolisher.polish("嗯那个人是谁啊"), "那个人是谁啊")
+        XCTAssertEqual(VoiceRulePolisher.polish("嗯，那个方案我看过了"), "那个方案我看过了")
+        XCTAssertEqual(VoiceRulePolisher.polish("呃，那个男的是谁"), "那个男的是谁")
+        XCTAssertEqual(VoiceRulePolisher.polish("嗯那个苹果是我的"), "那个苹果是我的")
+        XCTAssertEqual(VoiceRulePolisher.polish("啊，那个包给我拿一下"), "那个包给我拿一下")
+        XCTAssertEqual(VoiceRulePolisher.polish("嗯，那个地方我去过"), "那个地方我去过")
+        XCTAssertEqual(VoiceRulePolisher.polish("哎那个快递到了吗"), "那个快递到了吗")
+        XCTAssertEqual(VoiceRulePolisher.polish("嗯，那个多少钱"), "那个多少钱")
+        XCTAssertEqual(VoiceRulePolisher.polish("嗯，那个颜色不好看"), "那个颜色不好看")
+
+        // 明确安全口吃与句首停顿口头禅仍可清理
+        XCTAssertEqual(VoiceRulePolisher.polish("你你你别走"), "你别走")
+        XCTAssertEqual(VoiceRulePolisher.polish("我我我不知道"), "我不知道")
+        XCTAssertEqual(VoiceRulePolisher.polish("那个，今天的会改到三点了"), "今天的会改到三点了")
+        XCTAssertEqual(VoiceRulePolisher.polish("那个，我们几点出发"), "我们几点出发")
+        XCTAssertEqual(VoiceRulePolisher.polish("我们先去吃饭，不对，先去取票"), "我们先去取票")
+        XCTAssertEqual(VoiceRulePolisher.polish("这道题答案是三，不对，是五"), "这道题答案是五")
+    }
 }

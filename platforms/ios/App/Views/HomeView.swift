@@ -17,10 +17,6 @@ struct HomeView: View {
                 Text("检测方式：读取系统「已添加键盘」的列表。iOS 只告诉 App 键盘有没有被添加，看不出你此刻用的是哪个键盘。")
             }
 
-            LexiconSection()
-
-            AIRouteSection(onOpenAITab: onOpenAITab)
-
             Section("三步添加键盘") {
                 step(1, "点下面的按钮，打开 AI 拼音的设置页，点进「键盘」。")
                 step(2, "打开「AI 拼音」右边的开关。")
@@ -34,6 +30,10 @@ struct HomeView: View {
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("openSettingsButton")
             }
+
+            LexiconSection()
+
+            AIRouteSection(onOpenAITab: onOpenAITab)
 
             Section {
                 ZStack(alignment: .topLeading) {
@@ -145,9 +145,7 @@ private struct LexiconSection: View {
         let lexBytes = lexicon.catalog.first(where: { $0.kind == .lexicon })?.bytes ?? LexiconCatalog.current.bytes
         let triBytes = lexicon.catalog.first(where: { $0.kind == .trigramLM })?.bytes ?? LexiconCatalog.currentTrigramLM.bytes
         return Text(
-            "完整词库：约 190 万词条（雾凇全量词表 + 100 万二元语法），连上 Wi‑Fi 后自动下载（约 \(ByteFormat.string(lexBytes))）。\n"
-            + "三元语言模型：27 万词 / 479 万二元 / 219 万三元统计模型（约 \(ByteFormat.string(triBytes))），只读按需映射，与本地模型联合打分，显著提升全键与九宫格整句选词准确率。\n"
-            + "下载完成前自动使用随 App 安装的基础词库（约 6.5 万词条）。"
+            "完整词库（约 \(ByteFormat.string(lexBytes))）和语言模型（约 \(ByteFormat.string(triBytes))）连上 Wi‑Fi 后会自动下载，用于提升全键和九宫格的整句选词准确率。下载完成前先用随 App 安装的基础词库。"
         )
     }
 
@@ -276,7 +274,7 @@ private struct AIRouteSection: View {
 
             routeOption(
                 title: "本地模型（推荐 · 选词最准）",
-                detail: "需下载约 400–500 MB，键盘运行约占 67–93 MB 内存；同机实测选词明显更准，多数约 0.1 秒出结果。",
+                detail: "需下载约 400–500 MB，键盘运行约占 50–80 MB 内存；同机实测选词明显更准，多数约 0.1 秒出结果。",
                 selected: settings.settings.aiMode == .local,
                 accessibilityID: "homeSelectLocalAI"
             ) {

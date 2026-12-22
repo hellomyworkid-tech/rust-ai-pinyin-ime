@@ -710,8 +710,8 @@ impl DualModeAiOrchestrator {
 
             let mut chosen_texts: Vec<String> = vec![top_text.clone()];
             let mut existing_visible_backups = 0usize;
-            for c in report.candidates.iter().skip(1) {
-                if !matches!(c.tag.as_str(), "[整句备选]" | "[三元备选]")
+            for c in report.candidates.iter().take(5).skip(1) {
+                if !matches!(c.tag.as_str(), "[整句备选]" | "[三元备选]" | "[重码整句]")
                     && c.consumed_len == top_len
                     && !c.text.is_ascii()
                     && !c.tag.starts_with("[纠错")
@@ -1059,7 +1059,7 @@ impl DualModeAiOrchestrator {
             .iter()
             .skip(1)
             .filter(|c| {
-                matches!(c.tag.as_str(), "[整句备选]" | "[三元备选]")
+                matches!(c.tag.as_str(), "[整句备选]" | "[三元备选]" | "[重码整句]")
                     && c.l1_cost <= ref_l1_cost + 4.8
                     && !exclude.contains(&c.text)
                     && matches_tail_contrast(c)
@@ -1105,7 +1105,7 @@ impl DualModeAiOrchestrator {
             .iter()
             .skip(1)
             .filter(|c| {
-                if !matches!(c.tag.as_str(), "[整句备选]" | "[三元备选]")
+                if !matches!(c.tag.as_str(), "[整句备选]" | "[三元备选]" | "[重码整句]")
                     || c.consumed_len != top.consumed_len
                     || c.text.is_ascii()
                     || c.tag.starts_with("[纠错")
@@ -1897,5 +1897,44 @@ mod tests {
                 report.candidates[0].tag
             );
         }
+    }
+
+    #[test]
+    fn t9_visible_top5_backups_ignore_deep_homophone_sentence_entries() {
+        // 复现 3.1：当 [重码整句] 排在 5 位之后（如第 8、9 位）时，不应被计为“已有可见备选整句”，
+        // 必须把高分备选整句提入可见前 5 位（槽位 1..5）。
+        let mut cands = Vec::new();
+        let mut top = synthetic_cand("首选整句", 90.0, &["首选", "整句"]);
+        top.consumed_len = 12;
+        top.tag = "[整句]".to_string();
+        cands.push(top);
+
+        // 槽位 1..7 全是前缀词（consumed_len < 12）
+        for i in 1..=7 {
+            let mut prefix = synthetic_cand(&format!("前缀{i}"), 85.0 - i as f32, &["前缀"]);
+            prefix.consumed_len = 4;
+            prefix.tag = "[词库]".to_string();
+            cands.push(prefix);
+        }
+
+        // 第 8、9 位是九宫格 [重码整句] 备选
+        let mut dup1 = synthetic_cand("备选整句甲", 88.5, &["备选", "整句", "甲"]);
+        dup1.consumed_len = 12;
+        dup1.tag = "[重码整句]".to_string();
+        cands.push(dup1);
+
+        let mut dup2 = synthetic_cand("备选整句乙", 87.5, &["备选", "整句", "乙"]);
+        dup2.consumed_len = 12;
+        dup2.tag = "[重码整句]".to_string();
+        cands.push(dup2);
+
+        let mut ai = DualModeAiOrchestrator::default();
+        ai.cloud_client.config.enabled = false;
+        let report = ai.rerank("644264664326", "", AppScene::General, cands);
+        let top5: Vec<&str> = report.candidates.iter().take(5).map(|c| c.text.as_str()).collect();
+        assert!(
+            top5.contains(&"备选整句甲"),
+            "第 8 位的 [重码整句] 应被提入可见前 5 位，实际前 5: {top5:?}"
+        );
     }
 }

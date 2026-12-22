@@ -674,5 +674,53 @@ final class MacEngineAndLogicTests: XCTestCase {
         XCTAssertNil(
             MacLexiconCatalog.candidatePanelBanner(lexiconState: .downloaded, lexiconSource: latestSource)
         )
+        XCTAssertEqual(
+            MacLexiconCatalog.candidatePanelBanner(
+                lexiconState: .downloaded,
+                lexiconSource: latestSource,
+                trigramState: .downloading(received: 25, total: 100)
+            ),
+            "语言模型下载 25%"
+        )
+    }
+
+    func testTrigramLMCatalogDiscoveryAndScopedCleanup() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("mac-trigram-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let lexFile = dir.appendingPathComponent("merged_lexicon-2026.12.20.bin")
+        let oldTri = dir.appendingPathComponent("trigram_lm-2026.12.01.bin")
+        let curTri = dir.appendingPathComponent(MacLexiconCatalog.currentTrigramLM.fileName)
+        let partTri = dir.appendingPathComponent("trigram_lm-2099.1.1.bin.part")
+        try Data("lex".utf8).write(to: lexFile)
+        try Data("old".utf8).write(to: oldTri)
+        try Data("part".utf8).write(to: partTri)
+
+        let beforeLatest = MacLexiconCatalog.installedTrigramLM(in: dir)
+        XCTAssertEqual(beforeLatest?.version, "2026.12.01")
+        XCTAssertEqual(beforeLatest?.isLatest, false)
+
+        // 按期望字节数建最新版本号测试发布，验证版本匹配且清理只删旧三元模型、不误删完整词库
+        let fakeLatest = MacLexiconRelease(
+            version: MacLexiconCatalog.currentTrigramLM.version,
+            downloadURL: MacLexiconCatalog.currentTrigramLM.downloadURL,
+            bytes: 10,
+            sha256: "0",
+            installedBytes: 4,
+            installedSHA256: "0",
+            sources: "test",
+            kind: .trigramLM
+        )
+        try Data("abcd".utf8).write(to: curTri)
+        let afterLatest = MacLexiconCatalog.installedTrigramLM(in: dir, current: fakeLatest)
+        XCTAssertEqual(afterLatest?.version, fakeLatest.version)
+        XCTAssertEqual(afterLatest?.isLatest, true)
+
+        MacLexiconCatalog.removeOtherVersions(in: dir, keeping: fakeLatest)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: lexFile.path), "清理旧三元模型绝不能删掉完整词库")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: curTri.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: oldTri.path), "旧版三元模型应被清理")
     }
 }

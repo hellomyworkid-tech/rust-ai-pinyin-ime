@@ -98,9 +98,11 @@ enum AssetTransferState: Equatable {
 @MainActor
 final class AssetDownloader: NSObject, ObservableObject {
     @Published private(set) var lexiconState: AssetTransferState = .notDownloaded
+    @Published private(set) var trigramState: AssetTransferState = .notDownloaded
     @Published private(set) var modelStates: [String: AssetTransferState] = [:]
 
     var onLexiconInstalled: ((URL) -> Void)?
+    var onTrigramLMInstalled: ((URL) -> Void)?
     var onModelInstalled: ((MacLocalModel, URL) -> Void)?
     var onModelRemoved: ((MacLocalModel) -> Void)?
 
@@ -116,11 +118,12 @@ final class AssetDownloader: NSObject, ObservableObject {
 
     private enum TaskKind {
         case lexicon(MacLexiconRelease)
+        case trigramLM(MacLexiconRelease)
         case model(MacLocalModel)
 
         var id: String {
             switch self {
-            case .lexicon(let r): return r.id
+            case .lexicon(let r), .trigramLM(let r): return r.id
             case .model(let m): return m.id
             }
         }
@@ -142,6 +145,10 @@ final class AssetDownloader: NSObject, ObservableObject {
         if !lexiconState.isBusy {
             lexiconState = (latest?.isLatest == true) ? .downloaded : .notDownloaded
         }
+        let latestTrigram = MacLexiconCatalog.installedTrigramLM(in: paths.lexiconDirectory)
+        if !trigramState.isBusy {
+            trigramState = (latestTrigram?.isLatest == true) ? .downloaded : .notDownloaded
+        }
         for model in MacModelCatalog.all {
             let cur = modelStates[model.id] ?? .notDownloaded
             if !cur.isBusy {
@@ -152,8 +159,12 @@ final class AssetDownloader: NSObject, ObservableObject {
 
     func ensureLatestLexiconIfNeeded() {
         refreshDiskStates()
-        guard lexiconState == .notDownloaded else { return }
-        startLexiconDownload()
+        if lexiconState == .notDownloaded {
+            startLexiconDownload()
+        }
+        if trigramState == .notDownloaded {
+            startTrigramLMDownload()
+        }
     }
 
     func startLexiconDownload(_ release: MacLexiconRelease = MacLexiconCatalog.current) {
@@ -173,6 +184,26 @@ final class AssetDownloader: NSObject, ObservableObject {
             }
         }
         verifyingIDs.remove(MacLexiconCatalog.current.id)
+        refreshDiskStates()
+    }
+
+    func startTrigramLMDownload(_ release: MacLexiconRelease = MacLexiconCatalog.currentTrigramLM) {
+        guard !trigramState.isBusy else { return }
+        paths.ensureDirectoriesExist()
+        trigramState = .downloading(received: 0, total: release.bytes)
+        let task = session.downloadTask(with: release.downloadURL)
+        activeTasks[task.taskIdentifier] = (.trigramLM(release), task)
+        task.resume()
+    }
+
+    func cancelTrigramLMDownload() {
+        for (tid, entry) in activeTasks {
+            if case .trigramLM = entry.kind {
+                entry.task.cancel()
+                activeTasks.removeValue(forKey: tid)
+            }
+        }
+        verifyingIDs.remove(MacLexiconCatalog.currentTrigramLM.id)
         refreshDiskStates()
     }
 
@@ -218,55 +249,17 @@ final class AssetDownloader: NSObject, ObservableObject {
         verifyingIDs.insert(id)
         switch kind {
         case .lexicon(let release):
-            lexiconState = .verifying("正在校验压缩包…")
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                defer {
-                    try? self.fileManager.removeItem(at: stagedURL)
-                    self.verifyingIDs.remove(id)
-                }
-                guard let actualSize = (try? self.fileManager.attributesOfItem(atPath: stagedURL.path)[.size] as? NSNumber)?.int64Value,
-                      actualSize == release.bytes else {
-                    self.lexiconState = .failed("下载文件大小不符，请重试")
-                    return
-                }
-                guard let sha = await MacFileDigest.sha256Hex(of: stagedURL), sha == release.sha256 else {
-                    self.lexiconState = .failed("压缩包 SHA-256 校验失败")
-                    return
-                }
-                guard self.verifyingIDs.contains(id) else { return }
-                self.lexiconState = .verifying("正在解压词库…")
-                let partURL = self.paths.lexiconDirectory.appendingPathComponent("\(release.fileName).\(UUID().uuidString).part")
-                let expanded = await MacFileDigest.expandXZ(from: stagedURL, to: partURL)
-                guard self.verifyingIDs.contains(id) else {
-                    try? self.fileManager.removeItem(at: partURL)
-                    return
-                }
-                switch expanded {
-                case .failure(let err):
-                    try? self.fileManager.removeItem(at: partURL)
-                    self.lexiconState = .failed("解压失败：\(err.message)")
-                case .success(let info):
-                    guard info.bytes == release.installedBytes && info.sha256 == release.installedSHA256 else {
-                        try? self.fileManager.removeItem(at: partURL)
-                        self.lexiconState = .failed("解压后词库校验失败")
-                        return
-                    }
-                    let finalURL = self.paths.lexiconDirectory.appendingPathComponent(release.fileName)
-                    do {
-                        if self.fileManager.fileExists(atPath: finalURL.path) {
-                            _ = try self.fileManager.replaceItemAt(finalURL, withItemAt: partURL)
-                        } else {
-                            try self.fileManager.moveItem(at: partURL, to: finalURL)
-                        }
-                        MacLexiconCatalog.removeOtherVersions(in: self.paths.lexiconDirectory, keeping: release)
-                        self.lexiconState = .downloaded
-                        self.onLexiconInstalled?(finalURL)
-                    } catch {
-                        try? self.fileManager.removeItem(at: partURL)
-                        self.lexiconState = .failed("保存词库失败：\(error.localizedDescription)")
-                    }
-                }
+            installXZArchive(release: release, stagedURL: stagedURL, id: id) { [weak self] state in
+                self?.lexiconState = state
+            } onInstalled: { [weak self] url in
+                self?.onLexiconInstalled?(url)
+            }
+
+        case .trigramLM(let release):
+            installXZArchive(release: release, stagedURL: stagedURL, id: id) { [weak self] state in
+                self?.trigramState = state
+            } onInstalled: { [weak self] url in
+                self?.onTrigramLMInstalled?(url)
             }
 
         case .model(let model):
@@ -302,6 +295,66 @@ final class AssetDownloader: NSObject, ObservableObject {
             }
         }
     }
+
+    private func installXZArchive(
+        release: MacLexiconRelease,
+        stagedURL: URL,
+        id: String,
+        setState: @escaping @MainActor (AssetTransferState) -> Void,
+        onInstalled: @escaping @MainActor (URL) -> Void
+    ) {
+        let name = release.kind.displayName
+        setState(.verifying("正在校验\(name)压缩包…"))
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                try? self.fileManager.removeItem(at: stagedURL)
+                self.verifyingIDs.remove(id)
+            }
+            guard let actualSize = (try? self.fileManager.attributesOfItem(atPath: stagedURL.path)[.size] as? NSNumber)?.int64Value,
+                  actualSize == release.bytes else {
+                setState(.failed("下载文件大小不符，请重试"))
+                return
+            }
+            guard let sha = await MacFileDigest.sha256Hex(of: stagedURL), sha == release.sha256 else {
+                setState(.failed("压缩包 SHA-256 校验失败"))
+                return
+            }
+            guard self.verifyingIDs.contains(id) else { return }
+            setState(.verifying("正在解压\(name)…"))
+            let partURL = self.paths.lexiconDirectory.appendingPathComponent("\(release.fileName).\(UUID().uuidString).part")
+            let expanded = await MacFileDigest.expandXZ(from: stagedURL, to: partURL)
+            guard self.verifyingIDs.contains(id) else {
+                try? self.fileManager.removeItem(at: partURL)
+                return
+            }
+            switch expanded {
+            case .failure(let err):
+                try? self.fileManager.removeItem(at: partURL)
+                setState(.failed("解压失败：\(err.message)"))
+            case .success(let info):
+                guard info.bytes == release.installedBytes && info.sha256 == release.installedSHA256 else {
+                    try? self.fileManager.removeItem(at: partURL)
+                    setState(.failed("解压后\(name)校验失败"))
+                    return
+                }
+                let finalURL = self.paths.lexiconDirectory.appendingPathComponent(release.fileName)
+                do {
+                    if self.fileManager.fileExists(atPath: finalURL.path) {
+                        _ = try self.fileManager.replaceItemAt(finalURL, withItemAt: partURL)
+                    } else {
+                        try self.fileManager.moveItem(at: partURL, to: finalURL)
+                    }
+                    MacLexiconCatalog.removeOtherVersions(in: self.paths.lexiconDirectory, keeping: release)
+                    setState(.downloaded)
+                    onInstalled(finalURL)
+                } catch {
+                    try? self.fileManager.removeItem(at: partURL)
+                    setState(.failed("保存\(name)失败：\(error.localizedDescription)"))
+                }
+            }
+        }
+    }
 }
 
 extension AssetDownloader: URLSessionDownloadDelegate {
@@ -319,6 +372,9 @@ extension AssetDownloader: URLSessionDownloadDelegate {
             case .lexicon(let release):
                 let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : release.bytes
                 self.lexiconState = .downloading(received: totalBytesWritten, total: expected)
+            case .trigramLM(let release):
+                let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : release.bytes
+                self.trigramState = .downloading(received: totalBytesWritten, total: expected)
             case .model(let model):
                 let expected = totalBytesExpectedToWrite > 0 ? totalBytesExpectedToWrite : model.bytes
                 self.modelStates[model.id] = .downloading(received: totalBytesWritten, total: expected)
@@ -355,6 +411,7 @@ extension AssetDownloader: URLSessionDownloadDelegate {
                 let msg = moved ? "服务器返回 HTTP \(httpStatus)" : "无法保存临时下载文件"
                 switch entry.kind {
                 case .lexicon: self.lexiconState = .failed(msg)
+                case .trigramLM: self.trigramState = .failed(msg)
                 case .model(let m): self.modelStates[m.id] = .failed(msg)
                 }
                 return
@@ -382,6 +439,8 @@ extension AssetDownloader: URLSessionDownloadDelegate {
             switch entry.kind {
             case .lexicon:
                 self.lexiconState = .failed("下载失败：\(desc)")
+            case .trigramLM:
+                self.trigramState = .failed("下载失败：\(desc)")
             case .model(let m):
                 self.modelStates[m.id] = .failed("下载失败：\(desc)")
             }

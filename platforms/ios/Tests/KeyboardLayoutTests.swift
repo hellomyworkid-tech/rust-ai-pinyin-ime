@@ -1049,12 +1049,18 @@ final class KeyboardLayoutTests: XCTestCase {
         }!
         let f5 = layout.frames[idx5].frame
 
-        // 1) 正中点击 5 键：不产生邻键偏移提示
+        // 1) 正中与偏中区域（edgeRatio = 0.70）点击 5 键：不应触发邻键偏移提示
         let center = CGPoint(x: f5.midX, y: f5.midY)
         _ = tracker.begin(id: "c", at: center)
         let centerOut = tracker.end(id: "c")
         XCTAssertEqual(centerOut.triggered.count, 1)
         XCTAssertNil(centerOut.triggeredT9Hints[0], "键帽正中点击不应触发邻键提示")
+
+        let innerOffset = CGPoint(x: f5.midX + f5.width * 0.35, y: f5.midY)
+        _ = tracker.begin(id: "m", at: innerOffset)
+        let innerOut = tracker.end(id: "m")
+        XCTAssertEqual(innerOut.triggered.count, 1)
+        XCTAssertNil(innerOut.triggeredT9Hints[0], "非贴边区域（edgeRatio=0.70）不应误触发邻键提示")
 
         // 2) 落在 5 键右侧外缘（贴近 6 键）：应产生指向 6 键的邻键提示与合理罚分
         let rightEdge = CGPoint(x: f5.maxX - 2, y: f5.midY)

@@ -93,7 +93,8 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     private static let logger = Logger(subsystem: "com.zengji.aipinyin", category: "voice")
     private static let evictThresholdBytes = 48 * 1024 * 1024
     private static let minRequiredBytes = 24 * 1024 * 1024
-    /// 本地 SenseVoice（只读 mmap + ≤ 5.5 秒分段）推理峰值需约 75–85 MiB，叠加安全余量要求卸载重模型后剩余 ≥ 88 MiB
+    /// 本地 SenseVoice 经编码器去副本与 CTC 分块优化后，单次 20 秒整段峰值约 50.8 MiB；
+    /// 保留 88 MiB 安全余量门槛，后续结合真机连续 10 次语音实测内存再校准。
     private static let senseVoiceMinRequiredBytes = 88 * 1024 * 1024
     private static let defaultLocaleIdentifier = "zh_CN"
     private static let defaultMaxDuration: TimeInterval = 180
@@ -128,6 +129,8 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     var onChange: (() -> Void)?
     var onLevel: ((Float) -> Void)?
     var onCommit: ((String) -> Void)?
+    /// 当语音整理实际修改了识别文本时同步回传 `(committed: 整理后文本, original: 未整理原文)`，供键盘展示一键「还原原文」按钮
+    var onCommitWithOriginal: ((String, String?) -> Void)?
     var onNotice: ((String) -> Void)?
 
     init(
@@ -449,6 +452,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
                     self.phase = .idle
                     self.transcript = ""
                     if !final.isEmpty {
+                        self.onCommitWithOriginal?(final, final != base ? base : nil)
                         self.onCommit?(final)
                     }
                     if let notice {
@@ -470,6 +474,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
                 pendingPartialNotice = nil
                 phase = .idle
                 transcript = ""
+                onCommitWithOriginal?(final, final != base ? base : nil)
                 onCommit?(final)
                 if let partialNotice {
                     onNotice?(partialNotice)
@@ -482,6 +487,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         pendingPartialNotice = nil
         phase = .idle
         transcript = ""
+        onCommitWithOriginal?(base, nil)
         onCommit?(base)
         if let partialNotice {
             onNotice?(partialNotice)
