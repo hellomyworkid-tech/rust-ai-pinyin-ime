@@ -14,12 +14,29 @@ struct AboutView: View {
         Form {
             Section {
                 LabeledContent("版本", value: version)
+                if let repoURL = URL(string: "https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime") {
+                    Link(destination: repoURL) {
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("GitHub 开源仓库")
+                                    .foregroundStyle(.primary)
+                                Text("github.com/hellomyworkid-tech/rust-ai-pinyin-ime")
+                                    .font(.footnote)
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Image(systemName: "arrow.up.right.square")
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("aboutGitHubLink")
+                }
             }
 
             Section {
                 Text("你打的字和说的话都只在这台设备上处理。键盘不使用网络，不收集、不上传任何文字或语音内容；就算你打开了「允许完全访问」，也一样。")
                 Text("AI 选词、离线语音识别和语音整理使用 Apple 自带的端侧模型，或者你自己下载到手机里的本地模型，全部在设备上离线运行。")
-                Text("这个 App 只在下载文件时联网：第一次打开时从 GitHub 下载完整词库；你主动点「下载」时，从模型发布方的服务器下载本地选词模型或本地语音模型。下载时不会发送你打的任何内容。")
+                Text("这个 App 只在下载文件时联网：第一次打开时从 GitHub 下载完整词库和语言模型；你主动点「下载」时，从模型发布方的服务器下载本地选词模型或本地语音模型。下载时不会发送你打的任何内容。")
                 if let privacyURL = URL(string: "https://hellomyworkid-tech.github.io/rust-ai-pinyin-ime/privacy.html") {
                     Link("查看完整隐私政策", destination: privacyURL)
                 }
