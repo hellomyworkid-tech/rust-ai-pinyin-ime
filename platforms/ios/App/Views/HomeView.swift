@@ -274,7 +274,7 @@ private struct AIRouteSection: View {
 
             routeOption(
                 title: "本地模型（推荐 · 选词最准）",
-                detail: "需下载约 400–500 MB，键盘运行约占 50–80 MB 内存；同机实测选词明显更准，多数约 0.1 秒出结果。",
+                detail: "需下载约 400–500 MB，键盘运行约占 50–80 MB 内存；同机实测选词明显更准，短词约 0.1–0.2 秒、长句约 0.3–0.5 秒出结果。",
                 selected: settings.settings.aiMode == .local,
                 accessibilityID: "homeSelectLocalAI"
             ) {

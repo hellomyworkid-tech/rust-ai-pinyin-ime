@@ -1,5 +1,6 @@
-import XCTest
+import Darwin
 import FoundationModels
+import XCTest
 
 /// 真机评测（也能在模拟器上跑，Apple 端侧模型那几项在 Mac 上会跳过）。
 ///
@@ -521,6 +522,466 @@ final class DeviceEvalTests: XCTestCase {
         XCTAssertEqual(neutral.keptRows, 4)
         XCTAssertEqual(neutral.taught.first?.count, 4)
         XCTAssertEqual(neutral.later.count, 4)
+    }
+
+    // MARK: - 2026-12-22 真机补测（按键耗时 / SenseVoice 连说 10 次内存 / Apple vs 本地 Qwen2.5 未见过句子）
+
+    private struct AuditRow {
+        let id: String
+        let ctx: String
+        let target: String
+        let input: String
+    }
+
+    private func auditStageDir() -> URL {
+        FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("AuditStage", isDirectory: true)
+    }
+
+    private func loadAuditRows(file: String, isT9: Bool, limit: Int, strided: Bool) throws -> [AuditRow] {
+        let url = auditStageDir().appendingPathComponent(file)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw XCTSkip("未找到真机暂存用例 \(url.path)")
+        }
+        let content = try String(contentsOf: url, encoding: .utf8)
+        var all: [AuditRow] = []
+        for (idx, rawLine) in content.split(separator: "\n", omittingEmptySubsequences: true).enumerated() {
+            let cols = rawLine.split(separator: "\t", omittingEmptySubsequences: false).map(String.init)
+            guard cols.count >= 7 else { continue }
+            if idx == 0 && (cols[0].lowercased() == "id" || cols[4].lowercased() == "target") { continue }
+            let inp = isT9 ? cols[6] : cols[5]
+            if inp.isEmpty { continue }
+            all.append(AuditRow(id: cols[0], ctx: cols[3], target: cols[4], input: inp))
+        }
+        guard limit > 0, all.count > limit else { return all }
+        if !strided { return Array(all.prefix(limit)) }
+        var picked: [AuditRow] = []
+        picked.reserveCapacity(limit)
+        for i in 0..<limit {
+            let idx = Int(Double(i) * Double(all.count) / Double(limit))
+            picked.append(all[min(idx, all.count - 1)])
+        }
+        return picked
+    }
+
+    private func prepareStagedLexiconURL(withTrigram: Bool) throws -> URL {
+        let realLex = try lexiconURL()
+        let fm = FileManager.default
+        let dir = withTrigram
+            ? auditStageDir()
+            : auditStageDir().appendingPathComponent("no_tri", isDirectory: true)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let linkURL = dir.appendingPathComponent("merged_lexicon.bin")
+        try? fm.removeItem(at: linkURL)
+        try fm.createSymbolicLink(at: linkURL, withDestinationURL: realLex)
+        return linkURL
+    }
+
+    private static func currentFootprintAndPeakMB() -> (curMB: Double, peakMB: Double) {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        guard kr == KERN_SUCCESS else { return (0, 0) }
+        let mb = 1024.0 * 1024.0
+        return (Double(info.phys_footprint) / mb, Double(info.ledger_phys_footprint_peak) / mb)
+    }
+
+    private static func writeAuditJSON(_ payload: [String: Any], fileName: String) throws {
+        let dir = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("DeviceEval", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let outURL = dir.appendingPathComponent(fileName)
+        let data = try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+        try data.write(to: outURL, options: .atomic)
+        print("WROTE_AUDIT_JSON: \(outURL.path)")
+    }
+
+    /// 真机补测 1：A18 Pro 真实按键延迟（有/无三元语言模型，全键 + 九宫格）+ SenseVoice 连续 10 次推理内存与耗时曲线
+    func testH_AuditLatencyAndSenseVoice() async throws {
+        var root: [String: Any] = [
+            "device": ProcessInfo.processInfo.operatingSystemVersionString,
+            "physicalMemoryBytes": ProcessInfo.processInfo.physicalMemory,
+            "processors": ProcessInfo.processInfo.activeProcessorCount,
+            "appleAvailability": appleAvailability(),
+            "appGroupLexiconFiles": (try? FileManager.default.contentsOfDirectory(atPath: AppGroup.lexiconDirectory?.path ?? "")) ?? [],
+            "appGroupModelFiles": (try? FileManager.default.contentsOfDirectory(atPath: AppGroup.modelsDirectory?.path ?? "")) ?? [],
+            "appGroupSharedFiles": (try? FileManager.default.contentsOfDirectory(atPath: AppGroup.sharedDirectory?.path ?? "")) ?? [],
+        ]
+
+        // 1) 按键延迟（200 句 blind_q 全键 + 200 句 blind_t 九宫格 + 200 句 user_noctx 九宫格）
+        let suites: [(name: String, file: String, isT9: Bool)] = [
+            ("blind_q_qwerty", "blind_q.tsv", false),
+            ("blind_t_t9", "blind_t.tsv", true),
+            ("user_noctx_t9", "user_noctx.tsv", true),
+        ]
+        var latencyResults: [[String: Any]] = []
+        for withTri in [false, true] {
+            let lexURL = try prepareStagedLexiconURL(withTrigram: withTri)
+            let beforeFP = Self.currentFootprintAndPeakMB().curMB
+            let engine = try RustEngine(lexiconURL: lexURL, userDictionaryURL: nil)
+            let afterFP = Self.currentFootprintAndPeakMB().curMB
+            for s in suites {
+                let rows = try loadAuditRows(file: s.file, isT9: s.isT9, limit: 200, strided: true)
+                XCTAssertTrue(engine.configure(#"{"t9_mode":\#(s.isT9),"emoji":false}"#))
+                var allKeyMs: [Double] = []
+                var lastKeyMs: [Double] = []
+                var top1 = 0
+                var visTop5 = 0
+                for row in rows {
+                    engine.reset()
+                    engine.setContext(row.ctx)
+                    let chars = Array(row.input)
+                    var lastMs = 0.0
+                    for ch in chars {
+                        let t0 = CFAbsoluteTimeGetCurrent()
+                        _ = engine.handle(.character(ch))
+                        let dt = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                        allKeyMs.append(dt)
+                        lastMs = dt
+                    }
+                    lastKeyMs.append(lastMs)
+                    let view = engine.currentView()
+                    let target = EvalRunner.strip(row.target)
+                    let vis5 = view.visibleCandidates.prefix(5).map { EvalRunner.strip($0.text) }
+                    if vis5.first == target { top1 += 1 }
+                    if vis5.contains(target) { visTop5 += 1 }
+                }
+                allKeyMs.sort()
+                lastKeyMs.sort()
+                let entry: [String: Any] = [
+                    "trigram": withTri,
+                    "suite": s.name,
+                    "n": rows.count,
+                    "totalKeys": allKeyMs.count,
+                    "frame1Top1": top1,
+                    "frame1VisTop5": visTop5,
+                    "allKeyP50ms": EvalSummary.percentile(allKeyMs, 0.50),
+                    "allKeyP95ms": EvalSummary.percentile(allKeyMs, 0.95),
+                    "allKeyP99ms": EvalSummary.percentile(allKeyMs, 0.99),
+                    "allKeyMaxms": allKeyMs.last ?? 0,
+                    "lastKeyP50ms": EvalSummary.percentile(lastKeyMs, 0.50),
+                    "lastKeyP95ms": EvalSummary.percentile(lastKeyMs, 0.95),
+                    "lastKeyMaxms": lastKeyMs.last ?? 0,
+                    "engineLoadDeltaMB": afterFP - beforeFP,
+                ]
+                latencyResults.append(entry)
+                print(String(
+                    format: "LATENCY tri=%@ %@ (n=%d, keys=%d): F1=%d/%d Vis5=%d | allKey P50=%.2f P95=%.2f P99=%.2f max=%.2f ms | lastKey P50=%.2f P95=%.2f ms",
+                    withTri ? "ON " : "OFF", s.name, rows.count, allKeyMs.count,
+                    top1, rows.count, visTop5,
+                    EvalSummary.percentile(allKeyMs, 0.50),
+                    EvalSummary.percentile(allKeyMs, 0.95),
+                    EvalSummary.percentile(allKeyMs, 0.99),
+                    allKeyMs.last ?? 0,
+                    EvalSummary.percentile(lastKeyMs, 0.50),
+                    EvalSummary.percentile(lastKeyMs, 0.95)
+                ))
+            }
+        }
+        root["keystrokeLatency"] = latencyResults
+
+        // 2) SenseVoice-Small 真机连续 10 次加载-推理-释放内存曲线
+        let svModelURL = auditStageDir().appendingPathComponent("sense-voice-small-q4_k.gguf")
+        if FileManager.default.fileExists(atPath: svModelURL.path) {
+            _ = AuxBridgeLoader.shared()
+            let auxPath = Bundle.main.privateFrameworksURL?
+                .appendingPathComponent("AIPinyinAux.framework/AIPinyinAux").path ?? "@rpath/AIPinyinAux.framework/AIPinyinAux"
+            let dlHandle = dlopen(auxPath, RTLD_NOW | RTLD_GLOBAL)
+            typealias LoadFn = @convention(c) (UnsafePointer<CChar>, Int32) -> UnsafeMutableRawPointer?
+            typealias FreeFn = @convention(c) (UnsafeMutableRawPointer?) -> Void
+            typealias TranscribeFn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<Int16>, Int32, UnsafePointer<CChar>?, Int32) -> UnsafeMutablePointer<CChar>?
+            typealias FreeStrFn = @convention(c) (UnsafeMutablePointer<CChar>?) -> Void
+
+            let symLoad = dlsym(dlHandle, "ime_sv_load").map { unsafeBitCast($0, to: LoadFn.self) }
+            let symFree = dlsym(dlHandle, "ime_sv_free").map { unsafeBitCast($0, to: FreeFn.self) }
+            let symRun = dlsym(dlHandle, "ime_sv_transcribe_pcm16").map { unsafeBitCast($0, to: TranscribeFn.self) }
+            let symFreeStr = dlsym(dlHandle, "ime_sv_free_string").map { unsafeBitCast($0, to: FreeStrFn.self) }
+
+            if let svLoad = symLoad, let svFree = symFree, let svRun = symRun, let svFreeStr = symFreeStr {
+                let schedule: [(label: String, file: String)] = [
+                    ("1_5.5s", "sv_5_5s.raw"),
+                    ("2_10s", "sv_10s.raw"),
+                    ("3_15s", "sv_15s.raw"),
+                    ("4_20s", "sv_20s.raw"),
+                    ("5_10s", "sv_10s.raw"),
+                    ("6_15s", "sv_15s.raw"),
+                    ("7_20s", "sv_20s.raw"),
+                    ("8_10s", "sv_10s.raw"),
+                    ("9_15s", "sv_15s.raw"),
+                    ("10_20s", "sv_20s.raw"),
+                ]
+                try? await Task.sleep(for: .milliseconds(300))
+                let baselineMB = Self.currentFootprintAndPeakMB().curMB
+                var svRuns: [[String: Any]] = []
+                for item in schedule {
+                    let pcmData = try Data(contentsOf: auditStageDir().appendingPathComponent(item.file))
+                    let nSamples = pcmData.count / MemoryLayout<Int16>.size
+                    var samples = [Int16](repeating: 0, count: nSamples)
+                    _ = samples.withUnsafeMutableBytes { pcmData.copyBytes(to: $0) }
+
+                    let beforeMB = Self.currentFootprintAndPeakMB().curMB
+                    let peakBox = PeakFootprintSampler()
+                    peakBox.start(initialMB: beforeMB)
+
+                    let tLoad0 = CFAbsoluteTimeGetCurrent()
+                    let h = svModelURL.path.withCString { svLoad($0, 1) }
+                    let loadMs = (CFAbsoluteTimeGetCurrent() - tLoad0) * 1000.0
+                    let afterLoadMB = Self.currentFootprintAndPeakMB().curMB
+
+                    let tRun0 = CFAbsoluteTimeGetCurrent()
+                    var transcript = ""
+                    if let h {
+                        transcript = samples.withUnsafeBufferPointer { buf in
+                            guard let base = buf.baseAddress else { return "" }
+                            let raw = "auto".withCString { svRun(h, base, Int32(buf.count), $0, 4) }
+                            guard let raw else { return "" }
+                            defer { svFreeStr(raw) }
+                            return String(cString: raw)
+                        }
+                        svFree(h)
+                        if ProcessInfo.processInfo.environment["SV_PRESSURE_RELIEF"] == "1" {
+                            malloc_zone_pressure_relief(nil, 0)
+                        }
+                    }
+                    let decodeMs = (CFAbsoluteTimeGetCurrent() - tRun0) * 1000.0
+                    let peakMB = peakBox.stop()
+                    let afterFreeMB = Self.currentFootprintAndPeakMB().curMB
+                    try? await Task.sleep(for: .milliseconds(250))
+                    let afterSettleMB = Self.currentFootprintAndPeakMB().curMB
+
+                    let row: [String: Any] = [
+                        "run": item.label,
+                        "samples": nSamples,
+                        "baselineMB": baselineMB,
+                        "beforeMB": beforeMB,
+                        "afterLoadMB": afterLoadMB,
+                        "peakMB": peakMB,
+                        "deltaPeakFromBaselineMB": peakMB - baselineMB,
+                        "deltaPeakFromBeforeMB": peakMB - beforeMB,
+                        "afterFreeMB": afterFreeMB,
+                        "afterSettleMB": afterSettleMB,
+                        "retainedFromBaselineMB": afterSettleMB - baselineMB,
+                        "loadMs": loadMs,
+                        "decodeMs": decodeMs,
+                        "transcriptLen": transcript.count,
+                        "transcriptHead": String(transcript.prefix(24)),
+                    ]
+                    svRuns.append(row)
+                    print(String(
+                        format: "SV_RUN %@: before=%.1f load=%.1f peak=%.1f (Δbase=+%.1f, Δpre=+%.1f) afterFree=%.1f settle=%.1f (ret=+%.1f MiB) | load=%.0fms decode=%.0fms | chars=%d",
+                        item.label, beforeMB, afterLoadMB, peakMB, peakMB - baselineMB, peakMB - beforeMB,
+                        afterFreeMB, afterSettleMB, afterSettleMB - baselineMB, loadMs, decodeMs, transcript.count
+                    ))
+                }
+                root["senseVoice10Runs"] = svRuns
+            }
+        }
+
+        try Self.writeAuditJSON(root, fileName: "audit-latency-sv.json")
+    }
+
+    /// 真机补测 2：同一台 iPhone 16 Pro Max 上，带三元语言模型的新候选池对比：规则+三元 vs Apple 端侧模型 vs 本地 Qwen2.5-0.5B
+    func testI_AuditAppleVsLocalUnseen() async throws {
+        let lexURL = try prepareStagedLexiconURL(withTrigram: true)
+        let suites: [(name: String, file: String, isT9: Bool, limit: Int)] = [
+            ("blind_q_qwerty", "blind_q.tsv", false, 50),
+            ("blind_t_t9", "blind_t.tsv", true, 50),
+            ("user_noctx_qwerty", "user_noctx.tsv", false, 50),
+            ("user_ctx_qwerty", "user_ctx.tsv", false, 50),
+            ("user_noctx_t9", "user_noctx.tsv", true, 50),
+        ]
+        var loadedSuites: [(name: String, isT9: Bool, rows: [AuditRow])] = []
+        for s in suites {
+            let rows = try loadAuditRows(file: s.file, isT9: s.isT9, limit: s.limit, strided: true)
+            loadedSuites.append((s.name, s.isT9, rows))
+        }
+
+        func evalRoute(
+            routeName: String,
+            engine: RustEngine,
+            hasAI: Bool,
+            aiTimeout: TimeInterval = 4.5
+        ) async -> [String: Any] {
+            var suiteSummaries: [[String: Any]] = []
+            var totN = 0
+            var totTop1 = 0
+            var totVis5 = 0
+            var allWaits: [Double] = []
+            var peakMB = Self.currentFootprintAndPeakMB().curMB
+
+            for s in loadedSuites {
+                XCTAssertTrue(engine.configure(#"{"t9_mode":\#(s.isT9),"emoji":false}"#))
+                var top1 = 0
+                var vis5 = 0
+                var waits: [Double] = []
+                for row in s.rows {
+                    engine.reset()
+                    engine.setContext(row.ctx)
+                    for ch in row.input {
+                        _ = engine.handle(.character(ch))
+                        await Task.yield()
+                    }
+                    var waitMs = 0.0
+                    if hasAI {
+                        let t0 = CFAbsoluteTimeGetCurrent()
+                        let deadline = t0 + aiTimeout
+                        try? await Task.sleep(for: .milliseconds(1))
+                        while engine.aiPending, CFAbsoluteTimeGetCurrent() < deadline {
+                            try? await Task.sleep(for: .milliseconds(2))
+                        }
+                        waitMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+                        waits.append(waitMs)
+                        allWaits.append(waitMs)
+                    }
+                    let view = engine.refreshAfterAI()
+                    let target = EvalRunner.strip(row.target)
+                    let top5Texts = view.visibleCandidates.prefix(5).map { EvalRunner.strip($0.text) }
+                    if top5Texts.first == target { top1 += 1 }
+                    if top5Texts.contains(target) { vis5 += 1 }
+                    peakMB = max(peakMB, Self.currentFootprintAndPeakMB().curMB)
+                }
+                totN += s.rows.count
+                totTop1 += top1
+                totVis5 += vis5
+                waits.sort()
+                let entry: [String: Any] = [
+                    "suite": s.name,
+                    "n": s.rows.count,
+                    "top1": top1,
+                    "visTop5": vis5,
+                    "waitP50ms": EvalSummary.percentile(waits, 0.50),
+                    "waitP90ms": EvalSummary.percentile(waits, 0.90),
+                    "waitMaxms": waits.last ?? 0,
+                ]
+                suiteSummaries.append(entry)
+                print(String(
+                    format: "ROUTE[%@] %@: Top1=%d/%d (%.1f%%) Vis5=%d/%d (%.1f%%) | wait P50=%.0f P90=%.0f max=%.0f ms",
+                    routeName, s.name, top1, s.rows.count, 100.0 * Double(top1) / Double(s.rows.count),
+                    vis5, s.rows.count, 100.0 * Double(vis5) / Double(s.rows.count),
+                    EvalSummary.percentile(waits, 0.50), EvalSummary.percentile(waits, 0.90), waits.last ?? 0
+                ))
+            }
+            allWaits.sort()
+            print(String(
+                format: "ROUTE[%@] TOTAL: Top1=%d/%d (%.1f%%) Vis5=%d/%d (%.1f%%) | wait P50=%.0f P90=%.0f ms | peak=%.1f MiB",
+                routeName, totTop1, totN, 100.0 * Double(totTop1) / Double(totN),
+                totVis5, totN, 100.0 * Double(totVis5) / Double(totN),
+                EvalSummary.percentile(allWaits, 0.50), EvalSummary.percentile(allWaits, 0.90), peakMB
+            ))
+            return [
+                "route": routeName,
+                "totalN": totN,
+                "totalTop1": totTop1,
+                "totalVisTop5": totVis5,
+                "waitP50ms": EvalSummary.percentile(allWaits, 0.50),
+                "waitP90ms": EvalSummary.percentile(allWaits, 0.90),
+                "waitMaxms": allWaits.last ?? 0,
+                "peakFootprintMB": peakMB,
+                "suites": suiteSummaries,
+            ]
+        }
+
+        var routesOut: [[String: Any]] = []
+
+        // Route 1: Rules + Trigram only
+        do {
+            let eng = try RustEngine(lexiconURL: lexURL, userDictionaryURL: nil)
+            routesOut.append(await evalRoute(routeName: "rules_trigram", engine: eng, hasAI: false))
+        }
+
+        // Route 2: Apple Intelligence (FoundationModels)
+        let appleAvail = appleAvailability()
+        if AppleChoiceModel().isAvailable {
+            let eng = try RustEngine(lexiconURL: lexURL, userDictionaryURL: nil)
+            let beforeMB = Self.currentFootprintAndPeakMB().curMB
+            let (ai, tally) = try await attachAppleModel(to: eng)
+            var res = await evalRoute(routeName: "apple_intelligence", engine: eng, hasAI: true)
+            res["beforeFootprintMB"] = beforeMB
+            res["afterFootprintMB"] = Self.currentFootprintAndPeakMB().curMB
+            res["requests"] = tally.counts.requests
+            res["deliveries"] = tally.counts.deliveries
+            res["answers"] = tally.counts.answers
+            print("APPLE_TALLY: \(tally.counts.line)")
+            routesOut.append(res)
+            var off = IMESettings()
+            off.aiMode = .off
+            ai.apply(off)
+        } else {
+            routesOut.append(["route": "apple_intelligence", "skipped": appleAvail])
+        }
+
+        // Route 3: Local Qwen2.5-0.5B
+        let models = try await prepareModels()
+        if let q25 = models.first(where: { $0.id == "qwen2.5-0.5b-q4km" }) ?? models.first {
+            let eng = try RustEngine(lexiconURL: lexURL, userDictionaryURL: nil)
+            let beforeMB = Self.currentFootprintAndPeakMB().curMB
+            let (ai, loadMs) = try await attachLocalModel(q25, to: eng)
+            let afterLoadMB = Self.currentFootprintAndPeakMB().curMB
+            var res = await evalRoute(routeName: "local_\(q25.id)", engine: eng, hasAI: true)
+            res["beforeFootprintMB"] = beforeMB
+            res["afterLoadFootprintMB"] = afterLoadMB
+            res["loadMs"] = loadMs
+            routesOut.append(res)
+            var off = IMESettings()
+            off.aiMode = .off
+            ai.apply(off)
+        } else {
+            routesOut.append(["route": "local_qwen2.5", "skipped": "no local model in App Group"])
+        }
+
+        try Self.writeAuditJSON([
+            "device": ProcessInfo.processInfo.operatingSystemVersionString,
+            "appleAvailability": appleAvail,
+            "routes": routesOut,
+        ], fileName: "audit-apple-vs-local.json")
+    }
+}
+
+private final class PeakFootprintSampler: @unchecked Sendable {
+    private let lock = NSLock()
+    private var running = false
+    private var peakMB: Double = 0
+    private let queue = DispatchQueue(label: "audit.footprint.sampler", qos: .userInteractive)
+
+    func start(initialMB: Double) {
+        lock.lock()
+        running = true
+        peakMB = initialMB
+        lock.unlock()
+        queue.async { [weak self] in
+            while let self {
+                self.lock.lock()
+                let alive = self.running
+                self.lock.unlock()
+                if !alive { break }
+                var info = task_vm_info_data_t()
+                var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+                let kr = withUnsafeMutablePointer(to: &info) { ptr in
+                    ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                        task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+                    }
+                }
+                if kr == KERN_SUCCESS {
+                    let mb = Double(info.phys_footprint) / (1024.0 * 1024.0)
+                    self.lock.lock()
+                    if mb > self.peakMB { self.peakMB = mb }
+                    self.lock.unlock()
+                }
+                usleep(5_000)
+            }
+        }
+    }
+
+    func stop() -> Double {
+        lock.lock()
+        running = false
+        let peak = peakMB
+        lock.unlock()
+        return peak
     }
 }
 

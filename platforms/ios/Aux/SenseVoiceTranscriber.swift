@@ -100,6 +100,8 @@ final class SenseVoiceTranscriber {
                     if let h = self.handle {
                         self.handle = nil
                         ime_sv_free(h)
+                        // 主动通知 libmalloc 归还空闲页，避免连续多次语音识别后常驻物理内存停留在 +25~30 MiB
+                        malloc_zone_pressure_relief(nil, 0)
                     }
                     cont.resume(returning: ())
                 }

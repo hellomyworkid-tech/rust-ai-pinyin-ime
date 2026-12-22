@@ -93,9 +93,11 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     private static let logger = Logger(subsystem: "com.zengji.aipinyin", category: "voice")
     private static let evictThresholdBytes = 48 * 1024 * 1024
     private static let minRequiredBytes = 24 * 1024 * 1024
-    /// 本地 SenseVoice 经编码器去副本与 CTC 分块优化后，单次 20 秒整段峰值约 50.8 MiB；
-    /// 保留 88 MiB 安全余量门槛，后续结合真机连续 10 次语音实测内存再校准。
-    private static let senseVoiceMinRequiredBytes = 88 * 1024 * 1024
+    /// 本地 SenseVoice-Small 启动所需最低剩余内存（68 MiB）：
+    /// iPhone 16 Pro Max（iOS 27.2.1）真机连说 10 次实测（含 `malloc_zone_pressure_relief`）：
+    /// 20 秒整句冷启动峰值增量 +49.7 MiB，释放后常驻回落并稳定在 +20~23.8 MiB（零增长），
+    /// 第 2~10 次 20 秒峰值增量仅 +27.6~28.9 MiB；设为 68 MiB 既为冷启动留足 Jetsam 余量，又避免连续多次语音后误报内存不足。
+    private static let senseVoiceMinRequiredBytes = 68 * 1024 * 1024
     private static let defaultLocaleIdentifier = "zh_CN"
     private static let defaultMaxDuration: TimeInterval = 180
     private static let polishLengthRange = 6...400

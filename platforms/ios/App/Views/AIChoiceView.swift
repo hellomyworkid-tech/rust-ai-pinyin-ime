@@ -69,7 +69,7 @@ struct AIChoiceView: View {
         switch mode {
         case .off: return "只按规则选词，不使用任何模型。"
         case .apple: return "用系统自带的 Apple 智能模型。不用下载，几乎不占键盘内存；需要支持 Apple 智能的设备。实测选词不如本地模型准，每次约等半秒。"
-        case .local: return "下载一个开源小模型，在键盘里运行。要下载约 400–500 MB，键盘运行时多占 50–80 MB 内存；实测选词更准，约 0.1 秒出结果。"
+        case .local: return "下载一个开源小模型，在键盘里运行。要下载约 400–500 MB，键盘运行时多占 50–80 MB 内存；实测选词更准，短词约 0.1–0.2 秒、长句约 0.3–0.5 秒出结果。"
         }
     }
 }
