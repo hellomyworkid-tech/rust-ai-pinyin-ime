@@ -97,6 +97,7 @@ pub fn insert_emoji_candidates(candidates: &mut Vec<Candidate>, input_len: usize
                     l1_colloc_bonus: 0.0,
                     l1_inferred_colloc_bonus: 0.0,
                     l1_reading_penalty: 0.0,
+                    trigram_score: None,
                 },
             );
             inserted.push(emoji);
@@ -126,6 +127,7 @@ mod tests {
             l1_colloc_bonus: 0.0,
             l1_inferred_colloc_bonus: 0.0,
             l1_reading_penalty: 0.0,
+            trigram_score: None,
         }
     }
 

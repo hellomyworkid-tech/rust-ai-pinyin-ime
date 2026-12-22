@@ -417,6 +417,7 @@ impl OpenAiCompatibleClient {
                 l1_colloc_bonus: 0.0,
                 l1_inferred_colloc_bonus: 0.0,
                 l1_reading_penalty: 0.0,
+                trigram_score: None,
             },
             Candidate {
                 text: "级数".to_string(),
@@ -433,6 +434,7 @@ impl OpenAiCompatibleClient {
                 l1_colloc_bonus: 0.0,
                 l1_inferred_colloc_bonus: 0.0,
                 l1_reading_penalty: 0.0,
+                trigram_score: None,
             },
         ];
         let mut temp_client = self.clone();

@@ -117,6 +117,18 @@ final class RustEngine: IMEEngine {
         }
     }
 
+    func handleT9KeyWithTouch(_ digit: Character, altDigit: Character?, altPenalty: Float) -> IMEResult {
+        let scalars = digit.unicodeScalars
+        guard scalars.count == 1, let primary = scalars.first else { return .passThrough }
+        let altVal: UInt32
+        if let altDigit, altDigit.unicodeScalars.count == 1, let s = altDigit.unicodeScalars.first {
+            altVal = s.value
+        } else {
+            altVal = 0
+        }
+        return result(ime_engine_t9_key_with_touch(handle, primary.value, altVal, altPenalty))
+    }
+
     func selectCandidate(at globalIndex: Int) -> IMEResult {
         guard globalIndex >= 0 else { return .update(currentView()) }
         return result(ime_engine_select_candidate(handle, UInt32(clamping: globalIndex)))

@@ -13,6 +13,8 @@ protocol KeyboardViewDelegate: AnyObject {
     func keyboardView(_ keyboardView: KeyboardView, didSelectT9Punctuation symbol: String)
     /// 九宫格左侧音节筛选竖栏点选音节
     func keyboardView(_ keyboardView: KeyboardView, didSelectT9Syllable syllable: IMET9Syllable)
+    /// 九宫格数字键触发且携带手指边缘落点邻键提示（未实现时自动回退 `didTrigger`）
+    func keyboardView(_ keyboardView: KeyboardView, didTriggerT9Key digit: Character, altDigit: Character?, altPenalty: Float)
 }
 
 extension KeyboardViewDelegate {
@@ -20,6 +22,9 @@ extension KeyboardViewDelegate {
     func keyboardView(_ keyboardView: KeyboardView, didMoveCursorBy offset: Int) {}
     func keyboardView(_ keyboardView: KeyboardView, didSelectT9Punctuation symbol: String) {}
     func keyboardView(_ keyboardView: KeyboardView, didSelectT9Syllable syllable: IMET9Syllable) {}
+    func keyboardView(_ keyboardView: KeyboardView, didTriggerT9Key digit: Character, altDigit: Character?, altPenalty: Float) {
+        self.keyboardView(keyboardView, didTrigger: .t9Key(digit: digit, letters: ""))
+    }
 }
 
 /// 按键区。所有键是一组复用的 KeyView，排布由 KeyboardGeometry 计算，触摸在这里统一处理：
@@ -505,8 +510,12 @@ final class KeyboardView: UIView {
         if outcome.trackpadEnded {
             setTrackpadActive(false)
         }
-        for action in outcome.triggered {
-            delegate?.keyboardView(self, didTrigger: action)
+        for (idx, action) in outcome.triggered.enumerated() {
+            if case .t9Key(let digit, _) = action, let hint = outcome.triggeredT9Hints[idx] {
+                delegate?.keyboardView(self, didTriggerT9Key: digit, altDigit: hint.altDigit, altPenalty: hint.penalty)
+            } else {
+                delegate?.keyboardView(self, didTrigger: action)
+            }
         }
         syncPressedStates()
         if let p = outcome.preview {

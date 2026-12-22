@@ -373,6 +373,10 @@ pub struct KeySession {
     t9_soft_anchors: HashMap<usize, (usize, String)>,
     /// 九宫格锁定完整音节后的侧栏焦点推进提示位置（向后顺延至下一未锁音节，避免回跳至句首）
     t9_sidebar_hint_pos: Option<usize>,
+    /// 九宫格按键边缘落点邻键提示：`byte_pos -> (alt_digit, penalty)`
+    t9_touch_hints: HashMap<usize, (u8, f32)>,
+    /// 当前这次 T9 按键携带的待绑定落点提示（仅在 `process_t9_char_with_touch` 期间生效）
+    pending_t9_touch_hint: Option<(u8, f32)>,
     /// 九宫格音节筛选栏当前展示的可选音节列表
     pub last_t9_syllables: Vec<T9SyllableOption>,
 }
@@ -413,6 +417,8 @@ impl KeySession {
             t9_locked_syllables: HashMap::new(),
             t9_soft_anchors: HashMap::new(),
             t9_sidebar_hint_pos: None,
+            t9_touch_hints: HashMap::new(),
+            pending_t9_touch_hint: None,
             last_t9_syllables: Vec::new(),
         }
     }
@@ -571,6 +577,21 @@ impl KeySession {
         if !self.input_buffer.is_empty() {
             self.reset_input_state();
         }
+    }
+
+    /// 处理带触屏边缘落点邻键提示的九宫格数字按键（`alt_digit` 为 `Some(b'2'..=b'9')` 时附带邻键纠偏权重）
+    pub fn process_t9_char_with_touch(
+        &mut self,
+        digit: char,
+        alt_digit: Option<u8>,
+        alt_penalty: f32,
+    ) -> KeyAction {
+        self.pending_t9_touch_hint = alt_digit
+            .filter(|&d| ime_core::t9::is_t9_digit(d) && d as char != digit && alt_penalty.is_finite())
+            .map(|d| (d, alt_penalty));
+        let action = self.process_key(VirtualKey::Char(digit));
+        self.pending_t9_touch_hint = None;
+        action
     }
 
     /// 当前正在组合的缓冲是否为九宫格数字输入
@@ -1025,6 +1046,15 @@ impl KeySession {
             }
         }
         self.t9_soft_anchors = next_anchors;
+        let mut next_hints = HashMap::new();
+        for (&p, &hint) in &self.t9_touch_hints {
+            if p < pos {
+                next_hints.insert(p, hint);
+            } else {
+                next_hints.insert(p + delta, hint);
+            }
+        }
+        self.t9_touch_hints = next_hints;
         self.t9_sidebar_hint_pos = None;
     }
 
@@ -1059,6 +1089,15 @@ impl KeySession {
             }
         }
         self.t9_soft_anchors = next_anchors;
+        let mut next_hints = HashMap::new();
+        for (&p, &hint) in &self.t9_touch_hints {
+            if p < del_idx {
+                next_hints.insert(p, hint);
+            } else if p > del_idx {
+                next_hints.insert(p - 1, hint);
+            }
+        }
+        self.t9_touch_hints = next_hints;
         self.t9_sidebar_hint_pos = None;
     }
 
@@ -1079,6 +1118,8 @@ impl KeySession {
         self.t9_locked_syllables.clear();
         self.t9_soft_anchors.clear();
         self.t9_sidebar_hint_pos = None;
+        self.t9_touch_hints.clear();
+        self.pending_t9_touch_hint = None;
         self.last_t9_syllables.clear();
         self.sentence_before_pins.clear();
         self.last_full_sentence.clear();
@@ -1158,6 +1199,9 @@ impl KeySession {
                     let end_pos = self.input_buffer.len();
                     self.input_buffer.insert(end_pos, ch);
                     self.shift_pins_on_insert(end_pos, ch.len_utf8());
+                    if let Some(hint) = self.pending_t9_touch_hint.take() {
+                        self.t9_touch_hints.insert(end_pos, hint);
+                    }
                     self.last_op_was_pinyin_edit = false;
                     self.current_page = 0;
                     self.selected_candidate_index = 0;
@@ -1169,6 +1213,9 @@ impl KeySession {
                 let was_in_middle = pos < self.input_buffer.len();
                 self.input_buffer.insert(pos, ch);
                 self.shift_pins_on_insert(pos, delta);
+                if let Some(hint) = self.pending_t9_touch_hint.take() {
+                    self.t9_touch_hints.insert(pos, hint);
+                }
                 self.cursor_pos = pos + delta;
                 if self.touch_syllable_editing {
                     if started_touch_overwrite {
@@ -1792,13 +1839,14 @@ impl KeySession {
             .unwrap_or(&self.committed_history);
         let is_t9 = self.is_t9_composing();
         let l1 = if is_t9 {
-            self.core.decode_t9_with_pins_and_anchors(
+            self.core.decode_t9_with_pins_anchors_and_touches(
                 &self.input_buffer,
                 self.active_scene,
                 context,
                 &self.pinned_segments,
                 &self.t9_locked_syllables,
                 &self.t9_soft_anchors,
+                &self.t9_touch_hints,
             )
         } else {
             self.core.decode_with_pins(
@@ -2101,6 +2149,7 @@ impl KeySession {
                                     l1_colloc_bonus: 0.0,
                                     l1_inferred_colloc_bonus: 0.0,
                                     l1_reading_penalty: 0.0,
+                                    trigram_score: None,
                                 },
                             );
                         }
@@ -2143,6 +2192,7 @@ impl KeySession {
                                         l1_colloc_bonus: 0.0,
                                         l1_inferred_colloc_bonus: 0.0,
                                         l1_reading_penalty: 0.0,
+                                        trigram_score: None,
                                     },
                                 );
                             }

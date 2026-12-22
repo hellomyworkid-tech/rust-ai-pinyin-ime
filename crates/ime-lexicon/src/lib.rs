@@ -12,11 +12,13 @@
 
 mod format;
 mod legacy;
+pub mod trigram;
 
 pub use format::{
     CommonPrefixSearch, CompiledLexicon, EntryRef, IdIter, IdList, Syllables, TrieChildren,
     TrieNodeRef, TrieView, LEGACY_MAGIC_V2, LEXICON_MAGIC,
 };
+pub use trigram::{TrigramLm, TRIGRAM_MAGIC};
 
 use memmap2::MmapOptions;
 use serde::{Deserialize, Serialize};

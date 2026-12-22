@@ -69,14 +69,15 @@ final class AppModel: ObservableObject {
 
     private func startLexiconIfNeeded() {
         guard network.isConnected, !network.isExpensive else { return }
-        guard let release = lexicon.catalog.first else { return }
-        switch lexicon.state(of: release) {
-        // .paused：词库没有暂停按钮，这只会是上次下载失败（留下了续传数据）之后 App 被关掉，
-        // 重新打开时按续传数据读成了暂停。照样接着下
-        case .notDownloaded, .failed, .paused:
-            lexicon.start(release)
-        default:
-            break
+        for release in lexicon.catalog {
+            switch lexicon.state(of: release) {
+            // .paused：词库与三元模型没有暂停按钮，这只会是上次下载失败（留下了续传数据）之后 App 被关掉，
+            // 重新打开时按续传数据读成了暂停。照样接着下
+            case .notDownloaded, .failed, .paused:
+                lexicon.start(release)
+            default:
+                break
+            }
         }
     }
 
@@ -102,25 +103,32 @@ final class AppModel: ObservableObject {
         let voiceASRDownloads = arguments.contains("-simulateDownloads")
             ? simulatedVoiceASRDownloads(network: network, freeSpace: freeSpace)
             : realVoiceASRDownloads(network: network, freeSpace: freeSpace)
-        // 调试：-lexiconURL <地址> 从别处（比如本机）下载同一个压缩包；
+        // 调试：-lexiconURL / -trigramLMURL <地址> 从别处（比如本机）下载同一个压缩包；
         // 键盘包里自带完整词库时不自动下载，除非加 -forceLexiconDownload，或者以前下载过（有旧版本就照样更新）
         var release = LexiconCatalog.current
         if let index = arguments.firstIndex(of: "-lexiconURL"), index + 1 < arguments.count,
            let url = URL(string: arguments[index + 1]) {
             release = release.with(downloadURL: url)
         }
+        var trigramRelease = LexiconCatalog.currentTrigramLM
+        if let index = arguments.firstIndex(of: "-trigramLMURL"), index + 1 < arguments.count,
+           let url = URL(string: arguments[index + 1]) {
+            trigramRelease = trigramRelease.with(downloadURL: url)
+        }
         let skipsLexicon = keyboardBundlesFullLexicon && !arguments.contains("-forceLexiconDownload")
             && LexiconCatalog.installedLexiconURL() == nil
+            && LexiconCatalog.installedTrigramLMURL() == nil
         #else
         let network = NetworkMonitor()
         let freeSpace: () -> Int64 = { StorageCheck.availableBytes() }
         let downloads = realDownloads(network: network, freeSpace: freeSpace)
         let voiceASRDownloads = realVoiceASRDownloads(network: network, freeSpace: freeSpace)
         let release = LexiconCatalog.current
+        let trigramRelease = LexiconCatalog.currentTrigramLM
         let skipsLexicon = false
         #endif
         let model = AppModel(settings: SettingsStore(), downloads: downloads,
-                             lexicon: lexiconDownloads(release, network: network, freeSpace: freeSpace),
+                             lexicon: lexiconDownloads([release, trigramRelease], network: network, freeSpace: freeSpace),
                              voiceASRDownloads: voiceASRDownloads,
                              apple: .live(), voice: .live(), keyboard: KeyboardInstallMonitor(), network: network,
                              skipsLexiconAutoDownload: skipsLexicon)
@@ -170,10 +178,10 @@ final class AppModel: ObservableObject {
                                        verifiesChecksums: false)
     }
 
-    /// 完整词库：另一条后台会话，下到 App Group 的 Lexicon 目录，核对压缩包和解压后的 SHA-256
-    private static func lexiconDownloads(_ release: LexiconRelease, network: NetworkMonitor,
+    /// 完整词库与三元语言模型：共用后台词库会话，下到 App Group 的 Lexicon 目录，分别核对压缩包和解压后的 SHA-256
+    private static func lexiconDownloads(_ releases: [LexiconRelease], network: NetworkMonitor,
                                          freeSpace: @escaping () -> Int64) -> LexiconDownloadManager {
-        LexiconDownloadManager(catalog: [release],
+        LexiconDownloadManager(catalog: releases,
                                transport: BackgroundDownloadTransport.lexicon,
                                directory: AppGroup.lexiconDirectory,
                                stagingDirectory: BackgroundDownloadTransport.lexiconStagingDirectory,

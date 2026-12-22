@@ -143,14 +143,27 @@ pub(crate) struct Plan {
 }
 
 impl Plan {
+    #[cfg(test)]
     pub fn new(seqs: &[Vec<i32>], limits: &BackendLimits) -> Result<Self, LlmError> {
-        if seqs.iter().any(|s| s.is_empty()) {
+        let empty_tails: Vec<Vec<i32>> = vec![Vec::new(); seqs.len()];
+        Self::new_with_eos(seqs, &empty_tails, limits)
+    }
+
+    /// 构建带可选句末后缀（如 `"。"`）的解码规划：
+    /// `common` 与去重仅对齐基础候选 `seqs`，但分支长度计入 `eos_tails[i]` 所需的额外解码步数，
+    /// 使单次前向批处理同时产出基础似然与 `log P("。" | prefix + cand)`。
+    pub fn new_with_eos(
+        seqs: &[Vec<i32>],
+        eos_tails: &[Vec<i32>],
+        limits: &BackendLimits,
+    ) -> Result<Self, LlmError> {
+        if seqs.iter().any(|s| s.is_empty()) || eos_tails.len() != seqs.len() {
             return Err(LlmError::Tokenize("分词结果为空序列".to_string()));
         }
         let common = common_prefix_len_all(seqs);
         let shared = common.max(1);
 
-        let mut index: HashMap<&[i32], usize> = HashMap::new();
+        let mut index: HashMap<(&[i32], &[i32]), usize> = HashMap::new();
         let mut uniques = Vec::new();
         let mut cand_to_unique = Vec::with_capacity(seqs.len());
         for (i, s) in seqs.iter().enumerate() {
@@ -158,27 +171,28 @@ impl Plan {
                 cand_to_unique.push(None);
                 continue;
             }
-            let u = *index.entry(s.as_slice()).or_insert_with(|| {
+            let u = *index.entry((s.as_slice(), eos_tails[i].as_slice())).or_insert_with(|| {
                 uniques.push(i);
                 uniques.len() - 1
             });
             cand_to_unique.push(Some(u));
         }
 
-        // 分支长度 = 需要在该候选自己的序列上解码的 token 数（最后一个 token 只被预测，不需要解码）
+        // 分支长度 = 需要在该候选自己的序列上解码的 token 数（总序列的最后一个 token 只被预测，不需要解码）
         let budget = limits.n_ctx.saturating_sub(common);
         let max_members = limits.n_seq_max.max(1);
         let mut groups: Vec<Vec<usize>> = Vec::new();
         let mut current: Vec<usize> = Vec::new();
         let mut current_cost = 0usize;
         for (u, &cand) in uniques.iter().enumerate() {
-            let branch = seqs[cand].len() - 1 - common;
+            let total_len = seqs[cand].len() + eos_tails[cand].len();
+            let branch = total_len - 1 - common;
             if branch == 0 {
-                continue; // 只差最后一个 token：直接用公共前缀那一行的分布
+                continue; // 只差最后一个 token 且无句末后缀：直接用公共前缀那一行的分布
             }
             if branch > budget {
                 return Err(LlmError::ContextOverflow {
-                    needed: seqs[cand].len() - 1,
+                    needed: total_len - 1,
                     capacity: limits.n_ctx,
                 });
             }
@@ -317,6 +331,54 @@ impl<B: LmBackend> ScoringEngine<B> {
         result
     }
 
+    /// 单遍批量打分 + 句末 `"。"` 闭合对数概率增量：
+    /// 在同一次批解码中同时返回 `(scores, eos_deltas)`，其中 `scores[i]` 与 [`Self::score`] 逐位等价，
+    /// `eos_deltas[i] = log P("。" | prefix + candidates[i])`（供与三元模型做联合打分，仅每候选多解 1 个 token）。
+    pub fn score_with_eos<S: AsRef<str>>(
+        &mut self,
+        context: &str,
+        candidates: &[S],
+    ) -> Result<(Vec<f64>, Vec<f64>), LlmError> {
+        let started = Instant::now();
+        self.stats = ScoreStats { candidates: candidates.len(), ..ScoreStats::default() };
+        if candidates.is_empty() {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        self.check_cancel()?;
+        let prefix = text::lm_scoring_prefix_inprocess(context);
+        let mut seqs = Vec::with_capacity(candidates.len());
+        let mut eos_tails = Vec::with_capacity(candidates.len());
+        for c in candidates {
+            let cand_str = c.as_ref();
+            let base_tokens = self.backend.tokenize(&text::lm_scoring_text(&prefix, cand_str))?;
+            if base_tokens.is_empty() {
+                return Err(LlmError::Tokenize("分词结果为空序列".to_string()));
+            }
+            let already_closed = cand_str
+                .trim_end()
+                .chars()
+                .next_back()
+                .is_some_and(|ch| matches!(ch, '。' | '！' | '？' | '.' | '!' | '?'));
+            let tail = if already_closed || cand_str.trim().is_empty() {
+                Vec::new()
+            } else {
+                let with_period = format!("{cand_str}。");
+                let eos_tokens = self.backend.tokenize(&text::lm_scoring_text(&prefix, &with_period))?;
+                if eos_tokens.len() > base_tokens.len() && eos_tokens[..base_tokens.len()] == base_tokens[..] {
+                    eos_tokens[base_tokens.len()..].to_vec()
+                } else {
+                    Vec::new()
+                }
+            };
+            seqs.push(base_tokens);
+            eos_tails.push(tail);
+        }
+        self.stats.tokenize_us = started.elapsed().as_micros() as u64;
+        let result = self.score_tokens_with_eos(&seqs, &eos_tails);
+        self.stats.total_us = started.elapsed().as_micros() as u64;
+        result
+    }
+
     /// 参考实现：每个候选都清空 KV、从头单独解码。结果应与 [`Self::score`] 在数值误差内一致，仅用于校验与对比
     /// （实测的误差范围见 `lib.rs` 的「数值一致性」一节）。
     pub fn score_naive<S: AsRef<str>>(&mut self, context: &str, candidates: &[S]) -> Result<Vec<f64>, LlmError> {
@@ -340,17 +402,27 @@ impl<B: LmBackend> ScoringEngine<B> {
     /// 它会高于所有其它候选（对数概率之和恒不大于 0）而必然胜出，与上文无关；`-inf` 表示「不能选它」。
     /// 只有一个候选、或所有候选完全相同时没有可比较的 token，全部返回 0。
     pub fn score_tokens(&mut self, seqs: &[Vec<i32>]) -> Result<Vec<f64>, LlmError> {
-        let plan = Plan::new(seqs, &self.limits)?;
+        let empty_tails: Vec<Vec<i32>> = vec![Vec::new(); seqs.len()];
+        let (scores, _) = self.score_tokens_with_eos(seqs, &empty_tails)?;
+        Ok(scores)
+    }
+
+    pub fn score_tokens_with_eos(
+        &mut self,
+        seqs: &[Vec<i32>],
+        eos_tails: &[Vec<i32>],
+    ) -> Result<(Vec<f64>, Vec<f64>), LlmError> {
+        let plan = Plan::new_with_eos(seqs, eos_tails, &self.limits)?;
         self.stats.common_prefix_tokens = plan.common;
         if plan.uniques.is_empty() {
             // 只有一个候选，或所有候选完全相同：没有可比较的 token
-            return Ok(vec![0.0; seqs.len()]);
+            return Ok((vec![0.0; seqs.len()], vec![0.0; seqs.len()]));
         }
         let mut retried = false;
-        let unique_scores = loop {
+        let (unique_scores, unique_eos) = loop {
             let had_state = !self.dirty && !self.cached.is_empty();
-            match self.run_plan(seqs, &plan) {
-                Ok(scores) => break scores,
+            match self.run_plan_with_eos(seqs, eos_tails, &plan) {
+                Ok(pair) => break pair,
                 Err(RunError::NoSlot) if had_state && !retried => {
                     // 残留的缓存占着位置：清空后从头再来一次
                     retried = true;
@@ -358,17 +430,28 @@ impl<B: LmBackend> ScoringEngine<B> {
                 }
                 Err(RunError::NoSlot) => {
                     self.invalidate();
-                    let needed = seqs.iter().map(|s| s.len() - 1).max().unwrap_or(0);
+                    let needed = seqs
+                        .iter()
+                        .zip(eos_tails)
+                        .map(|(s, t)| s.len() + t.len() - 1)
+                        .max()
+                        .unwrap_or(0);
                     return Err(LlmError::ContextOverflow { needed, capacity: self.limits.n_ctx });
                 }
                 Err(RunError::Fail(e)) => return Err(e),
             }
         };
-        Ok(plan
+        let scores = plan
             .cand_to_unique
             .iter()
             .map(|u| u.map_or(f64::NEG_INFINITY, |u| unique_scores[u]))
-            .collect())
+            .collect();
+        let eos_deltas = plan
+            .cand_to_unique
+            .iter()
+            .map(|u| u.map_or(0.0, |u| unique_eos[u]))
+            .collect();
+        Ok((scores, eos_deltas))
     }
 
     pub fn score_tokens_naive(&mut self, seqs: &[Vec<i32>]) -> Result<Vec<f64>, LlmError> {
@@ -463,10 +546,16 @@ impl<B: LmBackend> ScoringEngine<B> {
         }
     }
 
-    fn run_plan(&mut self, seqs: &[Vec<i32>], plan: &Plan) -> Result<Vec<f64>, RunError> {
+    fn run_plan_with_eos(
+        &mut self,
+        seqs: &[Vec<i32>],
+        eos_tails: &[Vec<i32>],
+        plan: &Plan,
+    ) -> Result<(Vec<f64>, Vec<f64>), RunError> {
         let common = plan.common;
         let prefix = &seqs[plan.uniques[0]][..common];
         let mut scores = vec![0.0f64; plan.uniques.len()];
+        let mut eos_deltas = vec![0.0f64; plan.uniques.len()];
 
         // ---- 1. 与上一次调用留下的缓存对齐
         if self.dirty {
@@ -559,12 +648,32 @@ impl<B: LmBackend> ScoringEngine<B> {
             }
             // 按序列号排列：序列 0 的分支紧跟在公共前缀之后
             let mut items: Vec<BatchItem> = Vec::new();
-            let mut owners: Vec<(usize, i32)> = Vec::new(); // (去重序号, 该行要读取的目标 token)
+            let mut owners: Vec<(usize, i32, bool)> = Vec::new(); // (去重序号, 该行要读取的目标 token, 是否计入 eos_deltas)
             for (s, &u) in group.iter().enumerate() {
-                let seq = &seqs[plan.uniques[u]];
+                let cand = plan.uniques[u];
+                let seq = &seqs[cand];
+                let tail = &eos_tails[cand];
                 for i in common..seq.len() - 1 {
                     items.push(BatchItem { token: seq[i], pos: i as i32, seq: s as i32, want_logits: true });
-                    owners.push((u, seq[i + 1]));
+                    owners.push((u, seq[i + 1], false));
+                }
+                if !tail.is_empty() {
+                    items.push(BatchItem {
+                        token: seq[seq.len() - 1],
+                        pos: (seq.len() - 1) as i32,
+                        seq: s as i32,
+                        want_logits: true,
+                    });
+                    owners.push((u, tail[0], true));
+                    for k in 0..tail.len() - 1 {
+                        items.push(BatchItem {
+                            token: tail[k],
+                            pos: (seq.len() + k) as i32,
+                            seq: s as i32,
+                            want_logits: true,
+                        });
+                        owners.push((u, tail[k + 1], true));
+                    }
                 }
             }
             for range in split_chunks(&items, chunk_items, chunk_outputs) {
@@ -585,9 +694,13 @@ impl<B: LmBackend> ScoringEngine<B> {
                     }
                 }
                 self.stats.branch_tokens_decoded += chunk.len();
-                for (row, &(u, target)) in owners[range].iter().enumerate() {
+                for (row, &(u, target, is_eos)) in owners[range].iter().enumerate() {
                     self.logprobs(row, &[target], &mut out)?;
-                    scores[u] += out[0];
+                    if is_eos {
+                        eos_deltas[u] += out[0];
+                    } else {
+                        scores[u] += out[0];
+                    }
                 }
             }
             // ---- 4. 收尾：只留序列 0
@@ -595,15 +708,22 @@ impl<B: LmBackend> ScoringEngine<B> {
                 self.backend.kv_seq_rm(s as i32, -1, -1);
             }
             if is_last {
-                let seq = &seqs[plan.uniques[group[0]]];
-                self.cached.extend_from_slice(&seq[common..seq.len() - 1]);
+                let cand0 = plan.uniques[group[0]];
+                let seq = &seqs[cand0];
+                let tail = &eos_tails[cand0];
+                if tail.is_empty() {
+                    self.cached.extend_from_slice(&seq[common..seq.len() - 1]);
+                } else {
+                    self.cached.extend_from_slice(&seq[common..seq.len()]);
+                    self.cached.extend_from_slice(&tail[..tail.len() - 1]);
+                }
             } else if !self.backend.kv_seq_rm(0, common as i32, -1) {
                 self.invalidate();
                 return Err(LlmError::Backend("KV 缓存不支持部分移除".to_string()).into());
             }
         }
         self.stats.branch_us = t_branch.elapsed().as_micros() as u64;
-        Ok(scores)
+        Ok((scores, eos_deltas))
     }
 }
 
@@ -1270,5 +1390,51 @@ mod tests {
         assert!(warm_steps * 10 >= steps * 8, "超窗之后绝大多数步骤应接上缓存: {warm_steps}/{steps}");
         // 固定窗口下每一步都要重算 48 个字符的上文
         assert!(decoded < steps * text::LM_SCORE_CONTEXT_TAIL_CHARS / 3, "超窗 {steps} 步共解码 {decoded} 个前缀 token");
+    }
+
+    #[test]
+    fn score_with_eos_matches_naive_period_delta_and_reuses_cache() {
+        let mut engine = engine_with(FakeBackend::new(limits(256, 3, 4)));
+        let cands = ["去公园玩", "去公元万", "去公园", "去", "去公园。"];
+        let ctx = "周末天气不错，我们";
+        let (scores, eos) = engine.score_with_eos(ctx, &cands).unwrap();
+        assert_clean_state(&engine);
+
+        let ref_base = reference(&engine, ctx, &cands);
+        assert_scores_eq(&scores, &ref_base);
+
+        // 逐条验证 eos_deltas[i] 与单独追加 `"。"` 后的精确对数概率差完全一致
+        let prefix = text::lm_scoring_prefix_inprocess(ctx);
+        for (i, c) in cands.iter().enumerate() {
+            if !scores[i].is_finite() || c.ends_with('。') {
+                assert_eq!(eos[i], 0.0, "候选 {i} ({c}) 不应有句末增量");
+                continue;
+            }
+            let base_seq = engine.backend().tokenize_text(&text::lm_scoring_text(&prefix, c));
+            let eos_seq = engine
+                .backend()
+                .tokenize_text(&text::lm_scoring_text(&prefix, &format!("{c}。")));
+            let expected_eos = FakeBackend::reference_score(&eos_seq, base_seq.len());
+            assert!(
+                (eos[i] - expected_eos).abs() < 1e-9,
+                "候选 {i} ({c}): 实际 eos={} 期望 {expected_eos}",
+                eos[i]
+            );
+        }
+
+        // 紧接着用相同上文再算另一组候选：仍能复用公共前缀 KV 且结果精确
+        let cands2 = ["大陆在售", "大路在手"];
+        let (scores2, eos2) = engine.score_with_eos(ctx, &cands2).unwrap();
+        assert_clean_state(&engine);
+        assert!(engine.stats().reused_tokens > 0);
+        assert_scores_eq(&scores2, &reference(&engine, ctx, &cands2));
+        for (i, c) in cands2.iter().enumerate() {
+            let base_seq = engine.backend().tokenize_text(&text::lm_scoring_text(&prefix, c));
+            let eos_seq = engine
+                .backend()
+                .tokenize_text(&text::lm_scoring_text(&prefix, &format!("{c}。")));
+            let expected_eos = FakeBackend::reference_score(&eos_seq, base_seq.len());
+            assert!((eos2[i] - expected_eos).abs() < 1e-9);
+        }
     }
 }

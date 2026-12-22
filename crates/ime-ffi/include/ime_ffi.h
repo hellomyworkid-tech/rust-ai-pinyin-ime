@@ -81,6 +81,9 @@ ime_engine *ime_engine_new(const char *lexicon_path, const char *user_dict_path,
 void ime_engine_free(ime_engine *engine);
 
 char *ime_engine_key(ime_engine *engine, int32_t kind, uint32_t value);
+// 九宫格带触屏边缘落点邻键提示的按键入口：digit 为主按数字码点 ('2'..'9' 或 '\'')，
+// alt_digit 为落点偏向的相邻数字码点（无邻键偏移时传 0），alt_penalty 为对应的邻键罚分
+char *ime_engine_t9_key_with_touch(ime_engine *engine, uint32_t digit, uint32_t alt_digit, float alt_penalty);
 // 点选候选，global_index 是全部候选里的下标（与 ime_engine_candidates 的下标一致）
 char *ime_engine_select_candidate(ime_engine *engine, uint32_t global_index);
 // 点击预编辑栏的第 index 个音节；再点一次同一个音节回到整句。

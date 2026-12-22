@@ -144,7 +144,7 @@ final class KeyboardLogicTests: XCTestCase {
         var pager = CandidatePager()
         pager.apply(try Fixtures.view("update_long_sentence"))
         XCTAssertEqual(pager.candidates.count, 30)
-        XCTAssertEqual(pager.total, 35)
+        XCTAssertEqual(pager.total, 36)
         XCTAssertTrue(pager.hasMore)
     }
 

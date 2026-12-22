@@ -8,6 +8,10 @@ license.workspace = true
 name = "lexicon-builder"
 path = "src/bin/lexicon_builder.rs"
 
+[[bin]]
+name = "trigram-builder"
+path = "src/bin/trigram_builder.rs"
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true

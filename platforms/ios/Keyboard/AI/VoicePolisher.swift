@@ -350,9 +350,9 @@ final class LocalLLMVoicePolisher: VoicePolishing {
             Self.logger.info("voice_polish_local outcome=empty lora=\(model.loraURL != nil ? 1 : 0) inChars=\(inputForModel.count)")
             return nil
         }
-        if model.loraURL != nil,
-           !VoicePolishEditGuard.accept(source: inputForModel, polished: cleaned) {
-            Self.logger.info("voice_polish_local outcome=edit_guard_reject lora=1 inChars=\(inputForModel.count) outChars=\(cleaned.count)")
+        // 本地模型无论是否加载 LoRA，统一过严格编辑安全护栏，防止改反否定、换数字或篡改专名
+        if !VoicePolishEditGuard.accept(source: inputForModel, polished: cleaned) {
+            Self.logger.info("voice_polish_local outcome=edit_guard_reject lora=\(model.loraURL != nil ? 1 : 0) inChars=\(inputForModel.count) outChars=\(cleaned.count)")
             return nil
         }
         Self.logger.info("voice_polish_local outcome=ok lora=\(model.loraURL != nil ? 1 : 0) inChars=\(inputForModel.count) outChars=\(cleaned.count)")
@@ -407,13 +407,14 @@ final class FallbackVoicePolisher: VoicePolishing {
             appleReady = await apple.refreshAvailability()
         }
         if appleReady, let appleResult = await apple.polish(text) {
-            // 各后端成功出口采用一致且幂等的安全孤立「呃」清洗，仍以原始文本 text 过外层护栏
+            // 各后端成功出口采用一致且幂等的安全孤立「呃」清洗，并统一经过外层护栏 + 严格编辑护栏双重校验
             let safeCandidate = VoiceRulePolisher.stripIsolatedEr(appleResult)
-            if let accepted = VoicePolishGuard.accept(original: text, polished: safeCandidate) {
+            if let accepted = VoicePolishGuard.accept(original: text, polished: safeCandidate),
+               VoicePolishEditGuard.accept(source: text, polished: accepted) {
                 Self.logger.info("voice_polish_chain backend=apple outcome=accepted inChars=\(text.count) outChars=\(accepted.count)")
                 return accepted
             }
-            Self.logger.info("voice_polish_chain backend=apple outcome=outer_guard_reject inChars=\(text.count)")
+            Self.logger.info("voice_polish_chain backend=apple outcome=guard_reject inChars=\(text.count)")
         }
 
         let localReady: Bool
@@ -424,15 +425,17 @@ final class FallbackVoicePolisher: VoicePolishing {
         }
         if localReady, let localResult = await local.polish(text) {
             let safeCandidate = VoiceRulePolisher.stripIsolatedEr(localResult)
-            if let accepted = VoicePolishGuard.accept(original: text, polished: safeCandidate) {
+            if let accepted = VoicePolishGuard.accept(original: text, polished: safeCandidate),
+               VoicePolishEditGuard.accept(source: text, polished: accepted) {
                 Self.logger.info("voice_polish_chain backend=local outcome=accepted inChars=\(text.count) outChars=\(accepted.count)")
                 return accepted
             }
-            Self.logger.info("voice_polish_chain backend=local outcome=outer_guard_reject inChars=\(text.count)")
+            Self.logger.info("voice_polish_chain backend=local outcome=guard_reject inChars=\(text.count)")
         }
 
         if let ruleResult = await rule.polish(text),
-           let accepted = VoicePolishGuard.accept(original: text, polished: ruleResult) {
+           let accepted = VoicePolishGuard.accept(original: text, polished: ruleResult),
+           VoicePolishEditGuard.accept(source: text, polished: accepted) {
             Self.logger.info("voice_polish_chain backend=rule outcome=accepted inChars=\(text.count) outChars=\(accepted.count)")
             return accepted
         }

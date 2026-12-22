@@ -218,6 +218,37 @@ final class VoicePolisherChainTests: XCTestCase {
         let chain4 = FallbackVoicePolisher(apple: badNumericApple, local: StubPolisher(available: false, result: nil))
         let out5 = await chain4.polish("这里的距离是9.5公分。")
         XCTAssertEqual(out5, "这里的距离是9.5公分。")
+
+        // 5) 审计 4.1：Apple 端侧模型与无 LoRA 本地底座也必须过严格编辑护栏，拦截改反否定、篡改数字/人名/顺序
+        let meaningAlteringCases: [(String, String)] = [
+            ("我明天不去公司了", "我明天去公司了"),
+            ("明天我去公司开会", "明天我不去公司开会"),
+            ("这个药不能和酒一起吃", "这个药能和酒一起吃"),
+            ("帮我转给张伟三百块", "帮我转给张伟五百块"),
+            ("帮我转给张伟三百块", "帮我转给李伟三百块"),
+            ("从北京飞到上海多少钱", "从上海飞到北京多少钱"),
+            ("我买了三个苹果和两个梨送给老师", "我买了三个苹果"),
+        ]
+        for (orig, bad) in meaningAlteringCases {
+            let badApple = StubPolisher(available: true, result: bad)
+            let cApple = FallbackVoicePolisher(apple: badApple, local: StubPolisher(available: false, result: nil))
+            let resApple = await cApple.polish(orig)
+            XCTAssertEqual(resApple, orig, "Apple 后端改变原意必须被严格护栏拦下：\(orig) -> \(bad)")
+
+            let badBaseLocal = LocalLLMVoicePolisher(
+                resolveModel: { LocalLLMVoicePolisher.ResolvedModel(modelURL: modelURL, loraURL: nil) },
+                generateText: { _, _, _ in bad }
+            )
+            let cLocal = FallbackVoicePolisher(apple: StubPolisher(available: false, result: nil), local: badBaseLocal)
+            let resLocal = await cLocal.polish(orig)
+            XCTAssertEqual(resLocal, orig, "无 LoRA 本地底座改变原意必须被严格护栏拦下：\(orig) -> \(bad)")
+        }
+
+        // 6) 合理同音纠错仍可正常通过严格护栏
+        let goodApple = StubPolisher(available: true, result: "他说得对，我们应该早点出发。")
+        let cGood = FallbackVoicePolisher(apple: goodApple, local: StubPolisher(available: false, result: nil))
+        let resGood = await cGood.polish("他说的对我们应该早点出发")
+        XCTAssertEqual(resGood, "他说得对，我们应该早点出发。")
     }
 
     private static func contentText(_ text: String) -> String {

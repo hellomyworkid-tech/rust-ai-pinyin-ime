@@ -17,7 +17,9 @@ struct RootView: View {
     var body: some View {
         TabView(selection: $selectedTab) {
             Tab("首页", systemImage: "keyboard", value: .home) {
-                NavigationStack { HomeView() }
+                NavigationStack {
+                    HomeView(onOpenAITab: { selectedTab = .ai })
+                }
             }
             Tab("AI 选词", systemImage: "sparkles", value: .ai) {
                 NavigationStack { AIChoiceView() }

@@ -124,6 +124,23 @@ pub struct FuzzyPinyinConfig {
     pub typo_correction: bool,
 }
 
+impl FuzzyPinyinConfig {
+    /// 全部模糊音与错键纠错均关闭的纯精确配置
+    pub const fn disabled() -> Self {
+        Self {
+            z_zh: false,
+            c_ch: false,
+            s_sh: false,
+            n_l: false,
+            f_h: false,
+            in_ing: false,
+            en_eng: false,
+            an_ang: false,
+            typo_correction: false,
+        }
+    }
+}
+
 impl Default for FuzzyPinyinConfig {
     fn default() -> Self {
         Self {

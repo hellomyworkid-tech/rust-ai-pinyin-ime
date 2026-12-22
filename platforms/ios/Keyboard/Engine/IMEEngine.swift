@@ -160,6 +160,8 @@ struct IMEChoiceRequest: Decodable, Equatable {
 
 protocol IMEEngine: AnyObject {
     func handle(_ key: IMEKey) -> IMEResult
+    /// 九宫格带触屏边缘落点邻键提示的按键入口（默认回退普通按键处理）
+    func handleT9KeyWithTouch(_ digit: Character, altDigit: Character?, altPenalty: Float) -> IMEResult
     /// 点选候选。index 是全部候选里的下标（pageIndex * pageSize + 页内下标，与 candidates(from:count:) 的下标一致）
     func selectCandidate(at globalIndex: Int) -> IMEResult
     /// 取全部候选里的 [offset, offset + count)，不改变引擎状态（不翻页）。候选栏「加载更多」用它，
@@ -222,6 +224,9 @@ protocol IMEEngine: AnyObject {
 }
 
 extension IMEEngine {
+    func handleT9KeyWithTouch(_ digit: Character, altDigit: Character?, altPenalty: Float) -> IMEResult {
+        handle(.character(digit))
+    }
     var aiPending: Bool { false }
     func compositionSnapshot() -> String? { nil }
     func restoreComposition(_ snapshot: String) -> IMEResult { .passThrough }

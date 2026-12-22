@@ -3898,3 +3898,68 @@ fn polyphone_reading_emission_and_preverb_action_evidence() {
         }
     }
 }
+
+#[test]
+fn visible_candidates_preserve_two_backups_and_homophone_ramp_protects_common_words() {
+    let eng = engine();
+
+    // 1) 同音词主动改选 1 次后，句内加分受 2.0 档位约束，绝不长期压过高频常用词（审计 4.2）
+    eng.reset();
+    let mut sess_haishi = type_letters(&eng, "haishi");
+    let cands_h = sess_haishi["view"]["visible_candidates"].as_array().unwrap();
+    if let Some(pos) = cands_h.iter().position(|c| c["text"] == "海事") {
+        let _ = json(&eng.select_candidate(pos));
+    } else {
+        // 翻查全部候选点选「海事」
+        let all = json(&eng.candidates(0, 40));
+        if let Some(pos) = all["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|c| c["text"] == "海事")
+        {
+            let _ = json(&eng.select_candidate(pos));
+        }
+    }
+    eng.reset();
+    sess_haishi = type_letters(&eng, "haishishuoshujutongbu");
+    assert_eq!(
+        top_text(&sess_haishi),
+        "还是说数据同步",
+        "偶选 1 次「海事」后，不应在长句里长期压过「还是说数据同步」"
+    );
+
+    // 2) 实际可见候选栏（非仅内部候选池）保留至少 2 条备选整句，daluzaishou 必须在前五可见「大陆在售」（审计 4.3 & 4.9）
+    eng.reset();
+    let dalu = type_letters(&eng, "daluzaishou");
+    let top5: Vec<&str> = dalu["view"]["visible_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(5)
+        .filter_map(|c| c["text"].as_str())
+        .collect();
+    assert!(
+        top5.contains(&"大陆在售"),
+        "daluzaishou 必须在真实可见前 5 位保留「大陆在售」，实际: {top5:?}"
+    );
+
+    // 3) 九宫格带触屏边缘落点提示的 C ABI / 引擎入口可正常容错并回退
+    eng.reset();
+    assert!(eng.configure(r#"{"t9_mode":true}"#).is_ok());
+    for ch in ['6', '4', '4', '2'] {
+        let _ = json(&eng.t9_key_with_touch(ch as u32, 0, 0.0));
+    }
+    let out = json(&eng.t9_key_with_touch('5' as u32, '6' as u32, 1.35));
+    let t9_top5: Vec<&str> = out["view"]["visible_candidates"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(5)
+        .filter_map(|c| c["text"].as_str())
+        .collect();
+    assert!(
+        t9_top5.contains(&"你好"),
+        "t9_key_with_touch 边缘落点提示(5->6)应在可见前 5 位捞回「你好」，实际: {t9_top5:?}"
+    );
+}

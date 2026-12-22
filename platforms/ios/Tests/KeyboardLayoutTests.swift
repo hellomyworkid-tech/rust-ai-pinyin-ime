@@ -1033,4 +1033,39 @@ final class KeyboardLayoutTests: XCTestCase {
         btn0?.sendActions(for: .touchUpInside)
         XCTAssertEqual(output.hostText, "我想去看看")
     }
+
+    func testT9TouchEdgeHintProducesNeighborAndCenterProducesNil() {
+        let bounds = CGRect(x: 0, y: 0, width: 390, height: 216)
+        let layout = KeyboardGeometry.layoutNineKey(
+            page: .letters,
+            showsGlobe: false,
+            isComposing: true,
+            in: bounds
+        )
+        var tracker = KeyboardTouchTracker(specs: layout.specs, frames: layout.frames)
+        let idx5 = layout.specs.firstIndex {
+            if case .t9Key(let d, _) = $0.action { return d == "5" }
+            return false
+        }!
+        let f5 = layout.frames[idx5].frame
+
+        // 1) 正中点击 5 键：不产生邻键偏移提示
+        let center = CGPoint(x: f5.midX, y: f5.midY)
+        _ = tracker.begin(id: "c", at: center)
+        let centerOut = tracker.end(id: "c")
+        XCTAssertEqual(centerOut.triggered.count, 1)
+        XCTAssertNil(centerOut.triggeredT9Hints[0], "键帽正中点击不应触发邻键提示")
+
+        // 2) 落在 5 键右侧外缘（贴近 6 键）：应产生指向 6 键的邻键提示与合理罚分
+        let rightEdge = CGPoint(x: f5.maxX - 2, y: f5.midY)
+        _ = tracker.begin(id: "e", at: rightEdge)
+        let edgeOut = tracker.end(id: "e")
+        XCTAssertEqual(edgeOut.triggered.count, 1)
+        let hint = edgeOut.triggeredT9Hints[0]
+        XCTAssertEqual(hint?.altDigit, "6", "5 键右侧外缘落点应指向邻键 6")
+        if let pen = hint?.penalty {
+            XCTAssertGreaterThanOrEqual(pen, 1.2)
+            XCTAssertLessThanOrEqual(pen, 2.0)
+        }
+    }
 }

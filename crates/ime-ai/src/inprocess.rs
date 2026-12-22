@@ -44,8 +44,20 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
-/// 交给进程内打分器 / 宿主选词器的候选池上限
-pub const SCORING_POOL_MAX: usize = 8;
+/// 交给进程内打分器 / 宿主选词器的候选池上限（容纳原有 5–8 候选 + 最多 4 条三元补充整句）
+pub const SCORING_POOL_MAX: usize = 12;
+
+/// 空闲态下一词异步重排候选头段上限（保持单批 <= 8 路并行）
+pub const NEXT_WORD_SCORING_MAX: usize = 8;
+
+/// 端侧大模型 + 三元模型联合打分的句末闭合（`log P("。" | ctx + cand)`）权重（附录 B：0.3–0.5，取 0.5）
+pub const JOINT_EOS_WEIGHT: f64 = 0.5;
+/// 端侧大模型 + 三元模型联合打分的三元模型（`log10`）权重（附录 B：1.0）
+pub const JOINT_TRIGRAM_WEIGHT: f64 = 1.0;
+/// 联合打分推翻现有首选所需的最小领先分差（附录 B & 5.3：起始阈值 6.0，保护历史回归并保持未见句净收益）
+pub const JOINT_OVERRIDE_MARGIN: f64 = 6.0;
+/// 联合打分下保留近分备选整句的最大分差（对应 `llm + 0.5*eos + 1.0*tri` 的更宽刻度）
+pub const LLM_JOINT_BACKUP_MAX_GAP: f64 = 8.5;
 
 /// 空闲态下一词异步重排时的词长归一化指数（`log P(w | ctx) / len(w)^alpha`）：
 /// 避免端侧语言模型系统性偏袒单字高频词，同时保留多字固定搭配（如「配置很高」「安排一下」）的语义优势。
@@ -95,6 +107,16 @@ pub trait CandidateScorer: Send + Sync {
     /// 某个候选没有可比的分数时返回 `-inf`（它永远不会被选中）；含 NaN 或全部为 `-inf` 的结果按打分失败处理，
     /// 见 [`scores_are_usable`]。
     fn score(&self, context: &str, candidates: &[String]) -> Result<Vec<f64>, ScoreError>;
+
+    /// 单遍返回 `(scores, Some(eos_deltas))`，其中 `eos_deltas[i] = log P("。" | ctx + candidates[i])`。
+    /// 默认回退调用 [`Self::score`] 并返回 `None`，保持所有既有自定义打分器完全兼容。
+    fn score_with_eos(
+        &self,
+        context: &str,
+        candidates: &[String],
+    ) -> Result<(Vec<f64>, Option<Vec<f64>>), ScoreError> {
+        self.score(context, candidates).map(|scores| (scores, None))
+    }
 
     /// 协作式取消：让所有在此之前发起、尚未完成的 [`CandidateScorer::score`] 尽快返回
     /// [`ScoreError::Cancelled`]，并且不影响之后发起的请求。在击键线程上调用，不得阻塞。
@@ -232,18 +254,34 @@ pub fn select_scoring_pool(candidates: &[Candidate]) -> Vec<Candidate> {
     let is_fuzzy = |c: &Candidate| c.tag.starts_with("[纠错") || c.tag.starts_with("[错音·近义");
     let mut top_is_exact_word = false;
     let mut top_code_letters = String::new();
+    let mut top_trigram_score: Option<f32> = None;
     // 首选是否是用户原样敲出来的英文（第 5 条），或带精确英文词的中英混输整句（如「趁现在 AI」，不能让纯中文「趁现在艾」顶掉）
     let mut top_is_typed_english = false;
     let mut top_is_exact_bilingual = false;
     let mut seen: HashSet<String> = HashSet::new();
     let mut out: Vec<Candidate> = Vec::with_capacity(SCORING_POOL_MAX);
-    for c in candidates {
+    // 两段式选池（对齐整体优化方案 5.1）：
+    // 1) 常规 L1/规则候选沿用旧上限 8（无三元打分时放宽至 SCORING_POOL_MAX）；
+    // 2) 开启三元模型时，再从全部剩余合法全长候选中按 `trigram_score` 降序补足至多 4 条（总上限 12），
+    //    确保三元前 4 整句无论以 `[三元备选]` 新补入还是早已埋在 L1 长列表后排（如九宫格第 53 位）都能稳定进入大模型打分池。
+    let has_trigram_scores = candidates
+        .iter()
+        .any(|c| c.consumed_len == max_len && c.trigram_score.is_some_and(f32::is_finite));
+    let regular_cap = if has_trigram_scores {
+        8
+    } else {
+        SCORING_POOL_MAX
+    };
+    let mut regular_count = 0usize;
+    let mut tri_overflow: Vec<(usize, f32, &Candidate)> = Vec::new();
+    for (idx, c) in candidates.iter().enumerate() {
         if c.consumed_len != max_len
             || c.text.is_empty()
             || matches!(c.tag.as_str(), "[联想补全]" | "[记忆联想]")
         {
             continue;
         }
+        let is_tri_sup = c.tag == "[三元备选]";
         let c_letters = code_letters_normalized(&c.preedit);
         let input_letter_len = if c.segment_spans.is_empty() {
             max_len
@@ -254,13 +292,9 @@ pub fn select_scoring_pool(candidates: &[Candidate]) -> Vec<Candidate> {
                 .sum()
         };
         if out.is_empty() {
-            // 仅当首选是中高频精确词库整词（`l1_cost < 13.55`，对应 2 字词权重大于 ~5,400，与解码器
-            // `has_common_exact_whole_word` 的 `base_cost < 13.0 + step 0.55` 对齐）时才阻止**同读音**多段短语进入打分池；
-            // 若首选只是生僻整词（如 `泥洼` `14.3`、`泥垢` `15.3`），允许精确 2 段组合（如 `你娃`、`你狗`）参与语境裁决。
-            // 九宫格下，不同重码读音的等长精确短语（如 `xiao'tiao'qi` 萧条期 vs `xi'an'tian'qi` 西安天气、`na'pian` 那片 vs `na'piao` 拿票）
-            // 编码字母不同（`c_letters != top_code_letters`），放行参与大模型消歧；全拼输入所有精确候选字母完全一致，行为零变化。
             top_is_exact_word = c.segments.len() == 1 && !is_fuzzy(c) && c.l1_cost < 13.55;
             top_code_letters = c_letters;
+            top_trigram_score = c.trigram_score;
             let full_code = top_code_letters.len() == input_letter_len;
             top_is_typed_english = c.text.is_ascii() && full_code;
             top_is_exact_bilingual = !c.text.is_ascii()
@@ -272,28 +306,49 @@ pub fn select_scoring_pool(candidates: &[Candidate]) -> Vec<Candidate> {
                 && top_code_letters.len() == input_letter_len
                 && c_letters.len() == input_letter_len
                 && c_letters != top_code_letters;
-            // 分段续输方位/语气接续（如上文「放到备忘录/写在备注/在截图/草稿箱」后续打 `liba`/`lima` 产出 `里+吧`/`里+吗`）：
-            // 已获 L1 上下文句尾支撑（`l1_inferred_colloc_bonus > 0`），放行与高频整词（篱笆/立马）一同参与大模型裁决；
-            // 无上文或未获语境支撑的多段拼凑（如 `可以+乐`）仍被 `top_is_exact_word` 严格拦截。
             let is_context_supported_split =
                 c.segments.len() == 2 && c.l1_inferred_colloc_bonus > 0.0;
+            let is_trigram_preferred_long_split = c.text.chars().count() >= 3
+                && (is_tri_sup
+                    || c.trigram_score
+                        .zip(top_trigram_score)
+                        .is_some_and(|(ct, tt)| ct > tt));
             if is_fuzzy(c)
                 || (top_is_exact_word
                     && c.segments.len() != 1
                     && !is_diff_reading_same_len
-                    && !is_context_supported_split)
+                    && !is_context_supported_split
+                    && !is_trigram_preferred_long_split)
                 || (top_is_typed_english && c_letters.len() > input_letter_len)
                 || (top_is_exact_bilingual && !c.text.bytes().any(|b| b.is_ascii_alphabetic()))
             {
                 continue;
             }
         }
-        if !seen.insert(pool_dedupe_key(&c.text)) {
-            continue;
+        if !is_tri_sup && regular_count < regular_cap {
+            if !seen.insert(pool_dedupe_key(&c.text)) {
+                continue;
+            }
+            regular_count += 1;
+            out.push(c.clone());
+        } else if has_trigram_scores {
+            if let Some(ts) = c.trigram_score.filter(|v| v.is_finite()) {
+                tri_overflow.push((idx, ts, c));
+            }
         }
-        out.push(c.clone());
-        if out.len() >= SCORING_POOL_MAX {
-            break;
+    }
+    if has_trigram_scores && out.len() < SCORING_POOL_MAX && !tri_overflow.is_empty() {
+        tri_overflow.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let mut added_tri = 0usize;
+        for (_, _, c) in tri_overflow {
+            if out.len() >= SCORING_POOL_MAX || added_tri >= 4 {
+                break;
+            }
+            if !seen.insert(pool_dedupe_key(&c.text)) {
+                continue;
+            }
+            out.push(c.clone());
+            added_tri += 1;
         }
     }
     out
@@ -612,13 +667,16 @@ fn channel_colloc_deltas(
 /// - 无上文且非纠错时：
 ///   - 对总 L1 代价差施加温和线性先验 `0.70 * (l1_cost[i] - l1_cost[0])`；
 ///   - 直接证据单向保护 L1 首选（死区 `0.55` × `3.80`），间接桥接证据双向参与（死区 `0.55` × `3.40`），总最大两两差值 ≤ `12.0`。
-/// 允许将进程内打分器的亚军候选纳入前五备选的最大后验分差（nat）：
-/// 既覆盖无上文 2.3 nat 保护门槛挡下的高分挑战者，也覆盖有上文时与冠军势均力敌的近分整句，同时过滤明显不通顺的噪声项。
-pub const LLM_RUNNER_UP_MAX_GAP: f64 = 3.5;
+/// 允许将进程内打分器的备选整句纳入前五备选的最大后验分差（nat）：
+/// 既覆盖无上文 2.3 nat 保护门槛挡下的高分挑战者，也覆盖有上文/无上文下分数接近的第 2、3 名整句，
+/// 防止正确整句在候选池中被打过分却因上限过窄被整条删光。
+pub const LLM_RUNNER_UP_MAX_GAP: f64 = 5.5;
+/// 进程内打分器最多保留的近分备选整句数量（外层候选栏再按模型分与去代词重码从中挑出至多 2 条展示，含首选共 3 条整句）
+pub const LLM_BACKUP_MAX_COUNT: usize = 3;
 
-/// 在 [`choose_with_priors_and_l1_costs`] 的完全同一后验打分向量上同时返回 `(冠军下标, 可选近分亚军下标)`。
+/// 在 [`choose_with_priors_and_l1_costs`] 的完全同一后验打分向量上返回 `(冠军下标, 按后验分降序排列的近分备选下标列表)`。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn choose_top2_with_priors_and_l1_costs(
+pub(crate) fn choose_top_backups_with_priors_and_l1_costs(
     scores: &[f64],
     priors: &[f32],
     l1_costs: &[f32],
@@ -628,9 +686,9 @@ pub(crate) fn choose_top2_with_priors_and_l1_costs(
     diff_reading_from_top: &[bool],
     has_context: bool,
     top_is_fuzzy: bool,
-) -> (usize, Option<usize>) {
+) -> (usize, Vec<usize>) {
     if scores.is_empty() || scores.iter().any(|s| s.is_nan()) {
-        return (0, None);
+        return (0, Vec::new());
     }
     let usable_prior = |p: f32| if p.is_finite() && p > 0.0 { f64::from(p) } else { 0.0 };
     let apply_user_priors = |base_scores: &[f64]| -> Vec<f64> {
@@ -644,22 +702,27 @@ pub(crate) fn choose_top2_with_priors_and_l1_costs(
                 .collect()
         }
     };
-    let finish_top2 = |final_scores: &[f64], eff_has_context: bool| -> (usize, Option<usize>) {
+    let finish_top = |final_scores: &[f64], eff_has_context: bool| -> (usize, Vec<usize>) {
         let best = choose_by_exact_scores(final_scores, eff_has_context);
-        let mut runner_up: Option<usize> = None;
-        for (i, &s) in final_scores.iter().enumerate() {
-            if i == best || !s.is_finite() {
-                continue;
-            }
-            if runner_up.is_none_or(|r| s > final_scores[r]) {
-                runner_up = Some(i);
-            }
-        }
-        let close_runner = runner_up.filter(|&r| {
-            final_scores[best].is_finite()
-                && (final_scores[best] - final_scores[r]) <= LLM_RUNNER_UP_MAX_GAP
+        let mut others: Vec<usize> = final_scores
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &s)| (i != best && s.is_finite()).then_some(i))
+            .collect();
+        others.sort_by(|&a, &b| {
+            final_scores[b]
+                .total_cmp(&final_scores[a])
+                .then_with(|| a.cmp(&b))
         });
-        (best, close_runner)
+        let best_score = final_scores[best];
+        let close: Vec<usize> = others
+            .into_iter()
+            .filter(|&i| {
+                best_score.is_finite() && (best_score - final_scores[i]) <= LLM_RUNNER_UP_MAX_GAP
+            })
+            .take(LLM_BACKUP_MAX_COUNT)
+            .collect();
+        (best, close)
     };
 
     // 贝叶斯发射先验 $\log P(X \mid W)$：在所有分支前扣除极端不对称多音词次要读音的发射罚分，
@@ -686,11 +749,11 @@ pub(crate) fn choose_top2_with_priors_and_l1_costs(
     let scores = emitted_scores.as_ref();
     if top_is_fuzzy {
         let final_scores = apply_user_priors(scores);
-        return finish_top2(&final_scores, true);
+        return finish_top(&final_scores, true);
     }
     if l1_costs.len() != scores.len() || l1_costs.is_empty() || !l1_costs[0].is_finite() {
         let final_scores = apply_user_priors(scores);
-        return finish_top2(&final_scores, has_context);
+        return finish_top(&final_scores, has_context);
     }
     let base = l1_costs[0];
     let direct_slice = if l1_colloc_bonuses.len() == scores.len() {
@@ -720,7 +783,7 @@ pub(crate) fn choose_top2_with_priors_and_l1_costs(
         );
         if !has_diff_reading && direct_d.is_empty() && inferred_d.is_empty() {
             let final_scores = apply_user_priors(scores);
-            return finish_top2(&final_scores, true);
+            return finish_top(&final_scores, true);
         }
         let mut combined_colloc = vec![0.0f64; scores.len()];
         for i in 0..scores.len() {
@@ -749,7 +812,7 @@ pub(crate) fn choose_top2_with_priors_and_l1_costs(
             })
             .collect();
         let final_scores = apply_user_priors(&adjusted);
-        return finish_top2(&final_scores, true);
+        return finish_top(&final_scores, true);
     }
     let direct_d: Vec<f64> = channel_colloc_deltas(
         direct_slice,
@@ -789,7 +852,134 @@ pub(crate) fn choose_top2_with_priors_and_l1_costs(
         })
         .collect();
     let final_scores = apply_user_priors(&adjusted);
-    finish_top2(&final_scores, false)
+    finish_top(&final_scores, false)
+}
+
+/// 端侧大模型 + 三元语言模型 + 句末 `"。"` 闭合的联合裁决（附录 B & 5.2）：
+/// - `joint[i] = llm_score[i] + 0.5 * eos_delta[i] + 1.0 * trigram_score_or_floor[i] + user_prior[i]`；
+/// - 保留既有规则/模型裁决结果 `cur_pick` 为默认，仅当联合冠军领先 `cur_pick` 超过 `JOINT_OVERRIDE_MARGIN`（6.0；
+///   若 `cur_pick` 拥有显式 L1 实证搭配/桥接证据优势则按比例叠加以防误伤历史语料规律）时才改判；
+/// - 无论是否改判，近分备选整句均按 `joint[i]` 降序排列（上限 3 条），确保联合高分挑战者优先展示在前五位。
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_joint_trigram_eos_decision(
+    scores: &[f64],
+    eos_deltas: Option<&[f64]>,
+    trigram_scores: &[Option<f32>],
+    priors: &[f32],
+    l1_colloc_bonuses: &[f32],
+    l1_inferred_colloc_bonuses: &[f32],
+    l1_reading_penalties: &[f32],
+    cur_pick: usize,
+    cur_backups: Vec<usize>,
+) -> (usize, Vec<usize>) {
+    let Some(eos) = eos_deltas else {
+        return (cur_pick, cur_backups);
+    };
+    if scores.len() < 2
+        || eos.len() != scores.len()
+        || trigram_scores.len() != scores.len()
+        || cur_pick >= scores.len()
+    {
+        return (cur_pick, cur_backups);
+    }
+    let min_tri = trigram_scores
+        .iter()
+        .filter_map(|t| *t)
+        .filter(|v| v.is_finite())
+        .fold(f32::INFINITY, f32::min);
+    if !min_tri.is_finite() {
+        return (cur_pick, cur_backups);
+    }
+    let floor = min_tri - 0.5;
+    let usable_prior = |p: f32| if p.is_finite() && p > 0.0 { f64::from(p) } else { 0.0 };
+
+    let mut joint = vec![f64::NEG_INFINITY; scores.len()];
+    for i in 0..scores.len() {
+        if !scores[i].is_finite() {
+            continue;
+        }
+        let tri_opt = trigram_scores[i].filter(|v| v.is_finite());
+        let tri = tri_opt.unwrap_or(floor);
+        let eos_i = if eos[i].is_finite() { eos[i] } else { 0.0 };
+        let prior_i = USER_PRIOR_WEIGHT * usable_prior(priors.get(i).copied().unwrap_or(0.0));
+        // 贝叶斯发射先验 $\log P(X \mid W)$：端侧大模型的原始 `scores[i]` 只看汉字序列、不知用户所输拼音，
+        // 无论是否落入三元束内都必须扣除 `l1_reading_penalties`（如 `bian'yi` 下「便宜」次要读音罚分），
+        // 避免大模型把主读音先验（`pian'yi`）直接跨读音带入联合总分劫持「编译」。
+        let read_pen_i = f64::from(l1_reading_penalties.get(i).copied().unwrap_or(0.0).max(0.0));
+        joint[i] = scores[i]
+            - read_pen_i
+            + JOINT_EOS_WEIGHT * eos_i
+            + JOINT_TRIGRAM_WEIGHT * f64::from(tri)
+            + prior_i;
+    }
+
+    let mut best_joint = cur_pick;
+    for (i, &j) in joint.iter().enumerate() {
+        if j > joint[best_joint] {
+            best_joint = i;
+        }
+    }
+    let ev_of = |idx: usize| -> f64 {
+        let d = l1_colloc_bonuses.get(idx).copied().unwrap_or(0.0).max(0.0);
+        let inf = l1_inferred_colloc_bonuses
+            .get(idx)
+            .copied()
+            .unwrap_or(0.0)
+            .max(0.0);
+        f64::from((d + inf).min(5.0))
+    };
+    let cur_ev_adv = (ev_of(cur_pick) - ev_of(best_joint)).max(0.0);
+    let effective_margin = JOINT_OVERRIDE_MARGIN + cur_ev_adv * 1.2;
+
+    let final_pick = if joint[best_joint].is_finite()
+        && (!joint[cur_pick].is_finite() || (joint[best_joint] - joint[cur_pick]) > effective_margin)
+    {
+        best_joint
+    } else {
+        cur_pick
+    };
+
+    let mut others: Vec<usize> = joint
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &j)| (i != final_pick && j.is_finite()).then_some(i))
+        .collect();
+    others.sort_by(|&a, &b| joint[b].total_cmp(&joint[a]).then_with(|| a.cmp(&b)));
+    let pick_score = joint[final_pick];
+    let backups: Vec<usize> = others
+        .into_iter()
+        .filter(|&i| !pick_score.is_finite() || (pick_score - joint[i]) <= LLM_JOINT_BACKUP_MAX_GAP)
+        .take(LLM_BACKUP_MAX_COUNT)
+        .collect();
+
+    (final_pick, backups)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn choose_top2_with_priors_and_l1_costs(
+    scores: &[f64],
+    priors: &[f32],
+    l1_costs: &[f32],
+    l1_colloc_bonuses: &[f32],
+    l1_inferred_colloc_bonuses: &[f32],
+    l1_reading_penalties: &[f32],
+    diff_reading_from_top: &[bool],
+    has_context: bool,
+    top_is_fuzzy: bool,
+) -> (usize, Option<usize>) {
+    let (best, backups) = choose_top_backups_with_priors_and_l1_costs(
+        scores,
+        priors,
+        l1_costs,
+        l1_colloc_bonuses,
+        l1_inferred_colloc_bonuses,
+        l1_reading_penalties,
+        diff_reading_from_top,
+        has_context,
+        top_is_fuzzy,
+    );
+    (best, backups.first().copied())
 }
 
 #[cfg(test)]
@@ -861,6 +1051,11 @@ pub(crate) struct InProcessJob {
     pub(crate) l1_reading_penalties: Vec<f32>,
     /// 与 `pool` 等长：候选是否与 `pool[0]` 等长但拼音读音不同（九宫格跨读音候选为 `true`，全键盘精确候选恒为 `false`）
     pub(crate) diff_reading_from_top: Vec<bool>,
+    /// 与 `pool` 等长：可选的三元语言模型得分（`log10` 含多音词读音先验），供与端侧大模型及句末闭合分联合重排
+    pub(crate) trigram_scores: Vec<Option<f32>>,
+    /// 与 `pool` 等长：标记该项是否为三元模型额外补充进候选池的新整句（基线 `cur_pick` 仅在原有候选里裁决，
+    /// 补充整句只通过 `joint > cur_pick + margin` 联合门槛改判首选，绝不以合成 `l1_cost` 劫持原有 2.3/0 nat 裁决）
+    pub(crate) is_trigram_supplement: Vec<bool>,
     /// 当前首选（`pool[0]`）是否为模糊音/错音纠错候选；若是，则无上文时也允许模型直接选用更通顺的精确候选（门槛降为 0）
     pub(crate) top_is_fuzzy: bool,
     /// 投递时的缓存清理代次（`InProcessState::invalidation_epoch`）。打分结束时代次变了，
@@ -939,6 +1134,8 @@ pub(crate) struct InProcessRequest {
     pub(crate) l1_inferred_colloc_bonuses: Vec<f32>,
     pub(crate) l1_reading_penalties: Vec<f32>,
     pub(crate) diff_reading_from_top: Vec<bool>,
+    pub(crate) trigram_scores: Vec<Option<f32>>,
+    pub(crate) is_trigram_supplement: Vec<bool>,
     pub(crate) top_is_fuzzy: bool,
 }
 
@@ -978,11 +1175,11 @@ struct InProcessState {
     scoring_next_words: Option<(u64, String)>,
 }
 
-/// 大模型仲裁缓存项：同时记录首选冠军与可选的近分亚军整句（供前五备选展示，零额外模型调用）
+/// 大模型仲裁缓存项：同时记录首选冠军与按模型后验分排序的近分备选整句（最多 3 条，供外层候选栏挑出 2 条展示，零额外模型调用）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CachedLlmPick {
     pub(crate) best: String,
-    pub(crate) runner_up: Option<String>,
+    pub(crate) backups: Vec<String>,
     pub(crate) short_tag: String,
 }
 
@@ -1034,7 +1231,7 @@ impl InProcessShared {
         state: &mut InProcessState,
         cache_key: &str,
         text: String,
-        runner_up: Option<String>,
+        backups: Vec<String>,
         short_tag: String,
     ) -> bool {
         if let Ok(mut guard) = self.llm_cache.lock() {
@@ -1045,7 +1242,7 @@ impl InProcessShared {
                 cache_key.to_string(),
                 CachedLlmPick {
                     best: text,
-                    runner_up,
+                    backups,
                     short_tag,
                 },
             );
@@ -1205,6 +1402,8 @@ impl InProcessShared {
                         l1_inferred_colloc_bonuses: r.l1_inferred_colloc_bonuses,
                         l1_reading_penalties: r.l1_reading_penalties,
                         diff_reading_from_top: r.diff_reading_from_top,
+                        trigram_scores: r.trigram_scores,
+                        is_trigram_supplement: r.is_trigram_supplement,
                         top_is_fuzzy: r.top_is_fuzzy,
                         invalidation_epoch: epoch,
                     }));
@@ -1232,6 +1431,8 @@ impl InProcessShared {
                         l1_inferred_colloc_bonuses: r.l1_inferred_colloc_bonuses,
                         l1_reading_penalties: r.l1_reading_penalties,
                         diff_reading_from_top: r.diff_reading_from_top,
+                        trigram_scores: r.trigram_scores,
+                        is_trigram_supplement: r.is_trigram_supplement,
                         top_is_fuzzy: r.top_is_fuzzy,
                         invalidation_epoch: state.invalidation_epoch,
                     }
@@ -1312,11 +1513,23 @@ impl InProcessShared {
                 let embedded = clause_ctx.contains("不知") || top.contains("不知");
                 has_how && !already_closed && !embedded
             });
-        let result = if question {
+        let has_trigram = !question
+            && job.trigram_scores.len() == job.pool.len()
+            && job
+                .trigram_scores
+                .iter()
+                .any(|t| t.is_some_and(|v| v.is_finite()));
+        let result: Result<(Vec<f64>, Option<Vec<f64>>), ScoreError> = if question {
             let closed: Vec<_> = job.pool.iter().map(|s| format!("{s}？")).collect();
-            scorer.score(&job.surrounding_context, &closed)
+            scorer
+                .score(&job.surrounding_context, &closed)
+                .map(|s| (s, None))
+        } else if has_trigram {
+            scorer.score_with_eos(&job.surrounding_context, &job.pool)
         } else {
-            scorer.score(&job.surrounding_context, &job.pool)
+            scorer
+                .score(&job.surrounding_context, &job.pool)
+                .map(|s| (s, None))
         };
 
         let mut state = self.lock();
@@ -1328,7 +1541,9 @@ impl InProcessShared {
         let voided = job.invalidation_epoch != state.invalidation_epoch;
         let mut notify = false;
         match result {
-            Ok(scores) if !voided && scores.len() == job.pool.len() && scores_are_usable(&scores) => {
+            Ok((scores, eos_deltas))
+                if !voided && scores.len() == job.pool.len() && scores_are_usable(&scores) =>
+            {
                 let trimmed_ctx = eff_ctx.trim();
                 // 仅由指示词/系词/方式疑问词/虚副词构成的裸疑问起手（如先上屏「这是咋」「那是咋」再打 `qujian`）不含话题实词，
                 // 与连打整句语义等价，不因中途按空格上屏而丢失无话题保护；
@@ -1344,10 +1559,29 @@ impl InProcessShared {
                         )
                     });
                 let has_context = !trimmed_ctx.is_empty() && !bare_question_opener;
-                // 当前首选若是模糊音/错音纠错候选（`top_is_fuzzy`），候选池其余项均为精确匹配用户原样输入的候选，
-                // 即使没有上文，也不应要求精确候选高出纠错首选 2.3 nat（10 倍似然）才能翻盘。
-                let (pick, runner_up_idx) = choose_top2_with_priors_and_l1_costs(
-                    &scores,
+                // 基线裁决 `cur_pick` 仅在原有候选池内比较（屏蔽三元新补充的 `[三元备选]`），
+                // 防止合成 `l1_cost` 在原有 0/2.3 nat 规则下提前劫持首选；随后再通过联合打分门槛 `> 6.0` 统一裁决。
+                let has_supplements = job.is_trigram_supplement.len() == scores.len()
+                    && job.is_trigram_supplement.iter().any(|&b| b);
+                let cur_scores: Cow<'_, [f64]> = if has_supplements {
+                    Cow::Owned(
+                        scores
+                            .iter()
+                            .enumerate()
+                            .map(|(i, &s)| {
+                                if job.is_trigram_supplement[i] {
+                                    f64::NEG_INFINITY
+                                } else {
+                                    s
+                                }
+                            })
+                            .collect(),
+                    )
+                } else {
+                    Cow::Borrowed(&scores)
+                };
+                let (cur_pick, cur_backup_idxs) = choose_top_backups_with_priors_and_l1_costs(
+                    cur_scores.as_ref(),
                     &job.priors,
                     &job.l1_costs,
                     &job.l1_colloc_bonuses,
@@ -1357,17 +1591,34 @@ impl InProcessShared {
                     has_context,
                     job.top_is_fuzzy,
                 );
-                let runner_up = runner_up_idx
-                    .and_then(|ri| job.pool.get(ri))
+                let (pick, backup_idxs) = if has_trigram {
+                    apply_joint_trigram_eos_decision(
+                        &scores,
+                        eos_deltas.as_deref(),
+                        &job.trigram_scores,
+                        &job.priors,
+                        &job.l1_colloc_bonuses,
+                        &job.l1_inferred_colloc_bonuses,
+                        &job.l1_reading_penalties,
+                        cur_pick,
+                        cur_backup_idxs,
+                    )
+                } else {
+                    (cur_pick, cur_backup_idxs)
+                };
+                let backups: Vec<String> = backup_idxs
+                    .into_iter()
+                    .filter_map(|bi| job.pool.get(bi))
                     .filter(|t| *t != &job.pool[pick])
-                    .cloned();
+                    .cloned()
+                    .collect();
                 // 即使这次任务已经被更新的击键取代（取消来得太晚），结果对它自己的缓存键仍然正确：
                 // 照常入缓存，只是不触发刷新
                 notify = self.store(
                     &mut state,
                     &job.cache_key,
                     job.pool[pick].clone(),
-                    runner_up,
+                    backups,
                     scorer.short_tag(),
                 );
             }
@@ -1406,7 +1657,7 @@ impl InProcessShared {
         if !eff_ctx.chars().next_back().is_some_and(is_cjk_char) {
             return None;
         }
-        let head_len = candidates.len().min(SCORING_POOL_MAX);
+        let head_len = candidates.len().min(NEXT_WORD_SCORING_MAX);
         let protected = protected_prefix.min(head_len);
         if head_len <= protected + 1 {
             return None;
@@ -1630,7 +1881,7 @@ impl InProcessShared {
             .and_then(|c| match_choice_in_pool(c, &pending.pool))
             .unwrap_or_default()
             .to_string();
-        let notify = self.store(&mut state, &pending.cache_key, text, None, pending.short_tag);
+        let notify = self.store(&mut state, &pending.cache_key, text, Vec::new(), pending.short_tag);
         drop(state);
         if notify {
             self.notify();
@@ -1745,6 +1996,7 @@ mod tests {
             l1_colloc_bonus: 0.0,
             l1_inferred_colloc_bonus: 0.0,
             l1_reading_penalty: 0.0,
+            trigram_score: None,
         }
     }
 
@@ -1968,6 +2220,8 @@ mod tests {
             l1_inferred_colloc_bonuses: vec![],
             l1_reading_penalties: vec![],
             diff_reading_from_top: vec![],
+            trigram_scores: vec![],
+            is_trigram_supplement: vec![],
             top_is_fuzzy: false,
         };
         // 测试自己扮演后台线程：投递的任务先攒着，什么时候执行由测试决定；超时也由测试直接改时限来模拟
@@ -2043,6 +2297,8 @@ mod tests {
                 l1_inferred_colloc_bonuses: vec![],
                 l1_reading_penalties: vec![],
                 diff_reading_from_top: vec![],
+                trigram_scores: vec![],
+                is_trigram_supplement: vec![],
                 top_is_fuzzy: false,
             });
             let queued = &mut self.queued;
@@ -2190,6 +2446,8 @@ mod tests {
                     l1_inferred_colloc_bonuses: vec![],
                     l1_reading_penalties: vec![],
                     diff_reading_from_top: vec![],
+                    trigram_scores: vec![],
+                    is_trigram_supplement: vec![],
                     top_is_fuzzy,
                 }),
                 &mut |d| dispatched.push(d),
@@ -2272,5 +2530,52 @@ mod tests {
             choose_with_priors_and_l1_costs(&[-22.0, -18.5], &[0.0, 0.0], &[7.2, 10.8], &[0.0, 0.0], &[0.0, 0.0], &[0.0, 0.0], &[false, true], true, false),
             1
         );
+    }
+
+    #[test]
+    fn joint_trigram_eos_overrides_only_above_margin_and_ranks_backups() {
+        // 1) 联合分差 4.5 <= 6.0：保持既有 cur_pick=0 不变，但把联合分最高的候选 1 排作第 1 备选
+        let (pick, backups) = apply_joint_trigram_eos_decision(
+            &[-20.0, -17.5, -22.0],
+            Some(&[-4.0, -2.0, -3.0]),
+            &[Some(-8.0), Some(-7.0), Some(-9.5)],
+            &[0.0, 0.0, 0.0],
+            &[0.0, 0.0, 0.0],
+            &[0.0, 0.0, 0.0],
+            &[0.0, 0.0, 0.0],
+            0,
+            vec![2],
+        );
+        assert_eq!(pick, 0);
+        assert_eq!(backups.first().copied(), Some(1));
+
+        // 2) 联合分差 7.5 > 6.0：改判为候选 1，原首选 0 排作第 1 备选
+        let (pick2, backups2) = apply_joint_trigram_eos_decision(
+            &[-24.0, -18.5, -26.0],
+            Some(&[-5.0, -3.0, -4.0]),
+            &[Some(-9.0), Some(-8.0), None],
+            &[0.0, 0.0, 0.0],
+            &[0.0, 0.0, 0.0],
+            &[0.0, 0.0, 0.0],
+            &[0.0, 0.0, 0.0],
+            0,
+            vec![1],
+        );
+        assert_eq!(pick2, 1);
+        assert_eq!(backups2.first().copied(), Some(0));
+
+        // 3) 缺失 eos_deltas 时原样保留既有裁决
+        let (pick3, backups3) = apply_joint_trigram_eos_decision(
+            &[-24.0, -10.0],
+            None,
+            &[Some(-9.0), Some(-5.0)],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            &[0.0, 0.0],
+            0,
+            vec![1],
+        );
+        assert_eq!((pick3, backups3), (0, vec![1]));
     }
 }

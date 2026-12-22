@@ -1295,6 +1295,7 @@ pub(super) fn grammar_transition_bonus<'a>(
                 if best_vo_cost.is_finite() {
                     // 统一给予温和的话题前置动宾补偿（不按 VO 静态词频拉大「借款(名词高词频)」与「结款(动词)」的差距）
                     bonus += 2.35;
+                    direct_evidence += 1.60;
                 }
             }
         }
@@ -2131,6 +2132,7 @@ pub(super) fn grammar_transition_bonus<'a>(
                     if in_ba_disposal {
                         if w == "撕了" {
                             bonus += if is_end { 3.05 } else { 2.25 };
+                            direct_evidence += 2.2;
                         }
                     } else if w == "死了" {
                         bonus += if is_end { 3.05 } else { 2.25 };

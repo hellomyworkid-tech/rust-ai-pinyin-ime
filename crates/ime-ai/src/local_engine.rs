@@ -394,7 +394,7 @@ impl OnDeviceAiEngine {
             std::collections::HashSet::new();
 
         for cand in &mut candidates {
-            if matches!(cand.tag.as_str(), "[联想补全]" | "[记忆联想]") {
+            if matches!(cand.tag.as_str(), "[联想补全]" | "[记忆联想]" | "[三元备选]") {
                 continue;
             }
             let mut ai_bonus = 0.0f32;

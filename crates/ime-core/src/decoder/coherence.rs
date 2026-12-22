@@ -517,7 +517,7 @@ fn topic_predicate_coherence<'l>(
 /// 若去除末尾水平空白（空格/制表符/全角空格）后以 `\n` 或 `\r` 结尾，说明已回车另起新行，直接返回空串 `""`；
 /// 否则返回最后一个换行符之后的当前行文本，供上文二元衔接与分句话题提取共用。
 #[inline]
-pub(super) fn active_line_before_cursor(surrounding_context: &str) -> &str {
+pub(crate) fn active_line_before_cursor(surrounding_context: &str) -> &str {
     let horiz = surrounding_context.trim_end_matches(|c: char| matches!(c, ' ' | '\t' | '\u{3000}'));
     if horiz.ends_with(['\n', '\r']) {
         return "";

@@ -227,6 +227,16 @@ struct CachedLexicon {
 /// 同一键盘扩展进程内多个 `ImeEngine` 打开同一份未变动的词库时直接复用 `Arc` 映射，不再重复预热缺页线程
 static SHARED_LEXICON: Mutex<Option<CachedLexicon>> = Mutex::new(None);
 
+struct CachedTrigramLm {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    lm: ime_lexicon::TrigramLm,
+}
+
+/// 同一进程内多个 `ImeEngine` 共享同一份只读 `mmap` 三元语言模型（零堆拷贝）
+static SHARED_TRIGRAM_LM: Mutex<Option<CachedTrigramLm>> = Mutex::new(None);
+
 struct CachedLlm {
     path: PathBuf,
     len: u64,
@@ -287,12 +297,87 @@ fn load_or_reuse_lexicon(lexicon_path: &Path) -> Result<CompiledLexicon, String>
     Ok(lexicon)
 }
 
+fn load_or_reuse_trigram_lm(lm_path: &Path) -> Option<ime_lexicon::TrigramLm> {
+    let meta = std::fs::metadata(lm_path).ok()?;
+    if meta.len() == 0 {
+        return None;
+    }
+    let canon = std::fs::canonicalize(lm_path).unwrap_or_else(|_| lm_path.to_path_buf());
+    let modified = meta.modified().ok();
+    {
+        let guard = lock_ignoring_poison(&SHARED_TRIGRAM_LM);
+        if let Some(cached) = guard.as_ref() {
+            if cached.path == canon && cached.len == meta.len() && cached.modified == modified {
+                return Some(cached.lm.clone());
+            }
+        }
+    }
+    let lm = ime_lexicon::TrigramLm::load_mmap(lm_path).ok()?;
+    *lock_ignoring_poison(&SHARED_TRIGRAM_LM) = Some(CachedTrigramLm {
+        path: canon,
+        len: meta.len(),
+        modified,
+        lm: lm.clone(),
+    });
+    Some(lm)
+}
+
+/// 在词库所在目录中自动寻找三元语言模型镜像：
+/// 1. 优先取版本号最大的版本化文件 `trigram_lm-<版本>.bin`（如 iOS App 下载的 `trigram_lm-2026.12.22.bin`，忽略 `.part`/`.tmp`）；
+/// 2. 否则回退到同目录的无版本号 `trigram_lm.bin`（桌面端与本地开发）。
+fn find_adjacent_trigram_lm(dir: &Path) -> Option<PathBuf> {
+    let mut best_versioned: Option<(Vec<u32>, PathBuf)> = None;
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_str) = name.to_str() else { continue };
+            let Some(ver_str) = name_str
+                .strip_prefix("trigram_lm-")
+                .and_then(|s| s.strip_suffix(".bin"))
+            else {
+                continue;
+            };
+            if ver_str.is_empty() {
+                continue;
+            }
+            let parts: Option<Vec<u32>> = ver_str
+                .split('.')
+                .map(|seg| (!seg.is_empty()).then(|| seg.parse::<u32>().ok()).flatten())
+                .collect();
+            let Some(ver) = parts else { continue };
+            let path = entry.path();
+            if std::fs::metadata(&path).is_ok_and(|m| m.is_file() && m.len() > 0) {
+                let replace = best_versioned
+                    .as_ref()
+                    .is_none_or(|(best_v, _)| ver > *best_v);
+                if replace {
+                    best_versioned = Some((ver, path));
+                }
+            }
+        }
+    }
+    if let Some((_, path)) = best_versioned {
+        return Some(path);
+    }
+    let plain = dir.join("trigram_lm.bin");
+    if std::fs::metadata(&plain).is_ok_and(|m| m.is_file() && m.len() > 0) {
+        Some(plain)
+    } else {
+        None
+    }
+}
+
 impl ImeEngine {
     /// 打开词库并创建引擎。`user_dict_path` 为 `None` 时个人词频只留在内存里
     pub fn open(lexicon_path: &Path, user_dict_path: Option<&Path>) -> Result<Self, String> {
         let lexicon = load_or_reuse_lexicon(lexicon_path)?;
 
         let mut core = ImeCoreEngine::new(lexicon);
+        if let Some(adj_lm) = lexicon_path.parent().and_then(find_adjacent_trigram_lm) {
+            if let Some(lm) = load_or_reuse_trigram_lm(&adj_lm) {
+                core.set_trigram_lm(Some(lm));
+            }
+        }
         if let Some(path) = user_dict_path {
             if let Some(parent) = path.parent() {
                 let _ = std::fs::create_dir_all(parent);
@@ -332,6 +417,12 @@ impl ImeEngine {
             llm: Mutex::new(None),
             llm_loading: Mutex::new(()),
         })
+    }
+
+    /// 动态挂载或卸载零拷贝三元语言模型（供 A/B 评测与独立工具使用）
+    pub fn set_trigram_lm(&self, lm: Option<ime_lexicon::TrigramLm>) {
+        let mut session = self.session();
+        session.core.set_trigram_lm(lm);
     }
 
     /// 拿到会话。上一次调用若在持锁期间 panic，状态可能不一致：丢掉当前输入，
@@ -481,6 +572,31 @@ impl ImeEngine {
             return KeyAction::EatAndUpdateUi(session.build_view_model());
         }
         session.process_key(VirtualKey::Char(ch))
+    }
+
+    /// 处理带触屏边缘落点邻键提示的九宫格数字键（供触屏九宫格邻键容错使用）
+    pub fn t9_key_with_touch(&self, digit: u32, alt_digit: u32, alt_penalty: f32) -> String {
+        let mut session = self.session();
+        let action = if session.english_passthrough_mode || !session.t9_mode {
+            KeyAction::PassThrough
+        } else {
+            match char::from_u32(digit) {
+                Some(ch) if matches!(ch, '2'..='9') => {
+                    let replaced = session.tapped_syllable_byte_len();
+                    if session.input_buffer.len().saturating_sub(replaced) + 1 > MAX_COMPOSITION_BYTES {
+                        KeyAction::EatAndUpdateUi(session.build_view_model())
+                    } else {
+                        let alt = char::from_u32(alt_digit)
+                            .filter(|c| matches!(c, '2'..='9'))
+                            .map(|c| c as u8);
+                        session.process_t9_char_with_touch(ch, alt, alt_penalty)
+                    }
+                }
+                Some('\'') if session.is_composing() => Self::extend_composition(&mut session, '\''),
+                _ => KeyAction::PassThrough,
+            }
+        };
+        self.finish(&session, action)
     }
 
     /// 点选候选（全部候选里的下标）
@@ -1376,6 +1492,19 @@ pub unsafe extern "C" fn ime_engine_key(
 /// # Safety
 /// `engine` 必须是 NULL 或有效的引擎指针
 #[no_mangle]
+pub unsafe extern "C" fn ime_engine_t9_key_with_touch(
+    engine: *mut ime_engine,
+    digit: u32,
+    alt_digit: u32,
+    alt_penalty: f32,
+) -> *mut c_char {
+    // SAFETY: 调用方保证指针有效
+    unsafe { call_json(engine, pass_json, |e| e.t9_key_with_touch(digit, alt_digit, alt_penalty)) }
+}
+
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
 pub unsafe extern "C" fn ime_engine_select_candidate(
     engine: *mut ime_engine,
     global_index: u32,
@@ -2119,5 +2248,36 @@ mod tests {
         assert!(local_llm_generate(Path::new("/nonexistent/model.gguf"), "hello", &GenerateOptions::default()).is_err());
         // 取消无在途任务时安全无副作用
         cancel_local_llm_generate();
+    }
+
+    #[test]
+    fn find_adjacent_trigram_lm_prefers_highest_version_and_ignores_partials() {
+        let dir = std::env::temp_dir().join(format!("ime-ffi-tri-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        assert!(find_adjacent_trigram_lm(&dir).is_none());
+
+        // 回退无版本号 trigram_lm.bin
+        let plain = dir.join("trigram_lm.bin");
+        std::fs::write(&plain, b"plain").unwrap();
+        assert_eq!(find_adjacent_trigram_lm(&dir).as_deref(), Some(plain.as_path()));
+
+        // 半成品 .part 与空文件应被忽略
+        std::fs::write(dir.join("trigram_lm-2099.1.1.bin.part"), b"part").unwrap();
+        std::fs::write(dir.join("trigram_lm-2099.2.1.bin"), b"").unwrap();
+        assert_eq!(find_adjacent_trigram_lm(&dir).as_deref(), Some(plain.as_path()));
+
+        // 版本化文件优先，且按数字版本号取最新（2026.12.22.2 > 2026.12.22 > 2026.12.5）
+        let v1 = dir.join("trigram_lm-2026.12.5.bin");
+        let v2 = dir.join("trigram_lm-2026.12.22.bin");
+        let v3 = dir.join("trigram_lm-2026.12.22.2.bin");
+        std::fs::write(&v1, b"v1").unwrap();
+        std::fs::write(&v2, b"v2").unwrap();
+        assert_eq!(find_adjacent_trigram_lm(&dir).as_deref(), Some(v2.as_path()));
+        std::fs::write(&v3, b"v3").unwrap();
+        assert_eq!(find_adjacent_trigram_lm(&dir).as_deref(), Some(v3.as_path()));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

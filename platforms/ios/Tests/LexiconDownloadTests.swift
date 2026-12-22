@@ -541,4 +541,83 @@ final class LexiconDownloadTests: XCTestCase {
             "还没有中文词库，打开 AI 拼音 App 下载"
         )
     }
+
+    func testTrigramLMDownloadCoexistsWithLexiconAndReloadsEngine() async throws {
+        let archive = try Self.xz(payload)
+        let tri = LexiconRelease(
+            version: "2099.2.1",
+            downloadURL: URL(string: "https://example.com/trigram_lm-2099.2.1.bin.xz")!,
+            bytes: Int64(archive.count),
+            sha256: Self.hex(archive),
+            installedBytes: Int64(payload.count),
+            installedSHA256: Self.hex(payload),
+            sources: "测试三元",
+            kind: .trigramLM
+        )
+        let lex = LexiconCatalog.current
+        // 预先放置完整词库与旧版三元模型
+        try placeLexicon(lex.fileName, bytes: lex.installedBytes)
+        try placeLexicon("trigram_lm-2026.1.1.bin", bytes: 128)
+        XCTAssertTrue(LexiconCatalog.hasOlderInstalledVersion(in: lexiconDirectory, current: tri))
+        XCTAssertEqual(
+            LexiconCatalog.installedTrigramLMURL(in: lexiconDirectory, current: tri)?.lastPathComponent,
+            "trigram_lm-2026.1.1.bin"
+        )
+
+        // Wi-Fi 下自动下载最新三元模型，同时保留完整词库不重下
+        let network = NetworkMonitor(forceExpensive: false)
+        let lexManager = LexiconDownloadManager(
+            catalog: [lex, tri], transport: transport, directory: lexiconDirectory,
+            stagingDirectory: stagingDirectory, network: network, freeSpace: { 10_000_000_000 })
+        let modelDownloads = ModelDownloadManager(
+            catalog: [], transport: FakeDownloadTransport(), directory: root.appendingPathComponent("Models"),
+            stagingDirectory: root.appendingPathComponent("ModelStaging"), network: network,
+            freeSpace: { 10_000_000_000 })
+        let appModel = AppModel(
+            settings: SettingsStore(initial: IMESettings(), persist: { _ in }),
+            downloads: modelDownloads, lexicon: lexManager,
+            apple: .live(), keyboard: KeyboardInstallMonitor(), network: network)
+        appModel.ensureLexicon()
+        transport.emit(.reconnected)
+        XCTAssertEqual(transport.starts.map(\.id), [tri.id], "完整词库已就绪时仅自动下载三元模型")
+
+        transport.emit(.finished(id: tri.id, file: try staged(archive, id: tri.id)))
+        await waitUntil { lexManager.state(of: tri) != .finishing }
+        XCTAssertEqual(lexManager.state(of: tri), .downloaded)
+        // 手动触发同目录清理验证：只删旧三元模型，绝不误删完整词库
+        LexiconCatalog.removeOtherVersions(in: lexiconDirectory, keeping: tri)
+        XCTAssertEqual(names(in: lexiconDirectory), [lex.fileName, tri.fileName].sorted())
+        XCTAssertEqual(
+            LexiconCatalog.installedTrigramLMURL(in: lexiconDirectory, current: tri)?.lastPathComponent,
+            tri.fileName
+        )
+
+        // 键盘在三元语言模型下载完成后重新出现时，自动丢弃旧引擎以按新三元模型重建
+        let lexURL = lexiconDirectory.appendingPathComponent(lex.fileName)
+        var currentTri: URL? = nil
+        var createdCount = 0
+        let controller = InputController(
+            makeEngine: { _ in
+                createdCount += 1
+                return MockEngine()
+            },
+            currentLexicon: { .downloaded(lexURL) },
+            currentTrigramLM: { currentTri }
+        )
+        _ = controller.ensureEngine()
+        XCTAssertEqual(createdCount, 1)
+        XCTAssertEqual(
+            LexiconSource.keyboardStatusNote(for: .downloaded(lexURL), trigramLM: nil, current: lex, currentTrigramLM: tri),
+            "有新版语言模型，打开 AI 拼音 App 更新"
+        )
+
+        currentTri = lexiconDirectory.appendingPathComponent(tri.fileName)
+        controller.keyboardWillAppear()
+        XCTAssertNil(controller.engine, "三元语言模型就绪后应丢弃旧引擎等待重建")
+        _ = controller.ensureEngine()
+        XCTAssertEqual(createdCount, 2)
+        XCTAssertNil(
+            LexiconSource.keyboardStatusNote(for: .downloaded(lexURL), trigramLM: currentTri, current: lex, currentTrigramLM: tri)
+        )
+    }
 }

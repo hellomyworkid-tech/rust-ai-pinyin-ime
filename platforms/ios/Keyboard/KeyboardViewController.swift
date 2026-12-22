@@ -9,7 +9,8 @@ import os
 /// 加载慢的键盘会被宿主杀掉，所以 viewDidLoad 里不做任何重活。
 final class KeyboardViewController: UIInputViewController {
     private let input = InputController(makeEngine: { EngineFactory.makeEngine(source: $0) },
-                                        currentLexicon: { EngineFactory.lexiconSource() })
+                                        currentLexicon: { EngineFactory.lexiconSource() },
+                                        currentTrigramLM: { EngineFactory.trigramLMURL() })
     /// AI 控制器与暂存快照均按需懒创建：控制器 `init` / `loadView` / 冷启动 `viewWillAppear` 阶段不触碰
     /// `LocalModelCoordinator.shared`、`AppleChoiceModel`、`AppGroup`（`containermanagerd` XPC）或磁盘路径
     private var aiStorage: AIController?
@@ -911,13 +912,16 @@ final class KeyboardViewController: UIInputViewController {
     /// 还没有完整词库或存在新版完整词库待更新时，状态栏提示去 App 里下载/更新（比 AI 选词的状态要紧）
     private var lexiconNote: String? {
         guard input.engine != nil else { return nil }
-        return LexiconSource.keyboardStatusNote(for: input.engineLexicon)
+        return LexiconSource.keyboardStatusNote(for: input.engineLexicon, trigramLM: input.engineTrigramLM)
     }
 
     private var diagnosticsLexiconLabel: String {
         switch input.engineLexicon {
         case .downloaded(let url):
-            return LexiconCatalog.isOlderThanCurrent(url) ? "完整词库（旧版，待更新）" : "完整词库（已下载）"
+            if LexiconCatalog.isOlderThanCurrent(url) {
+                return "完整词库（旧版，待更新）"
+            }
+            return input.engineTrigramLM != nil ? "完整词库 + 三元模型（已下载）" : "完整词库（已下载）"
         case .bundledFull: return "完整词库（内置）"
         case .fallback: return "基础词库"
         case nil: return "未加载"
@@ -1118,6 +1122,13 @@ extension KeyboardViewController: KeyboardViewDelegate {
     func keyboardView(_ keyboardView: KeyboardView, didSelectT9Syllable syllable: IMET9Syllable) {
         ensureSettingsLoaded()
         input.selectT9Syllable(syllable)
+    }
+
+    func keyboardView(_ keyboardView: KeyboardView, didTriggerT9Key digit: Character, altDigit: Character?, altPenalty: Float) {
+        ensureSettingsLoaded()
+        restoreDeferredPendingCompositionIfNeeded()
+        if isVisible { aiStorage?.restoreLocalModelIfYielded() }
+        input.typeT9Key(digit, altDigit: altDigit, altPenalty: altPenalty)
     }
 }
 

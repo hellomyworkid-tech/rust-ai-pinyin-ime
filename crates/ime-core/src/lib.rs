@@ -6,6 +6,7 @@ pub mod lattice;
 pub mod pinyin;
 pub mod supplement;
 pub mod t9;
+pub mod trigram_decoder;
 pub mod user_dict;
 pub mod voice;
 
@@ -18,7 +19,7 @@ pub use pinyin::{FuzzyPinyinConfig, PhonotacticDetector, ShuangpinScheme};
 pub use t9::T9SyllableOption;
 pub use user_dict::{FileStamp, UserDict};
 
-use ime_lexicon::CompiledLexicon;
+use ime_lexicon::{CompiledLexicon, TrigramLm};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -136,6 +137,8 @@ pub struct DecodeOutput {
 /// 核心拼音输入法引擎（集成三源融合词库、中英统一晶格图、Beam Search 与时间衰减个人词库）
 pub struct ImeCoreEngine {
     pub lexicon: CompiledLexicon,
+    /// 可选的零拷贝 `mmap` 中文三元语言模型（`AIMELM01`，旁置于词库同目录 `trigram_lm.bin` 时自动挂载）
+    pub trigram_lm: Option<TrigramLm>,
     pub user_dict: UserDict,
     pub fuzzy_config: FuzzyPinyinConfig,
     pub shuangpin: ShuangpinScheme,
@@ -144,9 +147,18 @@ pub struct ImeCoreEngine {
     persistence: Option<UserDictPersistence>,
     /// 最近一次输入串对应的晶格图缓存（避免 `decode_with_pins` 与 `query_segment_alternatives` 及左右移动光标时重复构图）
     lattice_cache: std::sync::Mutex<Option<(String, u32, Arc<BilingualLattice>)>>,
-    /// 最近一次九宫格（T9）输入串对应的晶格图缓存（键包含个人词库版本号与条目数，确保重载/学习后即时失效，Arc 零深拷贝复用）
+    /// 最近一次九宫格（T9）输入串对应的晶格图缓存（键包含个人词库版本号、条目数、锁定音节与触摸落点提示，Arc 零深拷贝复用）
+    #[allow(clippy::type_complexity)]
     t9_lattice_cache: std::sync::Mutex<
-        Option<(String, u32, u64, usize, Vec<(usize, usize, String)>, Arc<BilingualLattice>)>,
+        Option<(
+            String,
+            u32,
+            u64,
+            usize,
+            Vec<(usize, usize, String)>,
+            Vec<(usize, u8, u32)>,
+            Arc<BilingualLattice>,
+        )>,
     >,
 }
 
@@ -155,6 +167,7 @@ impl ImeCoreEngine {
     pub fn new(lexicon: CompiledLexicon) -> Self {
         Self {
             lexicon,
+            trigram_lm: None,
             user_dict: UserDict::new(),
             fuzzy_config: FuzzyPinyinConfig::default(),
             shuangpin: ShuangpinScheme::None,
@@ -162,6 +175,26 @@ impl ImeCoreEngine {
             persistence: None,
             lattice_cache: std::sync::Mutex::new(None),
             t9_lattice_cache: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// 挂载或卸载零拷贝中文三元语言模型（`AIMELM01`）
+    pub fn set_trigram_lm(&mut self, lm: Option<TrigramLm>) {
+        self.trigram_lm = lm;
+    }
+
+    /// 读取当前挂载的零拷贝中文三元语言模型
+    pub fn trigram_lm(&self) -> Option<&TrigramLm> {
+        self.trigram_lm.as_ref()
+    }
+
+    /// 按词库路径自动探测同目录下的 `trigram_lm.bin`（若存在且校验头合法则零拷贝 `mmap` 加载）
+    pub fn load_adjacent_trigram_lm(lexicon_path: &std::path::Path) -> Option<TrigramLm> {
+        let candidate = lexicon_path.parent()?.join("trigram_lm.bin");
+        if candidate.is_file() {
+            TrigramLm::load_mmap(&candidate).ok()
+        } else {
+            None
         }
     }
 
@@ -209,6 +242,7 @@ impl ImeCoreEngine {
         &self,
         input: &str,
         locked_syllables: &HashMap<usize, (usize, String)>,
+        touch_hints: &HashMap<usize, (u8, f32)>,
     ) -> Arc<BilingualLattice> {
         let fp = self.config_fingerprint();
         let ud_ver = self.user_dict.version();
@@ -218,27 +252,51 @@ impl ImeCoreEngine {
             .map(|(&s, (e, syl))| (s, *e, syl.clone()))
             .collect();
         locks_key.sort_by_key(|&(s, e, _)| (s, e));
+        let mut touches_key: Vec<(usize, u8, u32)> = touch_hints
+            .iter()
+            .map(|(&pos, &(d, pen))| (pos, d, pen.to_bits()))
+            .collect();
+        touches_key.sort_by_key(|&(pos, _, _)| pos);
         if let Ok(guard) = self.t9_lattice_cache.lock() {
-            if let Some((cached_input, cached_fp, cached_ud_ver, cached_ud_len, cached_locks, cached_lattice)) = guard.as_ref() {
+            if let Some((
+                cached_input,
+                cached_fp,
+                cached_ud_ver,
+                cached_ud_len,
+                cached_locks,
+                cached_touches,
+                cached_lattice,
+            )) = guard.as_ref()
+            {
                 if cached_input == input
                     && *cached_fp == fp
                     && *cached_ud_ver == ud_ver
                     && *cached_ud_len == ud_len
                     && *cached_locks == locks_key
+                    && *cached_touches == touches_key
                 {
                     return Arc::clone(cached_lattice);
                 }
             }
         }
-        let lattice = Arc::new(BilingualLattice::build_t9(
+        let lattice = Arc::new(BilingualLattice::build_t9_with_touches(
             input,
             &self.lexicon,
             &self.fuzzy_config,
             locked_syllables,
+            touch_hints,
             &self.user_dict,
         ));
         if let Ok(mut guard) = self.t9_lattice_cache.lock() {
-            *guard = Some((input.to_string(), fp, ud_ver, ud_len, locks_key, Arc::clone(&lattice)));
+            *guard = Some((
+                input.to_string(),
+                fp,
+                ud_ver,
+                ud_len,
+                locks_key,
+                touches_key,
+                Arc::clone(&lattice),
+            ));
         }
         lattice
     }
@@ -273,10 +331,34 @@ impl ImeCoreEngine {
         locked_syllables: &HashMap<usize, (usize, String)>,
         t9_soft_anchors: &HashMap<usize, (usize, String)>,
     ) -> DecodeOutput {
+        let empty_touches = HashMap::new();
+        self.decode_t9_with_pins_anchors_and_touches(
+            input,
+            scene,
+            surrounding_context,
+            pinned_segments,
+            locked_syllables,
+            t9_soft_anchors,
+            &empty_touches,
+        )
+    }
+
+    /// 执行九宫格（T9 2–9 数字键）L1 解码，完整支持前缀软锚定与触屏手指落点邻键提示
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_t9_with_pins_anchors_and_touches(
+        &self,
+        input: &str,
+        scene: AppScene,
+        surrounding_context: &str,
+        pinned_segments: &HashMap<usize, (usize, String)>,
+        locked_syllables: &HashMap<usize, (usize, String)>,
+        t9_soft_anchors: &HashMap<usize, (usize, String)>,
+        t9_touch_hints: &HashMap<usize, (u8, f32)>,
+    ) -> DecodeOutput {
         let start = Instant::now();
-        let lattice = self.get_or_build_t9_lattice(input, locked_syllables);
+        let lattice = self.get_or_build_t9_lattice(input, locked_syllables, t9_touch_hints);
         let lattice_edge_count: usize = lattice.edges_from.iter().map(|v| v.len()).sum();
-        let candidates = BilingualDecoder::decode_with_pins_and_soft_anchors(
+        let mut candidates = BilingualDecoder::decode_with_pins_and_soft_anchors(
             &lattice,
             &self.lexicon,
             &self.user_dict,
@@ -286,6 +368,15 @@ impl ImeCoreEngine {
             pinned_segments,
             t9_soft_anchors,
         );
+        if pinned_segments.is_empty() && t9_soft_anchors.is_empty() {
+            self.apply_trigram_postprocess(
+                input,
+                surrounding_context,
+                true,
+                locked_syllables,
+                &mut candidates,
+            );
+        }
         DecodeOutput {
             input: input.to_string(),
             candidates,
@@ -311,9 +402,15 @@ impl ImeCoreEngine {
         )
     }
 
-    /// 结合光标前上文、词库 Bigram 与个人搭配预测空闲态可直接点选的联想词列表
+    /// 结合光标前上文、零拷贝三元语言模型真实概率、词库 Bigram 与个人搭配预测空闲态可直接点选的联想词列表
     pub fn predict_next_words(&self, context: &str, limit: usize) -> Vec<String> {
-        crate::t9::predict_next_words(&self.lexicon, &self.user_dict, context, limit)
+        crate::t9::predict_next_words_with_trigram(
+            &self.lexicon,
+            self.trigram_lm.as_ref(),
+            &self.user_dict,
+            context,
+            limit,
+        )
     }
 
     /// 判断候选词是否命中了当前上文末尾（1~4 字后缀，含跨「的/地/得/了/着/过」前驱）的个人二元习惯，
@@ -483,7 +580,7 @@ impl ImeCoreEngine {
         let start = Instant::now();
         let lattice = self.get_or_build_lattice(input);
         let lattice_edge_count: usize = lattice.edges_from.iter().map(|v| v.len()).sum();
-        let candidates = BilingualDecoder::decode_with_pins(
+        let mut candidates = BilingualDecoder::decode_with_pins(
             &lattice,
             &self.lexicon,
             &self.user_dict,
@@ -492,11 +589,200 @@ impl ImeCoreEngine {
             &self.decoder_config,
             pinned_segments,
         );
+        if pinned_segments.is_empty() && self.shuangpin == ShuangpinScheme::None {
+            let empty_locks = HashMap::new();
+            self.apply_trigram_postprocess(
+                input,
+                surrounding_context,
+                false,
+                &empty_locks,
+                &mut candidates,
+            );
+        }
         DecodeOutput {
             input: input.to_string(),
             candidates,
             lattice_edge_count,
             elapsed: start.elapsed(),
+        }
+    }
+
+    /// 接入零拷贝三元语言模型：
+    /// 1. 为全部完整覆盖输入的精确中文候选标注 `trigram_score`（终态束精确值或 `floor_score`）；
+    /// 2. 首帧保留规则首选为默认，仅在三元首选领先规则首选 `>= 2.0`（且规则首选非用户主动教会词）时才替换首帧首选；
+    /// 3. 将去重后的三元前 4 整句以 `[整句备选]` 补充进候选列表，供端侧大模型联合打分与前五可见备选使用。
+    fn apply_trigram_postprocess(
+        &self,
+        input: &str,
+        surrounding_context: &str,
+        is_t9: bool,
+        locked_syllables: &HashMap<usize, (usize, String)>,
+        candidates: &mut Vec<Candidate>,
+    ) {
+        let Some(lm) = self.trigram_lm.as_ref() else {
+            return;
+        };
+        if input.len() < 2 || candidates.is_empty() {
+            return;
+        }
+        if is_t9 {
+            if !crate::t9::is_t9_input(input) {
+                return;
+            }
+        } else if !input.bytes().all(|b| b.is_ascii_lowercase() || b == b'\'') {
+            return;
+        }
+
+        let top_is_fuzzy_or_misread =
+            candidates[0].tag.starts_with("[纠错") || candidates[0].tag.starts_with("[错音");
+        let has_exact_full_chinese = candidates.iter().any(|c| {
+            c.consumed_len == input.len()
+                && !c.text.is_empty()
+                && !c.text.is_ascii()
+                && !c.tag.starts_with("[纠错")
+                && !c.tag.starts_with("[错音")
+                && c.tag != "[中英混输]"
+                && c.tag != "[英文]"
+                && c.tag != "[简拼]"
+        });
+        let top_eligible = {
+            let top = &candidates[0];
+            top.consumed_len == input.len()
+                && !top.text.is_empty()
+                && !top.text.is_ascii()
+                && !top.tag.starts_with("[记忆")
+                && top.tag != "[中英混输]"
+                && top.tag != "[英文]"
+                && top.tag != "[简拼]"
+                && (!top_is_fuzzy_or_misread || (is_t9 && has_exact_full_chinese))
+        };
+        if !top_eligible {
+            return;
+        }
+
+        let tri = crate::trigram_decoder::decode_trigram(
+            lm,
+            &self.lexicon,
+            input,
+            surrounding_context,
+            is_t9,
+            locked_syllables,
+            12,
+        );
+        if tri.candidates.is_empty() {
+            return;
+        }
+
+        let input_len = input.len();
+        for c in candidates.iter_mut() {
+            if c.consumed_len == input_len
+                && !c.text.is_empty()
+                && !c.text.is_ascii()
+                && !c.tag.starts_with("[纠错")
+                && !c.tag.starts_with("[错音")
+            {
+                let sc = tri.score_by_text.get(&c.text).copied().unwrap_or(tri.floor_score);
+                c.trigram_score = Some(sc);
+            }
+        }
+
+        // 检查规则首选是否依赖用户主动改选过的个人词条（整词或句内分块），保护用户个人学习不被三元首帧直接覆盖
+        let rule0_has_explicit_user_choice = {
+            let r0 = &candidates[0];
+            let clean_input: String = input.bytes().filter(|&b| b != b'\'').map(|b| b as char).collect();
+            let whole_exp = self.user_dict.explicit_choice_count(&clean_input, &r0.text) > 0
+                || self.user_dict.explicit_choice_count(input, &r0.text) > 0;
+            whole_exp
+                || r0.segment_spans.iter().any(|sp| {
+                    let raw_slice = input.get(sp.start..sp.end).unwrap_or("");
+                    self.user_dict.explicit_choice_count(raw_slice, &sp.text) > 0
+                        || self.user_dict.explicit_choice_count(&sp.code_key, &sp.text) > 0
+                })
+        };
+
+        // 检查规则首选是否包含主词库中不存在的现代补充词（如「公户」「私行客户」「接娃」），
+        // 三元模型仅沿主词库检索看不到此类词条，首帧不应盲目覆盖。
+        let rule0_uses_supplement_word = candidates[0].segment_spans.iter().any(|sp| {
+            !sp.text.is_empty()
+                && !sp.text.is_ascii()
+                && sp.text.chars().count() >= 2
+                && self
+                    .lexicon
+                    .syllable_trie()
+                    .exact_lookup(&sp.code_key)
+                    .iter()
+                    .all(|id| self.lexicon.entry(id).text() != sp.text)
+        });
+
+        let rule0_l1_cost = candidates[0].l1_cost;
+        let tri_top = &tri.candidates[0];
+        let tri_rule0 = candidates[0].trigram_score.unwrap_or(tri.floor_score);
+
+        // 若规则首选相对三元首选拥有明确的 L1 直接搭配 / 离合词 / 上下文桥接证据优势，按证据优势成比例抬高首帧替换门槛；
+        // 无证据优势时门槛保持精确 2.0（完整保留未见句首帧收益，同时不误伤离合词、把字句与上下文话题桥接）。
+        let r0_ev = (candidates[0].l1_colloc_bonus.max(0.0)
+            + candidates[0].l1_inferred_colloc_bonus.max(0.0))
+        .min(6.0);
+        let tri_in_l1_pos = candidates.iter().position(|c| {
+            c.consumed_len == input_len && c.text == tri_top.text && !c.tag.starts_with("[纠错")
+        });
+        let ev_advantage = if let Some(pos) = tri_in_l1_pos {
+            let t_ev = (candidates[pos].l1_colloc_bonus.max(0.0)
+                + candidates[pos].l1_inferred_colloc_bonus.max(0.0))
+            .min(6.0);
+            let diff = (r0_ev - t_ev).max(0.0);
+            // 若短语（≤ 5 字）本身已获强 L1 实证搭配（如离合词「发了货了」vs「发了火了」），给予温和防抖余量
+            if diff < 1.0 && candidates[0].text.chars().count() <= 5 && r0_ev >= 2.0 {
+                r0_ev * 0.65
+            } else {
+                diff
+            }
+        } else if candidates[0].text.chars().count() <= 6 && r0_ev >= 1.5 {
+            r0_ev
+        } else {
+            0.0
+        };
+        let effective_margin =
+            crate::trigram_decoder::TRIGRAM_FIRST_FRAME_MARGIN + ev_advantage * 1.5;
+
+        // 首帧补救：规则首选仍是默认，仅当三元首选领先 >= effective_margin 且无用户主动记忆/补充词/模糊首选阻断时才替换
+        if !top_is_fuzzy_or_misread
+            && !rule0_has_explicit_user_choice
+            && !rule0_uses_supplement_word
+            && tri_top.text != candidates[0].text
+            && (tri_top.score - tri_rule0) >= effective_margin
+        {
+            let promoted = if let Some(pos) = tri_in_l1_pos {
+                let mut c = candidates.remove(pos);
+                if c.tag == "[整句备选]" {
+                    c.tag = "[整句]".to_string();
+                }
+                c.l1_cost = rule0_l1_cost;
+                c.final_score = 100.0 - rule0_l1_cost;
+                c.trigram_score = Some(tri_top.score);
+                c
+            } else {
+                tri_top.into_candidate(&self.lexicon, input, rule0_l1_cost, "[整句]")
+            };
+            candidates.insert(0, promoted);
+        }
+
+        // 候选池补充：将去重后的三元前 4 条整句补入候选列表（以 `[三元备选]` 标记，外层仅允许其通过联合打分门槛竞争首选，
+        // 绝不以合成 `l1_cost` 劫持既有规则+模型基线裁决 `cur_pick`，同时参与前五可见备选排序）。
+        for tp in tri
+            .candidates
+            .iter()
+            .take(crate::trigram_decoder::TRIGRAM_POOL_SUPPLEMENT_MAX)
+        {
+            if candidates
+                .iter()
+                .any(|c| c.consumed_len == input_len && c.text == tp.text)
+            {
+                continue;
+            }
+            let gap = (tri_top.score - tp.score).max(0.05);
+            let synth_cost = rule0_l1_cost + 2.5 + gap * 1.5;
+            candidates.push(tp.into_candidate(&self.lexicon, input, synth_cost, "[三元备选]"));
         }
     }
 
@@ -582,7 +868,8 @@ impl ImeCoreEngine {
         if start_pos >= input.len() {
             return Vec::new();
         }
-        let lattice = self.get_or_build_t9_lattice(input, locked_syllables);
+        let empty_touches = HashMap::new();
+        let lattice = self.get_or_build_t9_lattice(input, locked_syllables, &empty_touches);
         self.query_segment_alternatives_in_lattice(
             &lattice,
             input,
@@ -898,18 +1185,26 @@ impl ImeCoreEngine {
             } else {
                 0.0
             };
-            let raw_u_boost = self
-                .user_dict
-                .user_boost(raw, &e.text)
-                .max(self.user_dict.user_boost(&e.code_key, &e.text));
+            let is_t9 = input.bytes().any(|b| matches!(b, b'2'..=b'9'));
+            let code_exceeds = e.code_key.bytes().filter(|&b| b != b'\'').count() > raw.len();
+            let lookup_edge_code = is_t9 || code_exceeds;
+            let code_boost = if lookup_edge_code {
+                self.user_dict.user_boost(&e.code_key, &e.text)
+            } else {
+                0.0
+            };
+            let raw_u_boost = self.user_dict.user_boost(raw, &e.text).max(code_boost);
             let u_boost = if e.start == 0 && e.end == n {
                 raw_u_boost.min(6.0)
-            } else if self.user_dict.explicit_choice_count(raw, &e.text) > 0
-                || self.user_dict.explicit_choice_count(&e.code_key, &e.text) > 0
-            {
-                raw_u_boost.min(4.5)
             } else {
-                (raw_u_boost * 0.20).min(0.85)
+                crate::decoder::in_sentence_user_boost(
+                    &self.user_dict,
+                    raw,
+                    &e.code_key,
+                    &e.text,
+                    lookup_edge_code,
+                    raw_u_boost,
+                )
             };
             e.base_cost - u_boost - ctx_bonus + if e.is_fuzzy { 1.5 } else { 0.0 }
         };
@@ -1143,6 +1438,7 @@ impl ImeCoreEngine {
                     l1_colloc_bonus: 0.0,
                     l1_inferred_colloc_bonus: 0.0,
                     l1_reading_penalty: 0.0,
+                    trigram_score: None,
                 });
             }
         }
@@ -1188,6 +1484,7 @@ impl ImeCoreEngine {
                 l1_colloc_bonus: 0.0,
                 l1_inferred_colloc_bonus: 0.0,
                 l1_reading_penalty: 0.0,
+                trigram_score: None,
             });
             if out.len() >= 400 {
                 break;
@@ -1222,6 +1519,7 @@ impl ImeCoreEngine {
                         l1_colloc_bonus: 0.0,
                         l1_inferred_colloc_bonus: 0.0,
                         l1_reading_penalty: 0.0,
+                        trigram_score: None,
                     });
                 }
             }

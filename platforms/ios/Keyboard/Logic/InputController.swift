@@ -17,9 +17,13 @@ final class InputController {
     private let makeEngine: (LexiconSource?) -> IMEEngine
     /// 现在该用哪份词库（键盘里是 EngineFactory.lexiconSource）
     private let currentLexicon: () -> LexiconSource?
+    /// 现在同目录已装好的三元语言模型（键盘里是 EngineFactory.trigramLMURL）
+    private let currentTrigramLM: () -> URL?
     private(set) var engine: IMEEngine?
     /// 建当前引擎时用的词库。键盘重新出现时词库变了（App 刚下完完整词库）就换引擎
     private(set) var engineLexicon: LexiconSource?
+    /// 建当前引擎时同目录的三元语言模型。App 刚下完/更新三元语言模型时同样触发换引擎
+    private(set) var engineTrigramLM: URL?
     /// 写入宿主的出口。键盘里是 ProxyTextOutput，测试里是记录型假实现
     var output: TextOutput?
 
@@ -77,9 +81,12 @@ final class InputController {
         didSet { applyPendingAIRefreshIfPossible() }
     }
 
-    init(makeEngine: @escaping (LexiconSource?) -> IMEEngine, currentLexicon: @escaping () -> LexiconSource?) {
+    init(makeEngine: @escaping (LexiconSource?) -> IMEEngine,
+         currentLexicon: @escaping () -> LexiconSource?,
+         currentTrigramLM: @escaping () -> URL? = { nil }) {
         self.makeEngine = makeEngine
         self.currentLexicon = currentLexicon
+        self.currentTrigramLM = currentTrigramLM
     }
 
     /// 测试用：引擎和词库无关
@@ -109,9 +116,11 @@ final class InputController {
     func ensureEngine() -> IMEEngine {
         if let engine { return engine }
         let lexicon = currentLexicon()
+        let trigramLM = currentTrigramLM()
         let created = makeEngine(lexicon)
         engine = created
         engineLexicon = lexicon
+        engineTrigramLM = trigramLM
         created.apply(settings)
         created.onAsyncUpdate = { [weak self] in self?.asyncUpdateArrived() }
         if created.isEnglishMode == wantsChinese {
@@ -138,7 +147,7 @@ final class InputController {
     /// 引擎还没建时不用管（新建的引擎本来就用最新的词库和个人词库）
     func keyboardWillAppear() {
         guard let engine else { return }
-        if currentLexicon() != engineLexicon {
+        if currentLexicon() != engineLexicon || currentTrigramLM() != engineTrigramLM {
             dropEngine()
             return
         }
@@ -152,6 +161,7 @@ final class InputController {
         guard let old = engine else { return }
         engine = nil
         engineLexicon = nil
+        engineTrigramLM = nil
         onEngineDropped?()
         EngineFactory.disposeAsync(old)
     }
@@ -164,6 +174,7 @@ final class InputController {
         onEngineDropped = nil
         engine = nil
         engineLexicon = nil
+        engineTrigramLM = nil
         return old
     }
 
@@ -242,8 +253,8 @@ final class InputController {
 
     // MARK: - 按键
 
-    /// 九宫格数字键（`'2'...'9'`）或输入中分词键（`'\''`）
-    func typeT9Key(_ char: Character) {
+    /// 九宫格数字键（`'2'...'9'`）或输入中分词键（`'\''`），可选附带手指边缘落点邻键提示
+    func typeT9Key(_ char: Character, altDigit: Character? = nil, altPenalty: Float = 0) {
         guard isChineseMode else {
             insert(String(char))
             return
@@ -251,7 +262,12 @@ final class InputController {
         let engine = ensureEngine()
         if !engine.isComposing { prepareContext(for: engine) }
         let start = now()
-        let result = engine.handle(.character(char))
+        let result: IMEResult
+        if let altDigit, char != "'" {
+            result = engine.handleT9KeyWithTouch(char, altDigit: altDigit, altPenalty: altPenalty)
+        } else {
+            result = engine.handle(.character(char))
+        }
         let end = now()
         if case .passThrough = result {
             // 未进入解码

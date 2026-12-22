@@ -4,7 +4,8 @@
 
 #include "sense-voice-decoder.h"
 
-#define SENSEVOICE_DECODER_MAX_NODES 16
+#include <algorithm>
+#define SENSEVOICE_DECODER_MAX_NODES 512
 
 // faster matrix multiplications for tensors that do not have dimension 0 divisible by "pad"
 // the idea is to represent the original matrix multiplication:
@@ -65,19 +66,20 @@ struct ggml_cgraph *sense_voice_build_graph_ctc_decoder(sense_voice_context &ctx
     ggml_set_name(encoder_out, "encoder_out");
     ggml_set_input(encoder_out);
 
-    ggml_tensor *cur;
-    {
-        // Reshape encoder_out to merge batch and time dimensions
-        cur = ggml_reshape_2d(ctx0, encoder_out, encoder_out->ne[0], encoder_out->ne[1] * encoder_out->ne[2]);
-        cur = ggml_mul_mat(ctx0, model->ctc_out_linear_weight, cur);
-        cur = ggml_add(ctx0, cur, model->ctc_out_linear_bias);
-        // Reshape back to 3D
-        cur = ggml_reshape_3d(ctx0, cur, cur->ne[0], encoder_out->ne[1], encoder_out->ne[2]);
+    ggml_tensor * enc2d = ggml_reshape_2d(ctx0, encoder_out, encoder_out->ne[0], encoder_out->ne[1] * encoder_out->ne[2]);
+    const int64_t T = enc2d->ne[1];
+    // 按 32 帧分块计算 CTC 输出线性层与 argmax，避免一次性申请整段 [25055 × T] F32 logits 矩阵撑爆峰值内存
+    const int64_t kChunk = 32;
+    ggml_tensor * argmax_logit = nullptr;
+    for (int64_t t = 0; t < T; t += kChunk) {
+        const int64_t n = std::min(kChunk, T - t);
+        ggml_tensor * part = ggml_view_2d(ctx0, enc2d, enc2d->ne[0], n, enc2d->nb[1], t * enc2d->nb[1]);
+        ggml_tensor * lg = ggml_add(ctx0, ggml_mul_mat(ctx0, model->ctc_out_linear_weight, part), model->ctc_out_linear_bias);
+        ggml_tensor * am = ggml_argmax(ctx0, lg);
+        argmax_logit = argmax_logit ? ggml_concat(ctx0, argmax_logit, am, 0) : am;
+        ggml_build_forward_expand(gf, argmax_logit);
     }
-    // argmax(softmax(x)) == argmax(x)：省去整张 [25055 × n_frames] F32 softmax 中间张量，显著降低峰值内存
-    ggml_tensor * logits_2d = ggml_reshape_2d(ctx0, cur, cur->ne[0], cur->ne[1] * cur->ne[2] * cur->ne[3]);
-    ggml_tensor * argmax_logit = ggml_argmax(ctx0, logits_2d);
-    argmax_logit = ggml_reshape_3d(ctx0, argmax_logit, cur->ne[1], cur->ne[2], cur->ne[3]);
+    argmax_logit = ggml_reshape_3d(ctx0, argmax_logit, encoder_out->ne[1], encoder_out->ne[2], 1);
     ggml_set_output(argmax_logit);
     ggml_build_forward_expand(gf, argmax_logit);
     ggml_free(ctx0);

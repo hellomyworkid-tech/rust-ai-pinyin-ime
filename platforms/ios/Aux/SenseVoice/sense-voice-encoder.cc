@@ -86,9 +86,7 @@ static struct ggml_tensor *encoder_layer_sanm_forward(const sense_voice_hparams 
     struct ggml_tensor *residual = nullptr;
 
     if (layer.e_norm_w1->ne[0] == layer.e_norm_w2->ne[0]) {
-        residual = ggml_cpy(
-                ctx0, cur,
-                ggml_new_tensor_3d(ctx0, cur->type, cur->ne[0], cur->ne[1], cur->ne[2]));
+        residual = cur;
     }
 
     {
@@ -234,9 +232,7 @@ static struct ggml_tensor *encoder_layer_sanm_forward(const sense_voice_hparams 
             ggml_tensor *KQV = ggml_mul_mat(
                     ctx0, ggml_cont(ctx0, ggml_transpose(ctx0, V_h)), KQ_soft_max);
             struct ggml_tensor *KQV_merged = ggml_permute(ctx0, KQV, 0, 2, 1, 3);
-            cur = ggml_cpy(ctx0,
-                           KQV_merged,
-                           ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, n_state, n_ctx, n_batch));
+            cur = ggml_cont_3d(ctx0, KQV_merged, n_state, n_ctx, n_batch);
         }
 
         cur = ggml_add(ctx0, ggml_mul_mat(ctx0, layer.e_attn_ln_out_w, cur),
@@ -250,9 +246,7 @@ static struct ggml_tensor *encoder_layer_sanm_forward(const sense_voice_hparams 
         }
     }
 
-    residual = ggml_cpy(
-            ctx0, cur,
-            ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, cur->ne[0], cur->ne[1], cur->ne[2]));
+    residual = cur;
     {
         // layer norm after attention
         // cur = ln_0_w*cur + ln_0_b

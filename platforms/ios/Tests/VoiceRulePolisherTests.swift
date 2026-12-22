@@ -208,4 +208,49 @@ final class VoiceRulePolisherTests: XCTestCase {
         let once = VoiceRulePolisher.stripIsolatedEr("问一个。呃，9公分。")
         XCTAssertEqual(VoiceRulePolisher.stripIsolatedEr(once), once)
     }
+
+    func testNeverAltersMeaningOnAuditProbeCases() {
+        // 来自 2026-12-22 审计报告 4.1 节的真实误改案例，必须全部原样保留
+        let mustPreserve = [
+            "我做了五次，错了三次",
+            "一共二十个，错了两个",
+            "我做了20次，错了3次",
+            "今天考了十页，错了三页",
+            "买了三箱，错了一箱",
+            "问题就是说明书写得不清楚",
+            "重点就是说服他签字",
+            "他不就是说说而已吗",
+            "老师讲的就是说话要算数",
+            "他的意思就是说不能去",
+            "那个就行",
+            "那个让人很头疼",
+            "那个给你留着",
+            "那个就是我要的",
+            "那个他已经付过钱了",
+            "那个先放着别动",
+            "就是就是，你说得对",
+            "今天，错了明天还能补",
+            "周二，不对外开放",
+            "下周一，不对外营业",
+            "那个，放这里",
+            "这个，那个，都要",
+            "这个，那个，还有那个，都帮我拿过来",
+            "我要的是红色，那个，不是蓝色",
+            "他问我然后呢我说没了",
+            "啊里那边怎么说",
+            "额头上有个包",
+            "诶你到哪了",
+            "嗯嗯好的",
+            "我觉得不对，我觉得应该再等等",
+            "他说不是，他说是别人干的",
+        ]
+        for s in mustPreserve {
+            XCTAssertEqual(VoiceRulePolisher.polish(s), s, "绝不可改变原意：\(s)")
+        }
+
+        // 同时保持真正改口的正常处理
+        XCTAssertEqual(VoiceRulePolisher.polish("价格是三百，不对，是五百"), "价格是五百")
+        XCTAssertEqual(VoiceRulePolisher.polish("我在一号楼，不对，二号楼等你"), "我在二号楼等你")
+        XCTAssertEqual(VoiceRulePolisher.polish("你说的是三楼，不对，是四楼吗"), "你说的是四楼吗")
+    }
 }

@@ -481,9 +481,16 @@ struct KeyboardTouchTracker {
         let action: KeyAction
     }
 
+    struct T9TouchHint: Equatable {
+        let altDigit: Character
+        let penalty: Float
+    }
+
     struct Outcome: Equatable {
         var didTouchDown = false
         var triggered: [KeyAction] = []
+        /// 与 `triggered` 下标对应的九宫格边缘落点邻键提示（手指落在键帽外缘 35% 区域时记录最邻近的 T9 数字键及罚分）
+        var triggeredT9Hints: [Int: T9TouchHint] = [:]
         var preview: Preview? = nil
         var hidePreview = false
         var forwardGlobe = false
@@ -553,6 +560,54 @@ struct KeyboardTouchTracker {
         return spec.action
     }
 
+    /// 当手指落在九宫格数字键帽外缘 35% 区域内时，算出距离落点最近的正交/相邻九宫格数字键与对应罚分
+    private func t9NeighborHint(for state: TrackedTouch) -> T9TouchHint? {
+        guard !state.isSwipedUp, state.keyIndex < specs.count, state.keyIndex < frames.count else {
+            return nil
+        }
+        guard case .t9Key(let primaryDigit, _) = specs[state.keyIndex].action else {
+            return nil
+        }
+        let rect = frames[state.keyIndex].frame
+        guard rect.width > 0, rect.height > 0 else { return nil }
+        let p = state.lastPoint
+        let nx = (p.x - rect.midX) / (rect.width * 0.5)
+        let ny = (p.y - rect.midY) / (rect.height * 0.5)
+        let edgeRatio = max(abs(nx), abs(ny))
+        guard edgeRatio >= 0.65 else { return nil }
+
+        var bestDigit: Character?
+        var bestDistSq = CGFloat.greatestFiniteMagnitude
+        for idx in 0..<min(specs.count, frames.count) where idx != state.keyIndex {
+            guard case .t9Key(let otherDigit, _) = specs[idx].action, otherDigit != primaryDigit else {
+                continue
+            }
+            let otherFrame = frames[idx].frame
+            let dx = p.x - otherFrame.midX
+            let dy = p.y - otherFrame.midY
+            let distSq = dx * dx + dy * dy
+            if distSq < bestDistSq {
+                bestDistSq = distSq
+                bestDigit = otherDigit
+            }
+        }
+        guard let altDigit = bestDigit else { return nil }
+        // 越靠近键缝（edgeRatio -> 1.0+），邻键纠偏罚分越低（1.25）；刚过 0.65 边缘时约 1.95
+        let clampedEdge = Float(min(1.0, max(0.65, edgeRatio)))
+        let norm = (clampedEdge - 0.65) / 0.35
+        let penalty = 1.95 - norm * 0.70
+        return T9TouchHint(altDigit: altDigit, penalty: penalty)
+    }
+
+    private func recordTriggered(_ state: TrackedTouch, into out: inout Outcome) {
+        let idx = out.triggered.count
+        let action = effectiveAction(for: state)
+        out.triggered.append(action)
+        if case .t9Key = action, let hint = t9NeighborHint(for: state) {
+            out.triggeredT9Hints[idx] = hint
+        }
+    }
+
     private func preview(for index: Int, swipedUp: Bool) -> Preview? {
         guard index < specs.count else { return nil }
         let spec = specs[index]
@@ -579,7 +634,7 @@ struct KeyboardTouchTracker {
         // 多指连打：新手指按下时，先让还按着的字符键按当前姿态（普通或已上划）生效
         for (otherID, state) in tracked where !state.consumed && specs[state.keyIndex].isTypableKey {
             tracked[otherID]?.consumed = true
-            out.triggered.append(effectiveAction(for: state))
+            recordTriggered(state, into: &out)
         }
 
         tracked[id] = TrackedTouch(keyIndex: index, anchorPoint: point, lastPoint: point, isSwipedUp: false, consumed: false)
@@ -730,7 +785,7 @@ struct KeyboardTouchTracker {
         if spec.action == .globe {
             out.forwardGlobe = true
         } else if trigger, !state.consumed {
-            out.triggered.append(effectiveAction(for: state))
+            recordTriggered(state, into: &out)
         }
         if !tracked.values.contains(where: { (specs[$0.keyIndex].showsPreview || $0.isSwipedUp) && !$0.consumed }) {
             out.hidePreview = true

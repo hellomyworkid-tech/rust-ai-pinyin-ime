@@ -73,7 +73,7 @@ pub(crate) fn split_raw_pinyin_to_char_spans(
 
 /// 将单条晶格图边（如多字中文词 `0..9 "wo'shi'yong" -> "我使用"`）拆解为逐个独立音节区间
 /// 这样预编辑音节栏中的每一个拼音音节都有精确对应的 `[start..end]` 字节范围与单字
-pub(super) fn split_edge_into_syllables(input: &str, edge: &LatticeEdge) -> Vec<SegmentSpan> {
+pub(crate) fn split_edge_into_syllables(input: &str, edge: &LatticeEdge) -> Vec<SegmentSpan> {
     let is_t9 = crate::t9::is_t9_input(input);
     if !edge.code_key.contains('\'') {
         if !is_t9 {

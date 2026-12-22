@@ -64,6 +64,27 @@ pub fn is_t9_digit(b: u8) -> bool {
     matches!(b, b'2'..=b'9')
 }
 
+/// 九宫格 3×3 物理布局的正交邻键（上下左右，用于错键容忍与边缘落点纠偏）：
+/// ```text
+/// [1/@#] [2/ABC] [3/DEF]
+/// [4/GHI][5/JKL] [6/MNO]
+/// [7/PQRS][8/TUV][9/WXYZ]
+/// ```
+#[inline]
+pub fn t9_orthogonal_neighbors(d: u8) -> &'static [u8] {
+    match d {
+        b'2' => b"35",
+        b'3' => b"26",
+        b'4' => b"57",
+        b'5' => b"2468",
+        b'6' => b"359",
+        b'7' => b"48",
+        b'8' => b"579",
+        b'9' => b"68",
+        _ => b"",
+    }
+}
+
 /// 判断输入串是否为九宫格数字输入（至少包含 1 个 `'2'..='9'`，且其余字符仅为 `'2'..='9'` 或隔音符 `'\''`）
 #[inline]
 pub fn is_t9_input(s: &str) -> bool {
@@ -219,6 +240,21 @@ pub fn extract_t9_syllable_spans(
     fuzzy: &FuzzyPinyinConfig,
     locked_syllables: &HashMap<usize, (usize, String)>,
 ) -> Vec<SyllableSpan> {
+    let empty_hints = HashMap::new();
+    extract_t9_syllable_spans_with_hints(input, fuzzy, locked_syllables, &empty_hints)
+}
+
+/// 提取九宫格输入串的全部合法/模糊/邻键容错音节跨度（支持手指边缘落点提示 `touch_hints: pos -> (alt_digit, penalty)`）。
+///
+/// - `touch_hints` 非空且开启 `fuzzy.typo_correction` 时：允许将落在键帽边缘的单个按键替换为邻键 `alt_digit` 并附加落点罚分；
+/// - 即使没有触摸坐标，只要 `fuzzy.typo_correction` 开启且整串无法切分为合法拼音音节（如误把 `nihao(64426)` 敲成 `64429`），
+///   也会对无法匹配合法音节的局部窗口尝试 1 处九宫格物理正交邻键替换，以 `SpanOrigin::AdjacentInvalid` 捞回正确词。
+pub fn extract_t9_syllable_spans_with_hints(
+    input: &str,
+    fuzzy: &FuzzyPinyinConfig,
+    locked_syllables: &HashMap<usize, (usize, String)>,
+    touch_hints: &HashMap<usize, (u8, f32)>,
+) -> Vec<SyllableSpan> {
     let n = input.len();
     let bytes = input.as_bytes();
     let mut out = Vec::new();
@@ -230,6 +266,8 @@ pub fn extract_t9_syllable_spans(
         || fuzzy.in_ing
         || fuzzy.en_eng
         || fuzzy.an_ang;
+    let need_blind_typo = fuzzy.typo_correction && n >= 2 && !can_segment_t9_as_clean_syllables(input);
+    let has_touch_hints = fuzzy.typo_correction && !touch_hints.is_empty();
 
     let overlaps_other_lock = |origin: usize, start: usize, end: usize| -> bool {
         locked_syllables.iter().any(|(&ls, &(le, _))| {
@@ -344,6 +382,96 @@ pub fn extract_t9_syllable_spans(
                             });
                             seen.insert(key, idx);
                             fuzzy_added += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 九宫格物理邻键错键容忍（依赖 `fuzzy.typo_correction`）：
+        // 1) 若收到触屏边缘落点提示（`touch_hints`），即使原串合法也允许替换落点偏向的邻键；
+        // 2) 若整串无法切分为合法拼音音节（明显误触），对无精确匹配的 2~6 键窗口尝试单键正交邻键替换。
+        if need_blind_typo || has_touch_hints {
+            let mut typo_added = 0usize;
+            const MAX_TYPO_PER_START: usize = 8;
+            let mut buf = [0u8; 6];
+            for len in (2..=max_len).rev() {
+                if typo_added >= MAX_TYPO_PER_START {
+                    break;
+                }
+                let end = start + len;
+                if let Some((_, min_end)) = required_initial {
+                    if end < min_end {
+                        continue;
+                    }
+                }
+                if bytes[start..end].contains(&b'\'') || overlaps_other_lock(start, start, end) {
+                    continue;
+                }
+                let slice = &input[start..end];
+                let slice_has_exact = !exact_syllables_for_digits(slice).is_empty();
+                let mut try_substitute = |offset: usize, alt_d: u8, penalty: f32| {
+                    if typo_added >= MAX_TYPO_PER_START || !is_t9_digit(alt_d) {
+                        return;
+                    }
+                    buf[..len].copy_from_slice(&bytes[start..end]);
+                    if buf[offset] == alt_d {
+                        return;
+                    }
+                    buf[offset] = alt_d;
+                    let Ok(mutated) = std::str::from_utf8(&buf[..len]) else {
+                        return;
+                    };
+                    for &syl in exact_syllables_for_digits(mutated) {
+                        if let Some((prefix, _)) = required_initial {
+                            if !syl.starts_with(prefix) {
+                                continue;
+                            }
+                        }
+                        if typo_added >= MAX_TYPO_PER_START {
+                            break;
+                        }
+                        let key = (end, syl.to_string());
+                        if let Some(&existing_idx) = seen.get(&key) {
+                            if penalty < out[existing_idx].fuzzy_penalty {
+                                out[existing_idx].fuzzy_penalty = penalty;
+                            }
+                        } else {
+                            let idx = out.len();
+                            out.push(SyllableSpan {
+                                start,
+                                end,
+                                syllable: syl.to_string(),
+                                fuzzy_penalty: penalty,
+                                is_abbrev: false,
+                                origin: SpanOrigin::AdjacentInvalid,
+                            });
+                            seen.insert(key, idx);
+                            typo_added += 1;
+                        }
+                    }
+                };
+
+                // 优先处理带手指落点偏移的键位
+                if has_touch_hints {
+                    for offset in 0..len {
+                        let abs_pos = start + offset;
+                        if let Some(&(alt_d, raw_pen)) = touch_hints.get(&abs_pos) {
+                            let pen = if slice_has_exact {
+                                raw_pen.clamp(1.25, 2.25)
+                            } else {
+                                (raw_pen * 0.85).clamp(1.05, 2.0)
+                            };
+                            try_substitute(offset, alt_d, pen);
+                        }
+                    }
+                }
+                // 无落点提示但整串切分失败：对非法窗口尝试正交邻键替换
+                if need_blind_typo && !slice_has_exact {
+                    for offset in 0..len {
+                        let orig_d = bytes[start + offset];
+                        for &nb in t9_orthogonal_neighbors(orig_d) {
+                            try_substitute(offset, nb, 2.15);
                         }
                     }
                 }
@@ -750,16 +878,173 @@ pub fn predict_next_words(
     context: &str,
     limit: usize,
 ) -> Vec<String> {
+    predict_next_words_with_trigram(lexicon, None, user_dict, context, limit)
+}
+
+/// 纯单字高频虚词集合：在三元真实概率预测的前 5 个位置中最多放 2 个，避免前排全被「的/了/是/在/有」占满，
+/// 同时保留真实高概率虚词与 2 字及以上真实高概率实词的平衡（见整体优化方案 4.8）。
+#[inline]
+fn is_high_freq_single_function_word(w: &str) -> bool {
+    matches!(
+        w,
+        "的" | "了" | "是" | "在" | "有" | "也" | "就" | "都" | "和" | "与" | "或" | "而"
+            | "这" | "那" | "一" | "个" | "着" | "过" | "地" | "得" | "不" | "我" | "你"
+            | "他" | "她" | "它" | "们" | "把" | "被" | "给" | "到" | "对" | "为" | "从"
+    )
+}
+
+/// 结合零拷贝三元语言模型真实回退概率（若已加载）、个人历史搭配与主词库 Bigram，预测空闲态下一词联想列表。
+pub fn predict_next_words_with_trigram(
+    lexicon: &CompiledLexicon,
+    trigram_lm: Option<&ime_lexicon::TrigramLm>,
+    user_dict: &UserDict,
+    context: &str,
+    limit: usize,
+) -> Vec<String> {
     if limit == 0 {
         return Vec::new();
     }
     let mut results: Vec<String> = Vec::with_capacity(limit);
     let mut seen: HashSet<String> = HashSet::new();
 
-    let last_char = context.chars().next_back();
+    let active_ctx = crate::decoder::active_line_before_cursor(context);
+    let last_char = active_ctx.chars().next_back();
+    if let Some(lm) = trigram_lm {
+        if last_char.is_some_and(is_cjk_char) {
+            let cjk_tail: Vec<char> = active_ctx
+                .chars()
+                .rev()
+                .take_while(|&c| is_cjk_char(c))
+                .take(8)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            let tail_len = cjk_tail.len();
+            let tail_ch = cjk_tail[tail_len - 1];
+            let bridge_tail = is_transparent_bridge_char(tail_ch).then_some(tail_ch);
+
+            // 1) 优先个人历史搭配（直接后缀 4..=1，含跨虚词桥接）
+            let mut user_scored: HashMap<String, f32> = HashMap::new();
+            for w_len in (1..=tail_len.min(4)).rev() {
+                let suffix: String = cjk_tail[tail_len - w_len..].iter().collect();
+                let len_bonus = (w_len.saturating_sub(1) as f32) * 1.2;
+                for (next, bonus) in user_dict.bigram_followers(&suffix, 16) {
+                    if !next.is_empty()
+                        && next.chars().all(is_cjk_char)
+                        && next.chars().count() <= 4
+                        && !is_blocked_proactive_prediction(&suffix, next)
+                    {
+                        let s = bonus + len_bonus;
+                        user_scored
+                            .entry(next.to_string())
+                            .and_modify(|cur| {
+                                if s > *cur {
+                                    *cur = s;
+                                }
+                            })
+                            .or_insert(s);
+                    }
+                }
+            }
+            if let Some(bch) = bridge_tail {
+                if tail_len >= 2 {
+                    let head = &cjk_tail[..tail_len - 1];
+                    for w_len in (1..=head.len().min(4)).rev() {
+                        if w_len == 1 && is_weak_single_head_char(head[head.len() - 1]) {
+                            continue;
+                        }
+                        let anchor: String = head[head.len() - w_len..].iter().collect();
+                        let len_bonus = (w_len.saturating_sub(1) as f32) * 1.0;
+                        for (next, bonus) in user_dict.bigram_followers(&anchor, 12) {
+                            if !next.is_empty()
+                                && next.chars().all(is_cjk_char)
+                                && next.chars().count() <= 4
+                                && !is_invalid_after_bridge(bch, next)
+                                && !is_blocked_proactive_prediction(&anchor, next)
+                            {
+                                let s = bonus + len_bonus - 0.3;
+                                user_scored
+                                    .entry(next.to_string())
+                                    .and_modify(|cur| {
+                                        if s > *cur {
+                                            *cur = s;
+                                        }
+                                    })
+                                    .or_insert(s);
+                            }
+                        }
+                    }
+                }
+            }
+            let mut user_ranked: Vec<(String, f32)> = user_scored.into_iter().collect();
+            user_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            for (w, _) in user_ranked {
+                if results.len() >= limit {
+                    return results;
+                }
+                if seen.insert(w.clone()) {
+                    results.push(w);
+                }
+            }
+
+            // 2) 零拷贝三元语言模型真实回退概率 `P(c | a, b)`
+            let (ctx_a, ctx_b) = crate::trigram_decoder::context_tail_ids(lm, active_ctx);
+            if ctx_b != lm.bos_id() && ctx_b != lm.unk_id() {
+                let prev_word = lm.word_str(ctx_b).unwrap_or("");
+                let a_opt = (ctx_a != lm.bos_id() && ctx_a != lm.unk_id()).then_some(ctx_a);
+                let raw_followers = lm.top_followers(a_opt, ctx_b, (limit * 4).max(48));
+                let mut deferred_func: Vec<String> = Vec::new();
+                let mut top5_func_count = results
+                    .iter()
+                    .take(5)
+                    .filter(|w| is_high_freq_single_function_word(w))
+                    .count();
+                for (w, _score) in raw_followers {
+                    if results.len() >= limit {
+                        break;
+                    }
+                    if w.is_empty()
+                        || !w.chars().all(is_cjk_char)
+                        || w.chars().count() > 4
+                        || seen.contains(w)
+                        || is_blocked_proactive_prediction(prev_word, w)
+                    {
+                        continue;
+                    }
+                    if let Some(bch) = bridge_tail {
+                        if is_invalid_after_bridge(bch, w) {
+                            continue;
+                        }
+                    }
+                    if results.len() < 5 && is_high_freq_single_function_word(w) {
+                        if top5_func_count >= 2 {
+                            deferred_func.push(w.to_string());
+                            continue;
+                        }
+                        top5_func_count += 1;
+                    }
+                    seen.insert(w.to_string());
+                    results.push(w.to_string());
+                }
+                for w in deferred_func {
+                    if results.len() >= limit {
+                        break;
+                    }
+                    if seen.insert(w.clone()) {
+                        results.push(w);
+                    }
+                }
+                if results.len() >= limit {
+                    return results;
+                }
+            }
+        }
+    }
+
     if last_char.is_some_and(is_cjk_char) {
         // 提取末尾连续中文片段，最多取最后 10 字（支撑穿透虚词/代词回溯前驱实词主题）
-        let cjk_tail: Vec<char> = context
+        let cjk_tail: Vec<char> = active_ctx
             .chars()
             .rev()
             .take_while(|&c| is_cjk_char(c))
@@ -1785,6 +2070,108 @@ mod tests {
             typed_sixun.candidates.iter().any(|c| c.text == "死讯"),
             "正常拼音输入 sixun 不应受主动联想过滤影响"
         );
+    }
+
+    fn load_full_engine() -> Option<ImeCoreEngine> {
+        let bin = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()?
+            .parent()?
+            .join("data/compiled/merged_lexicon.bin");
+        if !bin.is_file() {
+            return None;
+        }
+        let lex = CompiledLexicon::load_mmap(&bin).ok()?;
+        Some(ImeCoreEngine::new(lex))
+    }
+
+    #[test]
+    fn test_t9_neighbor_key_typo_tolerance_and_touch_hints() {
+        let Some(eng) = load_full_engine() else {
+            return;
+        };
+        let empty_pins = HashMap::new();
+        let empty_locks = HashMap::new();
+        let empty_anchors = HashMap::new();
+
+        // 1) 无坐标时的盲错键自动容忍：把 `nihao(64426)` 末键 `6` 误按为下方正交邻键 `9` (`64429`)，
+        //    因 `64429` 无法切分为合法拼音，自动邻键容错应捞回「你好」
+        let blind_typo = eng.decode_t9_with_pins_and_anchors(
+            "64429",
+            AppScene::General,
+            "",
+            &empty_pins,
+            &empty_locks,
+            &empty_anchors,
+        );
+        assert!(
+            blind_typo.candidates.iter().take(5).any(|c| c.text == "你好"),
+            "T9 盲错键 64429 应容错捞回「你好」，实际: {:?}",
+            blind_typo.candidates.iter().take(8).map(|c| (&c.text, &c.tag)).collect::<Vec<_>>()
+        );
+
+        // 2) 合法输入带手指边缘落点提示：本来想按 `nihao(64426)`，但末键误按 `5` (`64425`，本身也可切分为 `ni+ha+j/k/l` 等)
+        //    当手指落点提示位置 4 偏向邻键 `6` 时，候选前排应捞回「你好」
+        let mut hints = HashMap::new();
+        hints.insert(4usize, (b'6', 1.35f32));
+        let hinted = eng.decode_t9_with_pins_anchors_and_touches(
+            "64425",
+            AppScene::General,
+            "",
+            &empty_pins,
+            &empty_locks,
+            &empty_anchors,
+            &hints,
+        );
+        assert!(
+            hinted.candidates.iter().take(5).any(|c| c.text == "你好"),
+            "T9 落点提示 64425(pos4->6) 应捞回「你好」，实际: {:?}",
+            hinted.candidates.iter().take(8).map(|c| (&c.text, &c.tag)).collect::<Vec<_>>()
+        );
+
+        // 3) 干净合法的 T9 输入（无落点提示）零误触发纠错
+        let clean = eng.decode_t9_with_pins_and_anchors(
+            "64426",
+            AppScene::General,
+            "",
+            &empty_pins,
+            &empty_locks,
+            &empty_anchors,
+        );
+        assert_eq!(clean.candidates[0].text, "你好");
+        assert!(!clean.candidates[0].tag.starts_with("[纠错"));
+    }
+
+    #[test]
+    fn test_trigram_real_probability_next_word_prediction_and_user_priority() {
+        let Some(mut eng) = load_full_engine() else {
+            return;
+        };
+        let lm_path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("data/compiled/trigram_lm.bin");
+        if !lm_path.is_file() {
+            return;
+        }
+        let lm = ime_lexicon::TrigramLm::load_mmap(&lm_path).expect("load trigram_lm.bin");
+        eng.set_trigram_lm(Some(lm));
+
+        // 1) 三元真实概率预测应保持非空、干净无不雅词、且前 5 位不全部被单字虚词占满
+        let preds = eng.predict_next_words("今天天气", 8);
+        assert_eq!(preds.len(), 8);
+        let top5_func = preds
+            .iter()
+            .take(5)
+            .filter(|w| is_high_freq_single_function_word(w))
+            .count();
+        assert!(top5_func <= 2, "前 5 位纯单字虚词应 ≤ 2，实际: {:?}", &preds[..5]);
+
+        // 2) 个人历史搭配优先于三元通用概率
+        eng.learn_bigram("今天天气", "真舒坦");
+        let after_learn = eng.predict_next_words("今天天气", 8);
+        assert_eq!(after_learn[0], "真舒坦", "个人搭配应优先排在首位: {after_learn:?}");
     }
 }
 

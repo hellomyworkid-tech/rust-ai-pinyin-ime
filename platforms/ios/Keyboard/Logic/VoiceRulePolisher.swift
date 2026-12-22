@@ -14,13 +14,25 @@ enum VoiceRulePolisher {
     private static let preservedAhFollowers: Set<Character> = ["哈", "呀", "哟", "呦"]
     private static let ePauseChars: Set<Character> = ["，", ",", "、", "。", ".", "…", " "]
     private static let eFollowFillers = ["那个", "就是说", "嗯", "呃"]
+    private static let affirmativeEnEnFollowers = ["好的", "好", "行", "对", "知道", "明白", "收到", "谢谢"]
 
-    /// 句首「那个」后接这些明显非名词修饰起点时才视为口头禅（避免误删「那个苹果」「那个方案」）
-    private static let safeNaGeFollowers = [
+    /// 句首「那个」紧跟停顿标点后，仅在后接明显完整主语/时间/连词起句时才视为口头禅
+    /// （绝不误删「那个就行」「那个让人很头疼」「那个给你留着」「那个先放着」「那个，放这里」等指示代词主语/话题）
+    private static let safeNaGePauseClauseStarters = [
         "我们", "你们", "他们", "咱们", "今天", "明天", "后天", "昨天", "上午", "下午", "晚上",
         "一共", "大家", "其实", "另外", "如果", "因为", "所以", "但是",
-        "我", "你", "他", "她", "它", "咱", "把", "请", "让", "帮", "给", "先", "再", "就",
     ]
+    /// 句中「就是说」后面紧接以下语素时属于真实词语（「说明书」「说服」「说话」「说说」「说法」等），严禁拆词误删
+    private static let blockedShuoCompoundFollowers: Set<Character> = [
+        "明", "服", "话", "法", "说", "书", "唱", "笑", "谎", "媒", "情", "辞", "词",
+        "教", "穿", "破", "漏", "透", "通", "清", "准", "完", "白", "得", "不", "着", "过", "了", "出", "起", "道", "来",
+    ]
+    /// 句中「就是说」前面若紧邻以下字符，通常属于正常谓语/解释表达（「也就是说」「不就是说」「意思就是说」「讲的就是说」）
+    private static let blockedJiuShiShuoPreceders: Set<Character> = [
+        "也", "这", "那", "不", "的", "思",
+    ]
+    /// 「然后呢」前面紧邻转述动词（「他问我然后呢我说没了」）时为引述词，不可误删
+    private static let reportingRanHouNePreceders = ["问我", "问你", "问他", "问她", "问", "说", "讲", "听", "答", "回"]
 
     private static let punctuationChars: Set<Character> = ["，", ",", "、", "。", "？", "?", "！", "!", "；", ";", "：", ":"]
     private static let clauseBreakChars: Set<Character> = ["，", ",", "、", "。", "？", "?", "！", "!", "；", ";", "：", ":"]
@@ -37,20 +49,24 @@ enum VoiceRulePolisher {
     private static let postPunctIsolatedErRegex = try! NSRegularExpression(
         pattern: "([。？！?!；;，,、：:\\.])\\s*呃+\\s*[，,、。\\.…]+\\s*"
     )
+    /// 仅清理双侧逗号夹住的纯语气词（嗯/呃/额/啊/就是说）或「语气词+那个」，不再误删「这个，那个，都要」「我要的是红色，那个，不是蓝色」中的指示代词「那个」
     private static let midPauseInterjectionRegex = try! NSRegularExpression(
-        pattern: "([，,、])\\s*(?:嗯|呃|额|啊|就是说|那个)\\s*(?=[，,、])"
+        pattern: "([，,、])\\s*(?:(?:嗯|呃|额|啊)(?:[，,、\\s]*那个)?|就是说)\\s*(?=[，,、])"
     )
     private static let midNeJiuShiShuoRegex = try! NSRegularExpression(
         pattern: "呢[，,、\\s]*就是说[，,、\\s]*"
     )
     private static let midJiuShiShuoRegex = try! NSRegularExpression(
-        pattern: "(?<![也这那])就是说[，,、\\s]*"
+        pattern: "就是说[，,、\\s]*"
     )
     private static let midRanHouNeRegex = try! NSRegularExpression(
         pattern: "[，,、\\s]*然后呢[，,、\\s]*"
     )
+    /// 显式改口标记：
+    /// - 单独的「错了」「不对」后方必须紧跟停顿标点 `[，,、]`，防止把正常谓语「我做了五次，错了三次」「买了三箱，错了一箱」「周二，不对外开放」误当改口删掉
+    /// - 明确的口语改口短语（不对不对 / 哦不是 / 啊不是 / 哦不对 / 说错了 / 讲错了 / 不是不是）保留较宽松的尾部停顿匹配
     private static let repairMarkerRegex = try! NSRegularExpression(
-        pattern: "(?:[，,、]\\s*(?:不对不对|不对|哦不是|啊不是|哦不对|说错了|讲错了|错了|不是不是)\\s*[，,、]?|(?:不对不对|哦不是|啊不是|哦不对|说错了|讲错了|不是不是)[，,、])"
+        pattern: "(?:[，,、]\\s*(?:不对不对|哦不是|啊不是|哦不对|说错了|讲错了|不是不是)\\s*[，,、]?|[，,、]\\s*(?:不对|错了)\\s*[，,、]|(?:不对不对|哦不是|啊不是|哦不对|说错了|讲错了|不是不是)[，,、])"
     )
     private static let repeatedPauseRegex = try! NSRegularExpression(
         pattern: "[，,、]{2,}"
@@ -61,7 +77,9 @@ enum VoiceRulePolisher {
     private static let weekdayPattern = "(?:(?:这|本|下|上)?(?:周|星期|礼拜)[一二三四五六日天])"
     private static let clockTimeWithPeriodPattern = "(?:上午|中午|下午|晚上|凌晨|早上)[零一二两三四五六七八九十\\d]{1,3}点(?:半|[零一二三四五六七八九十\\d]{1,3}分?)?"
     private static let clockTimeBarePattern = "[零一二两三四五六七八九十\\d]{1,3}点(?:半|[零一二三四五六七八九十\\d]{1,3}分?)?"
-    private static let numClassifierPattern = "([零一二两三四五六七八九十百千万\\d]+)(小时|分钟|公斤|厘米|公里|[个只箱件份次天周月年块元角分斤两克米秒台张本条瓶杯碗套组页行遍趟人位家栋层号楼])"
+    private static let numClassifierPattern = "([零一二两三四五六七八九十百千万\\d]+)(小时|分钟|公斤|厘米|公里|号楼|[个只箱件份次天周月年块元角分斤两克米秒台张本条瓶杯碗套组页行遍趟人位家栋层号楼])"
+    private static let bareNumberEndRegex = try! NSRegularExpression(pattern: "(?:是|大概|大约|约|共|为)([零一二两三四五六七八九十百千万亿\\d]+)$")
+    private static let bareNumberStartRegex = try! NSRegularExpression(pattern: "^([零一二两三四五六七八九十百千万亿\\d]+)(?:$|[，,、。？！?!左右上下块元])")
 
     private static let slotPairs: [(end: NSRegularExpression, start: NSRegularExpression)] = [
         (
@@ -90,7 +108,8 @@ enum VoiceRulePolisher {
         guard !base.isEmpty else { return "" }
 
         var text = stripIsolatedEr(base)
-        text = stripLeadingFillers(text)
+        let strippedLeadingEr = text != base && base.hasPrefix("呃") && !text.hasPrefix("呃")
+        text = stripLeadingFillers(text, initialStripped: strippedLeadingEr)
         text = collapseStutters(text)
         text = removeMidSentenceFillers(text)
         text = applyExplicitSelfRepairs(text)
@@ -157,9 +176,9 @@ enum VoiceRulePolisher {
 
     // MARK: - 1. 句首安全口头禅
 
-    private static func stripLeadingFillers(_ input: String) -> String {
+    private static func stripLeadingFillers(_ input: String, initialStripped: Bool = false) -> String {
         var current = input
-        var strippedAnyFiller = false
+        var strippedAnyFiller = initialStripped
 
         while true {
             var changed = false
@@ -200,8 +219,8 @@ enum VoiceRulePolisher {
                     if filler == "呃", afterFiller.first == "逆" {
                         continue
                     }
-                    if filler == "额" {
-                        // 保护「额度」「额外」「额头」「额定」「额满」等实词：仅当后接停顿标点或明确口头禅时才视作语气词
+                    if filler == "额" || filler == "啊" || filler == "诶" {
+                        // 保护「额度」「额外」「额头」「啊里(阿里)」「诶你到哪了」等实词/称呼起句：仅后接停顿标点或明确口头禅时才视作语气词
                         let hasPauseAfter = afterFiller.first.map { ePauseChars.contains($0) } ?? false
                         let hasFillerAfter = eFollowFillers.contains { afterFiller.hasPrefix($0) }
                         guard hasPauseAfter || hasFillerAfter else {
@@ -209,9 +228,10 @@ enum VoiceRulePolisher {
                         }
                     }
                     if filler == "嗯", afterFiller.first == "嗯" {
-                        // 保护独立应答「嗯嗯」「嗯嗯。」
+                        // 保护独立应答「嗯嗯」「嗯嗯。」及礼貌肯定起手「嗯嗯好的」
                         let afterDouble = dropLeadingPauses(String(afterFiller.dropFirst()))
-                        if !hasSubstantialContent(afterDouble) {
+                        if !hasSubstantialContent(afterDouble)
+                            || affirmativeEnEnFollowers.contains(where: { afterDouble.hasPrefix($0) }) {
                             continue
                         }
                     }
@@ -226,13 +246,16 @@ enum VoiceRulePolisher {
             }
             if changed { continue }
 
-            // 3) 句首「那个」：仅在前面已有语气词、后面跟停顿标点，或后接明确非名词起句时删除
+            // 3) 句首「那个」：仅在前面已去过语气词（如「嗯那个…」），或后跟停顿且接明确整句起手词时删除；
+            // 保护「那个就行」「那个让人很头疼」「那个给你留着」「那个先放着」「那个，放这里」等指示代词
             if current.hasPrefix("那个") {
                 let after = String(current.dropFirst(2))
                 let afterTrimmed = dropLeadingPauses(after)
                 let followedByPause = after.first.map { $0 == "，" || $0 == "," || $0 == "、" || $0 == " " } ?? false
-                let followedBySafeStarter = safeNaGeFollowers.contains { afterTrimmed.hasPrefix($0) }
-                if (strippedAnyFiller || followedByPause || followedBySafeStarter),
+                let followedByPauseClauseStarter = followedByPause
+                    && safeNaGePauseClauseStarters.contains { afterTrimmed.hasPrefix($0) }
+                    && contentCount(afterTrimmed) >= 5
+                if (strippedAnyFiller || followedByPauseClauseStarter),
                    hasSubstantialContent(afterTrimmed) {
                     current = afterTrimmed
                     strippedAnyFiller = true
@@ -248,9 +271,37 @@ enum VoiceRulePolisher {
     // MARK: - 2. 口吃与无意义重复折叠
 
     private static func collapseStutters(_ input: String) -> String {
-        var text = replaceAllOutsideQuotes(stutterTwoCharRegex, in: input, groupIndex: 1)
+        var text = replaceStutterTwoCharOutsideQuotes(in: input)
         text = replaceStutterOneCharOutsideQuotes(in: text)
         return text
+    }
+
+    /// 折叠双字口吃，但保护独立赞同叠语「就是就是，……」（句首/标点后紧接停顿标点）
+    private static func replaceStutterTwoCharOutsideQuotes(in text: String) -> String {
+        let quotes = quotedRanges(in: text)
+        let ns = text as NSString
+        let matches = stutterTwoCharRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        guard !matches.isEmpty else { return text }
+        var out = text
+        for match in matches.reversed() {
+            guard let fullRange = Range(match.range, in: out),
+                  let grpRange = Range(match.range(at: 1), in: out),
+                  !overlapsQuotedRange(fullRange, in: quotes) else {
+                continue
+            }
+            let unit = String(out[grpRange])
+            if unit == "就是" {
+                let before = out[..<fullRange.lowerBound]
+                let after = out[fullRange.upperBound...]
+                let atClauseStart = before.isEmpty || before.last.map({ clauseBreakChars.contains($0) }) == true
+                let followedByBreak = after.isEmpty || after.first.map({ clauseBreakChars.contains($0) }) == true
+                if atClauseStart && followedByBreak {
+                    continue
+                }
+            }
+            out.replaceSubrange(fullRange, with: unit)
+        }
+        return out
     }
 
     // MARK: - 3. 句中明确口头禅
@@ -291,9 +342,26 @@ enum VoiceRulePolisher {
                 let after = String(text[swiftRange.upperBound...])
                 guard hasSubstantialContent(after) else { continue }
 
-                let needsComma = !before.isEmpty
-                    && !before.last.map({ clauseBreakChars.contains($0) })!
-                    && isShortGreeting(before)
+                // 保护「也就是说」「不就是说」「意思就是说」「讲的就是说」等正常谓语/解释句
+                if let prevChar = before.last, blockedJiuShiShuoPreceders.contains(prevChar) {
+                    continue
+                }
+                // 保护「说明书」「说服」「说话」「说说」等被「就是说」跨词截断的真实复合词
+                let matchedStr = String(text[swiftRange])
+                let matchedEndsWithPause = matchedStr.last.map({ $0 == "，" || $0 == "," || $0 == "、" || $0.isWhitespace }) == true
+                if !matchedEndsWithPause,
+                   let nextChar = after.first,
+                   blockedShuoCompoundFollowers.contains(nextChar) {
+                    continue
+                }
+                // 仅当位于分句标点之后（如「今天的情况，就是说上午…」）或简短问候语之后（如「大家好就是说我们…」）时才清理
+                let afterClauseBreak = before.isEmpty || before.last.map({ clauseBreakChars.contains($0) }) == true
+                let afterGreeting = isShortGreeting(before)
+                guard afterClauseBreak || afterGreeting else {
+                    continue
+                }
+
+                let needsComma = !before.isEmpty && !afterClauseBreak && afterGreeting
                 let sep = needsComma ? "，" : ""
                 text = before + sep + after
                 replaced = true
@@ -317,6 +385,10 @@ enum VoiceRulePolisher {
                 let before = String(text[..<swiftRange.lowerBound])
                 let after = String(text[swiftRange.upperBound...])
                 guard contentCount(before) >= 2, contentCount(after) >= 2 else { continue }
+                // 保护转述引语中的「他问我然后呢我说没了」
+                if reportingRanHouNePreceders.contains(where: { before.hasSuffix($0) }) {
+                    continue
+                }
                 let sep = before.last.map({ clauseBreakChars.contains($0) }) == true ? "" : "，"
                 text = before + sep + after
                 replaced = true
@@ -397,6 +469,13 @@ enum VoiceRulePolisher {
            before[beforeUnitRange] == afterCore[afterUnitRange],
            let endRange = Range(endMatch.range, in: before) {
             return String(before[..<endRange.lowerBound]) + afterCore
+        }
+
+        // 2b) 纯数词槽位改口（例：「价格是三百，不对，是五百」→「价格是五百」）
+        if let endMatch = firstMatch(bareNumberEndRegex, in: before),
+           let numRange = Range(endMatch.range(at: 1), in: before),
+           firstMatch(bareNumberStartRegex, in: afterCore) != nil {
+            return String(before[..<numRange.lowerBound]) + afterCore
         }
 
         // 3) 短前句被「改成 / 换成 / 还是」整体推翻（例：「明天下午，不对不对，改成周五开会」）

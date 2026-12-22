@@ -54,7 +54,7 @@
         "text": "玩"
       }
     ],
-    "total_candidates": 35,
+    "total_candidates": 36,
     "visible": true,
     "visible_candidates": [
       {
@@ -84,6 +84,13 @@
         "preedit": "wo'xiang",
         "tag": "[前缀选词]",
         "text": "我向"
+      },
+      {
+        "ai_boosted": false,
+        "consumed_len": 20,
+        "preedit": "wo'xiang qu'gong'yuan'wan",
+        "tag": "[整句]",
+        "text": "我向去公园玩"
       },
       {
         "ai_boosted": false,
@@ -259,13 +266,6 @@
         "preedit": "wo",
         "tag": "[前缀选词]",
         "text": "莴"
-      },
-      {
-        "ai_boosted": false,
-        "consumed_len": 2,
-        "preedit": "wo",
-        "tag": "[前缀选词]",
-        "text": "硪"
       }
     ]
   }

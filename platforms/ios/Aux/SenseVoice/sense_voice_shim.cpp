@@ -15,8 +15,8 @@ namespace {
 
 // 低于 100 ms（1600 采样点 @ 16 kHz）不足以构成有效音节，直接跳过避免极短张量触发边界退化。
 constexpr int32_t kMinSamplesPerDecode = 1600;
-// 兜底安全上限：10 秒 @ 16 kHz。正常调用侧已控制在 ≤ 5.5 秒，避免超长音频撑爆 177 MiB 键盘内存红线。
-constexpr int32_t kMaxSamplesPerDecode = 16000 * 10;
+// 兜底安全上限：30 秒 @ 16 kHz（去除编码器冗余副本与 CTC 32 帧分块后，30 秒峰值仅 ~63 MB，可安全支撑 15–20 秒整段重解）。
+constexpr int32_t kMaxSamplesPerDecode = 16000 * 30;
 
 struct ImeSenseVoiceHandle {
     sense_voice_context *ctx = nullptr;

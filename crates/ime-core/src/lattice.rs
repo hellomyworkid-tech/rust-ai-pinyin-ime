@@ -792,6 +792,19 @@ impl BilingualLattice {
         locked_syllables: &std::collections::HashMap<usize, (usize, String)>,
         user_dict: &crate::user_dict::UserDict,
     ) -> Self {
+        let empty_touches = std::collections::HashMap::new();
+        Self::build_t9_with_touches(input, lexicon, fuzzy, locked_syllables, &empty_touches, user_dict)
+    }
+
+    /// 构建带手指边缘落点提示的九宫格（T9）中文晶格图
+    pub fn build_t9_with_touches(
+        input: &str,
+        lexicon: &CompiledLexicon,
+        fuzzy: &FuzzyPinyinConfig,
+        locked_syllables: &std::collections::HashMap<usize, (usize, String)>,
+        touch_hints: &std::collections::HashMap<usize, (u8, f32)>,
+        user_dict: &crate::user_dict::UserDict,
+    ) -> Self {
         let n = input.len();
         let mut edges_from: Vec<Vec<LatticeEdge>> = vec![Vec::new(); n + 1];
         if n == 0 {
@@ -801,8 +814,13 @@ impl BilingualLattice {
             };
         }
 
-        // 1. 提取 T9 精确与模糊音节跨度（遵循用户音节筛选锁定与 `'` 隔音符）
-        let spans = crate::t9::extract_t9_syllable_spans(input, fuzzy, locked_syllables);
+        // 1. 提取 T9 精确、模糊与物理邻键容错音节跨度（遵循用户音节筛选锁定、边缘落点提示与 `'` 隔音符）
+        let spans = crate::t9::extract_t9_syllable_spans_with_hints(
+            input,
+            fuzzy,
+            locked_syllables,
+            touch_hints,
+        );
         let mut spans_at: Vec<Vec<&SyllableSpan>> = vec![Vec::new(); n + 1];
         for sp in &spans {
             if !sp.is_abbrev {
@@ -1469,12 +1487,16 @@ fn collect_chinese_edges<'a>(
                     is_invalid_typo_single && sp_consonant_attached && n > 6;
                 // 2 字母非法邻键（如 `hs`、`gs`、`ks`、`lr`）与双字母简拼高度重合：
                 // 单字纠错仅允许出现在长串句尾虚词位（如 `chifanlr -> 吃饭了`），句首与句中绝不发孤立单字边去抢占「还是/公司/开始」简拼！
-                let blocked_len2_adj_single =
-                    is_invalid_typo_single && sp_is_len2_adj && !(sp.end == n && origin_start >= 4);
+                let blocked_len2_adj_single = !t9_mode
+                    && is_invalid_typo_single
+                    && sp_is_len2_adj
+                    && !(sp.end == n && origin_start >= 4);
                 let take_limit = if t9_mode {
                     if syl_count == 1 {
                         if adj_valid_used || consonant_attached_adj_single || blocked_len2_adj_single {
                             0
+                        } else if is_invalid_typo_single {
+                            3
                         } else if new_fuzzy > 0.0 {
                             if n > 6 { 0 } else { 2 }
                         } else if n > 6 {
@@ -1487,7 +1509,7 @@ fn collect_chinese_edges<'a>(
                     } else if adj_valid_used {
                         2
                     } else if new_fuzzy > 0.0 {
-                        if n > 8 { 1 } else { 3 }
+                        if n > 8 && !new_adj_invalid { 1 } else { 3 }
                     } else if n > 8 {
                         6
                     } else {

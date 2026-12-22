@@ -45,6 +45,26 @@ enum LexiconSource: Equatable {
             return "还没有中文词库，打开 AI 拼音 App 下载"
         }
     }
+
+    /// 包含三元语言模型检查的键盘空闲状态栏提示：
+    /// 完整词库已是最新但同目录尚未装好最新三元语言模型时，温和提示打开 App 更新以启用联合选词。
+    static func keyboardStatusNote(for source: LexiconSource?,
+                                   trigramLM: URL?,
+                                   current: LexiconRelease = LexiconCatalog.current,
+                                   currentTrigramLM: LexiconRelease = LexiconCatalog.currentTrigramLM) -> String? {
+        if let base = keyboardStatusNote(for: source, current: current) {
+            return base
+        }
+        if case .downloaded = source {
+            guard let trigramLM else {
+                return "有新版语言模型，打开 AI 拼音 App 更新"
+            }
+            if LexiconCatalog.isOlderThanCurrent(trigramLM, current: currentTrigramLM) {
+                return "有新版语言模型，打开 AI 拼音 App 更新"
+            }
+        }
+        return nil
+    }
 }
 
 /// 引擎只从这里创建。
@@ -63,6 +83,11 @@ enum EngineFactory {
         if let url = bundle.url(forResource: "merged_lexicon", withExtension: "bin") { return .bundledFull(url) }
         if let url = bundle.url(forResource: "fallback_lexicon", withExtension: "bin") { return .fallback(url) }
         return nil
+    }
+
+    /// 键盘同目录已下载好的三元语言模型 URL（供检测更新并自动重载引擎）
+    static func trigramLMURL(lexiconDirectory: URL? = AppGroup.lexiconDirectory) -> URL? {
+        LexiconCatalog.installedTrigramLMURL(in: lexiconDirectory)
     }
 
     private static let appSupportDirectory: URL? = FileManager.default

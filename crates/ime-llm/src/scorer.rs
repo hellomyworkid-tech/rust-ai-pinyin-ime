@@ -122,6 +122,18 @@ impl LlmScorer {
         engine.score(context, candidates)
     }
 
+    /// 单遍同时返回各候选基础对数似然与句末 `"。"` 闭合对数概率增量 `(scores, eos_deltas)`
+    pub fn score_with_eos<S: AsRef<str>>(
+        &self,
+        context: &str,
+        candidates: &[S],
+    ) -> Result<(Vec<f64>, Vec<f64>), LlmError> {
+        let ticket = self.cancel.ticket();
+        let mut engine = self.lock();
+        self.cancel.begin(ticket);
+        engine.score_with_eos(context, candidates)
+    }
+
     /// 参考实现：每个候选都清空缓存、从头单独解码（慢，约为 [`Self::score`] 的三倍耗时）。
     /// 用于校验批量 / 复用路径的数值一致性（实测的误差范围见 crate 文档的「数值一致性」一节）。
     /// 对没有可打分 token 的候选的处理与 [`Self::score`] 相同。
@@ -208,6 +220,19 @@ impl CandidateScorer for LlmScorer {
             LlmError::Cancelled => ScoreError::Cancelled,
             other => ScoreError::Failed(other.to_string()),
         })
+    }
+
+    fn score_with_eos(
+        &self,
+        context: &str,
+        candidates: &[String],
+    ) -> Result<(Vec<f64>, Option<Vec<f64>>), ScoreError> {
+        LlmScorer::score_with_eos(self, context, candidates)
+            .map(|(scores, eos)| (scores, Some(eos)))
+            .map_err(|e| match e {
+                LlmError::Cancelled => ScoreError::Cancelled,
+                other => ScoreError::Failed(other.to_string()),
+            })
     }
 
     fn cancel(&self) {

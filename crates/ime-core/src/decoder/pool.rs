@@ -233,6 +233,7 @@ pub(super) fn collect_full_candidates(
             l1_colloc_bonus: st.colloc_bonus,
             l1_inferred_colloc_bonus: inferred,
             l1_reading_penalty: reading_penalty,
+            trigram_score: None,
         });
     }
 
@@ -941,25 +942,14 @@ pub(super) fn append_prefix_and_fallback_candidates(
         let u_boost = if is_whole_seg {
             raw_u_boost.min(6.0)
         } else {
-            let is_explicit = user_dict.explicit_choice_count(raw, &e.text) > 0
-                || (lookup_edge_code
-                    && user_dict.explicit_choice_count(&e.code_key, &e.text) > 0);
-            if is_explicit {
-                raw_u_boost.min(4.5)
-            } else {
-                let commits = user_dict.commit_count(raw, &e.text).max(
-                    if lookup_edge_code {
-                        user_dict.commit_count(&e.code_key, &e.text)
-                    } else {
-                        0
-                    },
-                );
-                if commits <= 1 {
-                    0.0
-                } else {
-                    ((raw_u_boost - 2.8).max(0.0) * 0.15).min(0.65)
-                }
-            }
+            super::in_sentence_user_boost(
+                user_dict,
+                raw,
+                &e.code_key,
+                &e.text,
+                lookup_edge_code,
+                raw_u_boost,
+            )
         };
         e.base_cost - u_boost - ctx_bonus + if e.is_fuzzy { 1.5 } else { 0.0 }
     };
@@ -1305,6 +1295,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
                         l1_colloc_bonus: 0.0,
                         l1_inferred_colloc_bonus: 0.0,
                         l1_reading_penalty: 0.0,
+                        trigram_score: None,
                     });
                     rank += 1;
                     added_prog += 1;
@@ -1349,6 +1340,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
                                         l1_colloc_bonus: 0.0,
                                         l1_inferred_colloc_bonus: 0.0,
                                         l1_reading_penalty: 0.0,
+                                        trigram_score: None,
                                     });
                                     rank += 1;
                                     added_prog += 1;
@@ -1413,6 +1405,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
                                         l1_colloc_bonus: 0.0,
                                         l1_inferred_colloc_bonus: 0.0,
                                         l1_reading_penalty: 0.0,
+                                        trigram_score: None,
                                     });
                                     rank += 1;
                                     added_prog += 1;
@@ -1473,6 +1466,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
             } else {
                 0.0
             },
+            trigram_score: None,
         });
         true
     };
@@ -1816,6 +1810,7 @@ pub(super) fn apply_post_ranking_policies(
                     l1_colloc_bonus: 0.0,
                     l1_inferred_colloc_bonus: 0.0,
                     l1_reading_penalty: 0.0,
+                    trigram_score: None,
                 },
             );
         }
@@ -1936,6 +1931,7 @@ pub(super) fn apply_post_ranking_policies(
                             l1_colloc_bonus: 0.0,
                             l1_inferred_colloc_bonus: 0.0,
                             l1_reading_penalty: 0.0,
+                            trigram_score: None,
                         },
                     );
                 }
@@ -1996,6 +1992,7 @@ pub(super) fn apply_post_ranking_policies(
                     l1_colloc_bonus: 0.0,
                     l1_inferred_colloc_bonus: 0.0,
                     l1_reading_penalty: 0.0,
+                    trigram_score: None,
                 },
             );
         }
@@ -2060,6 +2057,7 @@ pub(super) fn apply_post_ranking_policies(
                         l1_colloc_bonus: 0.0,
                         l1_inferred_colloc_bonus: 0.0,
                         l1_reading_penalty: 0.0,
+                        trigram_score: None,
                     },
                 );
             }

@@ -26,16 +26,16 @@ pub use lex_classes::{
     is_locative_postposition, is_non_nominal_function_or_modal_word,
     is_prepredicate_modifier_adverb, is_ungrammatical_after_classifier, is_zai_locative_target,
 };
-pub(crate) use coherence::{effective_bigram_bonus, skip_adverbial_bigram_bonus};
+pub(crate) use coherence::{active_line_before_cursor, effective_bigram_bonus, skip_adverbial_bigram_bonus};
 pub(crate) use lex_classes::{
     head_morpheme_vo_support, is_non_copula_clause_final_modifier, is_separable_vo_verb_char,
     is_vo_duration_pair, is_vo_duration_unit_candidate, is_vo_intervening_mod,
-    lookup_separable_vo_bonus, separable_vo_bonus_from_code,
+    lookup_separable_vo_bonus, reading_emission_penalty, separable_vo_bonus_from_code,
 };
-pub(crate) use span::split_raw_pinyin_to_char_spans;
+pub(crate) use span::{split_edge_into_syllables, split_raw_pinyin_to_char_spans};
 pub(crate) use syntax::{overlapping_subcompound_support, word_pair_collocation_bonus};
 
-use coherence::{active_line_before_cursor, effective_bigram_bonus_with_ranges, extract_context_tail_words};
+use coherence::{effective_bigram_bonus_with_ranges, extract_context_tail_words};
 use lex_classes::{
     context_ends_with_ba_preposition, is_chinese_numeral_word, is_clause_final_modal_particle,
     is_common_sentence_particle, is_generic_modal_or_particle, is_multi_char_unit_word,
@@ -150,6 +150,9 @@ pub struct Candidate {
     /// L1 路径上因使用极端不对称多音词次要读音（如 `bian'yi` → 「便宜」）产生的贝叶斯发射先验罚分（自然对数刻度，供 L2 重排扣除）
     #[serde(skip)]
     pub l1_reading_penalty: f32,
+    /// 可选的零拷贝三元语言模型对数概率得分（$\log_{10} P(W \mid \text{ctx})$ 含多音词读音先验），供首帧兜底与端侧大模型联合打分
+    #[serde(skip)]
+    pub trigram_score: Option<f32>,
 }
 
 #[derive(Debug, Clone)]
@@ -843,27 +846,14 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                 let user_boost = (raw_boost * 0.2).min(0.9);
                 edge_step_cost = (edge_step_cost - user_boost).max(2.2);
             } else {
-                let is_explicit = user_dict.explicit_choice_count(raw_input_slice, &edge.text) > 0
-                    || (lookup_edge_code
-                        && user_dict.explicit_choice_count(&edge.code_key, &edge.text) > 0);
-                let user_boost = if is_explicit {
-                    raw_boost.min(4.5)
-                } else {
-                    // 仅按空格被动接受过 1 次默认首选的词条（如单次输入过「重生」）代表未反对默认结果，
-                    // 不应反噬其他短语中的子词搭配（如「去冲绳」「冲绳旅游」）；仅在重复使用 ≥2 次形成稳定习惯后给予温和加权。
-                    let commits = user_dict.commit_count(raw_input_slice, &edge.text).max(
-                        if lookup_edge_code {
-                            user_dict.commit_count(&edge.code_key, &edge.text)
-                        } else {
-                            0
-                        },
-                    );
-                    if commits <= 1 {
-                        0.0
-                    } else {
-                        ((raw_boost - 2.8).max(0.0) * 0.15).min(0.65)
-                    }
-                };
+                let user_boost = in_sentence_user_boost(
+                    user_dict,
+                    raw_input_slice,
+                    &edge.code_key,
+                    &edge.text,
+                    lookup_edge_code,
+                    raw_boost,
+                );
                 edge_step_cost = (edge_step_cost - user_boost).max(1.2);
             }
 
@@ -1333,4 +1323,46 @@ fn t9_soft_anchor_penalty(
         }
     }
     penalty
+}
+
+/// 句内子词块（非整串精确匹配）的个人学习加分（全工程唯一实现，供解码器、候选池与前缀选词共用）：
+/// - 主动改选按次数递增封顶：1 次 ≤ 2.0、2 次 ≤ 3.0、≥ 3 次 ≤ 4.0（防止偶选一次同音词如「海事」「事件」在后续句子里长期压过常用词「还是」「时间」）；
+/// - 仅按空格被动接受首选（`explicit_choice_count == 0`）：1 次为 0，≥ 2 次给予温和上限 0.65。
+#[inline]
+pub(crate) fn in_sentence_user_boost(
+    user_dict: &UserDict,
+    raw_input_slice: &str,
+    code_key: &str,
+    text: &str,
+    lookup_edge_code: bool,
+    raw_boost: f32,
+) -> f32 {
+    let exp_cnt = user_dict.explicit_choice_count(raw_input_slice, text).max(
+        if lookup_edge_code {
+            user_dict.explicit_choice_count(code_key, text)
+        } else {
+            0
+        },
+    );
+    if exp_cnt > 0 {
+        let cap = match exp_cnt {
+            1 => 2.0,
+            2 => 3.0,
+            _ => 4.0,
+        };
+        raw_boost.min(cap)
+    } else {
+        let commits = user_dict.commit_count(raw_input_slice, text).max(
+            if lookup_edge_code {
+                user_dict.commit_count(code_key, text)
+            } else {
+                0
+            },
+        );
+        if commits <= 1 {
+            0.0
+        } else {
+            ((raw_boost - 2.8).max(0.0) * 0.15).min(0.65)
+        }
+    }
 }

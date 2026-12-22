@@ -1,8 +1,10 @@
 import SwiftUI
 import UIKit
 
-/// 首页：键盘有没有添加、怎么添加、完全访问是什么、试打字。
+/// 首页：键盘有没有添加、怎么添加、AI 选词路线对比引导、完全访问是什么、试打字。
 struct HomeView: View {
+    var onOpenAITab: (() -> Void)? = nil
+
     @EnvironmentObject private var keyboard: KeyboardInstallMonitor
     @State private var sample = ""
     @FocusState private var sampleFocused: Bool
@@ -16,6 +18,8 @@ struct HomeView: View {
             }
 
             LexiconSection()
+
+            AIRouteSection(onOpenAITab: onOpenAITab)
 
             Section("三步添加键盘") {
                 step(1, "点下面的按钮，打开 AI 拼音的设置页，点进「键盘」。")
@@ -102,32 +106,57 @@ struct HomeView: View {
     }
 }
 
-/// 首页的「词库」一栏：完整词库下载到哪一步了。
-/// 完整词库来自雾凇拼音全量词表 + Fcitx5 libime（GPL-3.0），不在安装包里，连上 Wi‑Fi 后自动下载（见 AppModel.ensureLexicon）
+/// 首页的「词库与语言模型」一栏：完整词库和零拷贝三元语言模型下载到哪一步了。
+/// 完整词库（雾凇全量词表，GPL-3.0）与三元语言模型（Fcitx5 libime，LGPL-2.1+）都不打进安装包，
+/// 连上 Wi‑Fi 后由 App 自动下载并校验（见 AppModel.ensureLexicon）。
 private struct LexiconSection: View {
     @EnvironmentObject private var lexicon: LexiconDownloadManager
     @EnvironmentObject private var network: NetworkMonitor
 
+    private var allDownloaded: Bool {
+        !lexicon.catalog.isEmpty && lexicon.catalog.allSatisfy { lexicon.state(of: $0) == .downloaded }
+    }
+
     var body: some View {
-        if let release = lexicon.catalog.first {
+        if !lexicon.catalog.isEmpty {
             Section {
-                row(release)
+                if allDownloaded {
+                    Label(
+                        lexicon.catalog.count > 1 ? "完整词库与三元语言模型已就绪" : "完整词库已就绪",
+                        systemImage: "checkmark.circle.fill"
+                    )
+                    .foregroundStyle(.green)
                     .accessibilityIdentifier("lexiconStatus")
+                } else {
+                    ForEach(lexicon.catalog) { release in
+                        row(release)
+                            .accessibilityIdentifier(release.kind == .lexicon ? "lexiconStatus" : "trigramLMStatus")
+                    }
+                }
             } header: {
-                Text("词库")
+                Text("词库与语言模型")
             } footer: {
-                Text("完整词库：约 190 万词条（雾凇全量词表 + 100 万二元语法），连上 Wi‑Fi 后自动下载（\(ByteFormat.string(release.bytes))）。\n"
-                     + "基础词库：约 6.5 万词条，基于 Android 拼音输入法词库，随 App 安装。\n"
-                     + "完整词库就绪前使用基础词库。基础词库收词较少，缺少近年的新词和英文词。")
+                footerText
             }
         }
+    }
+
+    private var footerText: Text {
+        let lexBytes = lexicon.catalog.first(where: { $0.kind == .lexicon })?.bytes ?? LexiconCatalog.current.bytes
+        let triBytes = lexicon.catalog.first(where: { $0.kind == .trigramLM })?.bytes ?? LexiconCatalog.currentTrigramLM.bytes
+        return Text(
+            "完整词库：约 190 万词条（雾凇全量词表 + 100 万二元语法），连上 Wi‑Fi 后自动下载（约 \(ByteFormat.string(lexBytes))）。\n"
+            + "三元语言模型：27 万词 / 479 万二元 / 219 万三元统计模型（约 \(ByteFormat.string(triBytes))），只读按需映射，与本地模型联合打分，显著提升全键与九宫格整句选词准确率。\n"
+            + "下载完成前自动使用随 App 安装的基础词库（约 6.5 万词条）。"
+        )
     }
 
     @ViewBuilder
     private func cellularNotice(_ release: LexiconRelease, isUpdate: Bool) -> some View {
         if network.isExpensive {
             let verb = isUpdate ? "更新" : "下载"
-            Label("当前是蜂窝网络或个人热点：连上 Wi‑Fi 后会自动\(verb)完整词库（约 \(ByteFormat.string(release.bytes))），也可以点下面的按钮用流量\(verb)。",
+            let name = release.kind.displayName
+            Label("当前是蜂窝网络或个人热点：连上 Wi‑Fi 后会自动\(verb)\(name)（约 \(ByteFormat.string(release.bytes))），也可以点下面的按钮用流量\(verb)。",
                   systemImage: "antenna.radiowaves.left.and.right")
                 .font(.footnote)
                 .foregroundStyle(.orange)
@@ -136,17 +165,18 @@ private struct LexiconSection: View {
 
     @ViewBuilder
     private func row(_ release: LexiconRelease) -> some View {
+        let name = release.kind.displayName
         let isUpdate = LexiconCatalog.hasOlderInstalledVersion(current: release)
         switch lexicon.state(of: release) {
         case .downloaded:
-            Label("完整词库已就绪", systemImage: "checkmark.circle.fill")
+            Label("\(name)已就绪", systemImage: "checkmark.circle.fill")
                 .foregroundStyle(.green)
         case .downloading(let received, let total):
-            progress(isUpdate ? "正在更新完整词库（\(release.version)）" : "正在下载完整词库",
+            progress(isUpdate ? "正在更新\(name)（\(release.version)）" : "正在下载\(name)",
                      received: received, total: total)
         case .paused(let received, let total):
             VStack(alignment: .leading, spacing: 6) {
-                progress(isUpdate ? "新版词库更新已暂停" : "完整词库下载已暂停",
+                progress(isUpdate ? "新版\(name)更新已暂停" : "\(name)下载已暂停",
                          received: received, total: total)
                 cellularNotice(release, isUpdate: isUpdate)
                 Button(isUpdate ? "继续更新" : "继续下载") { lexicon.start(release) }
@@ -154,11 +184,11 @@ private struct LexiconSection: View {
         case .finishing:
             HStack(spacing: 10) {
                 ProgressView()
-                Text(isUpdate ? "正在校验、安装新版词库" : "正在校验、解压词库")
+                Text(isUpdate ? "正在校验、安装新版\(name)" : "正在校验、解压\(name)")
             }
         case .failed(let failure):
             VStack(alignment: .leading, spacing: 6) {
-                Label(isUpdate ? "新版词库更新失败" : "完整词库下载失败",
+                Label(isUpdate ? "新版\(name)更新失败" : "\(name)下载失败",
                       systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
                 Text(failure.message)
@@ -166,25 +196,25 @@ private struct LexiconSection: View {
                     .foregroundStyle(.secondary)
                 cellularNotice(release, isUpdate: isUpdate)
                 Button("重试") { lexicon.start(release) }
-                    .accessibilityIdentifier("lexiconRetry")
+                    .accessibilityIdentifier(release.kind == .lexicon ? "lexiconRetry" : "trigramLMRetry")
             }
         case .notDownloaded:
             VStack(alignment: .leading, spacing: 6) {
                 #if DEBUG
-                if AppModel.keyboardBundlesFullLexicon {
+                if release.kind == .lexicon, AppModel.keyboardBundlesFullLexicon {
                     Text("调试构建：键盘自带完整词库，不自动下载")
                 }
                 #endif
                 Text(isUpdate
-                     ? "发现新版完整词库（\(release.version)），更新完成前继续使用旧版完整词库"
-                     : "完整词库还没有下载")
+                     ? "发现新版\(name)（\(release.version)），更新完成前继续使用旧版"
+                     : "\(name)还没有下载")
                 cellularNotice(release, isUpdate: isUpdate)
                 Button(isUpdate
-                       ? "更新完整词库（约 \(ByteFormat.string(release.bytes))）"
-                       : "下载（约 \(ByteFormat.string(release.bytes))）") {
+                       ? "更新\(name)（约 \(ByteFormat.string(release.bytes))）"
+                       : "下载\(name)（约 \(ByteFormat.string(release.bytes))）") {
                     lexicon.start(release)
                 }
-                .accessibilityIdentifier("lexiconDownload")
+                .accessibilityIdentifier(release.kind == .lexicon ? "lexiconDownload" : "trigramLMDownload")
             }
         }
     }
@@ -197,5 +227,126 @@ private struct LexiconSection: View {
                 .font(.footnote.monospacedDigit())
                 .foregroundStyle(.secondary)
         }
+    }
+}
+
+/// 首页的「AI 选词路线」引导卡片：首次打开即展示本地模型与 Apple 端侧模型的准确度、下载体积、内存与速度差异，
+/// 支持一键切换并跳转到「AI 选词」页下载模型（见整体优化建议 4.7）。
+private struct AIRouteSection: View {
+    var onOpenAITab: (() -> Void)?
+
+    @EnvironmentObject private var settings: SettingsStore
+    @EnvironmentObject private var downloads: ModelDownloadManager
+    @EnvironmentObject private var apple: AppleModelMonitor
+
+    private var hasDownloadedLocalModel: Bool {
+        downloads.catalog.contains { downloads.downloadedIDs.contains($0.id) }
+    }
+
+    private var selectedLocalReady: Bool {
+        guard let id = settings.settings.localModelID else { return false }
+        return downloads.downloadedIDs.contains(id)
+    }
+
+    private var currentRouteLabel: String {
+        switch settings.settings.aiMode {
+        case .local:
+            return selectedLocalReady ? "本地模型（已就绪）" : "本地模型（待下载）"
+        case .apple:
+            return apple.status.isAvailable ? "Apple 端侧模型（可用）" : "Apple 端侧模型（当前设备不可用）"
+        case .off:
+            return "已关闭（仅词库与规则）"
+        }
+    }
+
+    var body: some View {
+        Section {
+            HStack(spacing: 10) {
+                Image(systemName: "sparkles")
+                    .foregroundStyle(Color.accentColor)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("当前：\(currentRouteLabel)")
+                        .font(.subheadline.weight(.semibold))
+                    Text("选词更准优先选本地模型，想省内存免下载可选 Apple 模型。")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityIdentifier("homeAIRouteStatus")
+
+            routeOption(
+                title: "本地模型（推荐 · 选词最准）",
+                detail: "需下载约 400–500 MB，键盘运行约占 67–93 MB 内存；同机实测选词明显更准，多数约 0.1 秒出结果。",
+                selected: settings.settings.aiMode == .local,
+                accessibilityID: "homeSelectLocalAI"
+            ) {
+                settings.update {
+                    $0.aiMode = .local
+                    if $0.localModelID == nil,
+                       let ready = downloads.catalog.first(where: { downloads.downloadedIDs.contains($0.id) }) {
+                        $0.localModelID = ready.id
+                    }
+                }
+                if !hasDownloadedLocalModel || !selectedLocalReady {
+                    onOpenAITab?()
+                }
+            }
+
+            routeOption(
+                title: "Apple 端侧模型（免下载 · 省内存）",
+                detail: "系统自带，不下载、几乎不占键盘内存；实测准确度低于本地模型，每次约 0.45 秒（需支持 Apple 智能）。",
+                selected: settings.settings.aiMode == .apple,
+                accessibilityID: "homeSelectAppleAI"
+            ) {
+                settings.update { $0.aiMode = .apple }
+            }
+
+            if let onOpenAITab {
+                Button {
+                    onOpenAITab()
+                } label: {
+                    Label(
+                        settings.settings.aiMode == .local && !selectedLocalReady
+                            ? "前往「AI 选词」下载本地模型"
+                            : "前往「AI 选词」查看详情或关闭",
+                        systemImage: "arrow.right.circle"
+                    )
+                }
+                .accessibilityIdentifier("homeOpenAITabButton")
+            }
+        } header: {
+            Text("AI 选词路线")
+        } footer: {
+            Text("两种方式都在本机离线运行，随时可在底部「AI 选词」页切换或关闭。")
+        }
+    }
+
+    private func routeOption(
+        title: String,
+        detail: String,
+        selected: Bool,
+        accessibilityID: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            HStack(alignment: .top, spacing: 10) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .font(.title3)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(title)
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(.primary)
+                    Text(detail)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier(accessibilityID)
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 }
