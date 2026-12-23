@@ -876,7 +876,7 @@ mod tests {
         known.count()
     }
 
-    const PROMPT_TOKENS: usize = 19; // 假分词器按字符切分，引导语共 19 个字符
+    const PROMPT_TOKENS: usize = 10; // 假分词器按字符切分，引导语共 10 个字符
 
     #[test]
     fn prompt_prefix_length_assumption_holds() {
@@ -1260,24 +1260,25 @@ mod tests {
     /// 放不下时留下最近用到的，去掉久没用到的，不从头重来
     #[test]
     fn making_room_keeps_what_was_used_recently() {
-        // 引导语 19 个，每段上文连同候选 14 个：最多留 94 个，第六段放不下
-        let mut engine = engine_with(FakeBackend::new(limits(98, 4, 4)));
-        let contexts = ["一二三四五六七八", "甲乙丙丁戊己庚辛", "子丑寅卯辰巳午未", "天地玄黄宇宙洪荒", "赤橙黄绿青蓝紫白", "金木水火土日月星"];
+        // 引导语 10 个，每段上文连同候选 14 个：最多留 76 个，第五段放不下
+        let capacity = 2 * (PROMPT_TOKENS + 2 * 14);
+        let mut engine = engine_with(FakeBackend::new(limits(capacity + 4, 4, 4)));
+        let contexts = ["一二三四五六七八", "甲乙丙丁戊己庚辛", "子丑寅卯辰巳午未", "天地玄黄宇宙洪荒", "金木水火土日月星"];
         let cands = ["东西南北", "春夏秋冬"];
-        for context in &contexts[..5] {
+        for context in &contexts[..4] {
             assert_scores_eq(&engine.score(context, &cands).unwrap(), &reference(&engine, context, &cands));
         }
-        assert_eq!((engine.tree.nodes.len(), engine.capacity), (PROMPT_TOKENS + 5 * 14, 94));
+        assert_eq!((engine.tree.nodes.len(), engine.capacity), (PROMPT_TOKENS + 4 * 14, capacity));
         // 第二段又用了一次
         engine.score(contexts[1], &cands).unwrap();
         assert_eq!((engine.stats().decode_calls, engine.backend().counters.kv_moves), (0, 0));
 
-        // 第六段放不下，连同它留一半：引导语和刚用过的第二段在，其余的去掉，第二段搬到引导语后面
-        assert_scores_eq(&engine.score(contexts[5], &cands).unwrap(), &reference(&engine, contexts[5], &cands));
+        // 第五段放不下，连同它留一半：引导语和刚用过的第二段在，其余的去掉，第二段搬到引导语后面
+        assert_scores_eq(&engine.score(contexts[4], &cands).unwrap(), &reference(&engine, contexts[4], &cands));
         assert_clean_state(&engine);
-        assert_eq!((engine.tree.nodes.len(), engine.backend().counters.kv_moves), (47, 14));
+        assert_eq!((engine.tree.nodes.len(), engine.backend().counters.kv_moves), (capacity / 2, 14));
         assert_eq!(engine.stats().reused_tokens, PROMPT_TOKENS);
-        assert_eq!(contexts.map(|context| kept(&engine, context, cands[0]) - PROMPT_TOKENS), [0, 11, 0, 0, 0, 11]);
+        assert_eq!(contexts.map(|context| kept(&engine, context, cands[0]) - PROMPT_TOKENS), [0, 11, 0, 0, 11]);
 
         // 搬过的照样能直接用、能接着往下算，得分不变
         assert_scores_eq(&engine.score(contexts[1], &cands).unwrap(), &reference(&engine, contexts[1], &cands));
@@ -1618,7 +1619,7 @@ mod tests {
         let mut engine = default_engine();
         let cands = ["然后回家", "燃后回家", "然后会家"];
         let common = PROMPT_TOKENS + LONG_CONTEXT.chars().count();
-        assert!(common > 3 * PREFIX_CHUNK_TOKENS);
+        assert!(common > 2 * PREFIX_CHUNK_TOKENS, "公共前缀要有三块");
 
         // 第 3 次 decode（公共前缀的第三块）被中止：前两块留在缓存里
         engine.backend_mut().abort_on_decode(3);
@@ -1721,7 +1722,7 @@ mod tests {
         assert!(budget < PREFIX_CHUNK_TOKENS);
         let pool: &[&str] = &["再考虑新的", "在考虑新的", "再考虑心的"];
         let full_prefix = PROMPT_TOKENS + LONG_CONTEXT.chars().count();
-        assert_eq!(full_prefix, 56);
+        assert_eq!(full_prefix, 47);
 
         // 每次请求都被下一次击键取消，但前缀每次至少推进一块，分支算完的每一批也留着，几次击键之后照样有结果
         let mut kept_after = Vec::new();
@@ -1737,11 +1738,11 @@ mod tests {
             kept_after.push(engine.tree.nodes.len());
             assert!(kept_after.len() < 10, "没有推进: {kept_after:?}");
         };
-        // 前缀 4 块（最后一块 8 个），分支 9 个 token、每批最多 8 行 logits
-        assert_eq!(kept_after, [16, 32, 48, 56, 64]);
+        // 前缀 3 块（最后一块 15 个），分支 9 个 token、每批最多 8 行 logits
+        assert_eq!(kept_after, [16, 32, 47, 55]);
         assert_scores_eq(&scores, &reference(&engine, LONG_CONTEXT, pool));
         let stats = engine.stats();
-        assert_eq!((stats.reused_tokens, stats.prefix_tokens_decoded, stats.branch_tokens_decoded), (64, 0, 1), "{stats:?}");
+        assert_eq!((stats.reused_tokens, stats.prefix_tokens_decoded, stats.branch_tokens_decoded), (55, 0, 1), "{stats:?}");
     }
 
     #[test]
@@ -1769,7 +1770,6 @@ mod tests {
         // logits 行数上限放得很宽，让「单批 token 数」成为唯一的约束
         let wide = limits(1024, 8, 256);
         let context = "今天上午我们在公司开了一个很长的会议，主要讨论下个季度的产品计划和人员安排，大家都发表了自己的看法";
-        assert!(PROMPT_TOKENS + context.chars().count() > MAX_DECODE_TOKENS, "参考实现的前缀要超过一批");
         let candidates = [
             "最后决定先把手头的项目做完，然后再考虑新的方向，下周一之前每个人都要提交一份详细的工作报告",
             "最后决定先把手头的项目做完，然后在考虑新的方向，下周一之前每个人都要提交一份详细的工作报告",
@@ -1785,6 +1785,8 @@ mod tests {
         assert_clean_state(&engine);
 
         // 参考实现：每个候选从头解码，前缀 + 候选远超过 63 个 token
+        let one = engine.backend().tokenize_text(&text::lm_scoring_text(&text::lm_scoring_prefix_inprocess(context), candidates[0]));
+        assert!(one.len() > MAX_DECODE_TOKENS + 20, "参考实现的一个候选要超过一批");
         let mut engine = engine_with(FakeBackend::new(wide));
         assert_scores_eq(&engine.score_naive(context, &candidates).unwrap(), &expected);
         assert!(engine.backend().counters.tokens_decoded > 3 * MAX_DECODE_TOKENS);

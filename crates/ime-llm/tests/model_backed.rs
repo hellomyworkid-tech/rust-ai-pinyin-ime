@@ -334,8 +334,8 @@ fn long_prefix_scores_do_not_depend_on_how_the_prefix_was_decoded() {
         d_short = d_short.max(max_abs_diff(&naive, &scorer.score(context, candidates).unwrap()));
     }
 
-    // 48 个表情符号（每个至少一个 token）：上文正好填满 48 个字符的窗口
-    let context = "😀".repeat(48);
+    // 48 个表情符号（后 8 个各占两个 token）：上文正好填满 48 个字符的窗口
+    let context = "😀".repeat(40) + &"🦩".repeat(8);
     let candidates = ["然后回家", "燃后回家", "然后会家", "然后回嫁"];
     let naive = scorer.score_naive(&context, &candidates).unwrap();
     scorer.clear_cache();
@@ -363,7 +363,8 @@ fn long_prefix_scores_do_not_depend_on_how_the_prefix_was_decoded() {
 fn cancel_during_a_long_cold_prefix_keeps_the_finished_chunks() {
     let Some((_guard, shared)) = shared() else { return };
     let scorer = Arc::clone(&shared.scorer);
-    let context = "今天上午我们在公司开了一个很长的会议，主要讨论下个季度的产品计划和人员安排，大家都发表了看法";
+    // 数字一位一个 token，这样 48 个字符以内的上文才够长
+    let context = "会议改到12月28日下午2点30分，在3号楼505室，到场27人，讨论2027年第1季度的预算";
     let candidates = ["然后回家", "燃后回家", "然后会家"];
     scorer.clear_cache();
     let baseline = scorer.score(context, &candidates).unwrap();

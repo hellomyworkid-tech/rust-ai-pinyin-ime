@@ -52,13 +52,18 @@ pub const SCORING_POOL_MAX: usize = 12;
 /// 空闲态下一词异步重排候选头段上限（保持单批 <= 8 路并行）
 pub const NEXT_WORD_SCORING_MAX: usize = 8;
 
-/// 端侧大模型 + 三元模型联合打分的句末闭合（`log P("。" | ctx + cand)`）权重（附录 B：0.3–0.5，取 0.5）
-pub const JOINT_EOS_WEIGHT: f64 = 0.5;
-/// 端侧大模型 + 三元模型联合打分的三元模型（`log10`）权重（附录 B：1.0）
-pub const JOINT_TRIGRAM_WEIGHT: f64 = 1.0;
-/// 联合打分推翻现有首选所需的最小领先分差（附录 B & 5.3：起始阈值 6.0，保护历史回归并保持未见句净收益）
-pub const JOINT_OVERRIDE_MARGIN: f64 = 6.0;
-/// 联合打分下保留近分备选整句的最大分差（对应 `llm + 0.5*eos + 1.0*tri` 的更宽刻度）
+/// 联合打分中句末闭合（`log P("。" | ctx + cand)`）的权重。1.0 即不打折：
+/// 它与候选自身的似然相加，正好是模型给「这句话到此说完」的对数概率
+pub const JOINT_EOS_WEIGHT: f64 = 1.0;
+/// 联合打分中三元模型（`log10`）的权重
+pub const JOINT_TRIGRAM_WEIGHT: f64 = 0.6;
+/// 联合打分推翻第一步裁决所需的最小领先分差。这几个常量的取值依据见 [`apply_joint_trigram_eos_decision`]
+pub const JOINT_OVERRIDE_MARGIN: f64 = 2.0;
+/// 第一步选中的候选比联合冠军多出的搭配证据（直接 + 间接），每多 1 分，改判门槛再加这么多
+pub const JOINT_EVIDENCE_MARGIN_WEIGHT: f64 = 2.7;
+/// 算上一项时，每个候选的搭配证据以此封顶
+pub const JOINT_EVIDENCE_CAP: f32 = 6.0;
+/// 联合打分下保留近分备选整句的最大分差（联合分多加了几项，刻度比 [`LLM_RUNNER_UP_MAX_GAP`] 宽）
 pub const LLM_JOINT_BACKUP_MAX_GAP: f64 = 8.5;
 
 /// 空闲态下一词异步重排时的词长归一化指数（`log P(w | ctx) / len(w)^alpha`）：
@@ -467,11 +472,11 @@ pub const L1_INFERRED_COLLOC_WEIGHT_NO_CONTEXT: f64 = 3.40;
 pub const L1_COLLOC_MAX_SPREAD_NO_CONTEXT: f64 = 12.0;
 
 /// 有上文且非纠错首选时，分通道融合强语料证据：
-/// - 常规上下文消歧（直接搭配差 ≤ 1.35 且桥接推测差 ≤ 1.80）零干预、完全尊重模型条件似然；
-/// - 直接证据通道（如 `我想去|冲绳` `2.19`、`我现在在|冲绳` `1.87`、`账号需要|注销` `4.12`）：超出 `1.35` 死区部分按 `5.60` 折算，通道净差封顶 `6.5`；
+/// - 常规上下文消歧（直接搭配差 ≤ 1.10 且桥接推测差 ≤ 1.80）零干预、完全尊重模型条件似然；
+/// - 直接证据通道（如 `我想去|冲绳` `2.19`、`我现在在|冲绳` `1.87`、`账号需要|注销` `4.12`）：超出 `1.10` 死区部分按 `5.60` 折算，通道净差封顶 `6.5`；
 /// - 间接桥接推测通道（仅限有谓前桥接的二跳省略，如 `私立好像都要|住校`、`我看|私立好像都要住校`）：超出 `1.80` 死区部分按 `2.60` 折算，通道净差封顶 `6.5`；
 /// - 合并后任意两候选的最大搭配差值统一封顶 `L1_COLLOC_MAX_SPREAD_WITH_CONTEXT = 7.0`，避免单条噪声搭配推翻高置信上下文判断。
-pub const L1_DIRECT_COLLOC_DEADZONE_WITH_CONTEXT: f32 = 1.35;
+pub const L1_DIRECT_COLLOC_DEADZONE_WITH_CONTEXT: f32 = 1.10;
 pub const L1_DIRECT_COLLOC_WEIGHT_WITH_CONTEXT: f64 = 5.60;
 pub const L1_DIRECT_COLLOC_MAX_SPREAD_WITH_CONTEXT: f64 = 6.5;
 pub const L1_INFERRED_COLLOC_DEADZONE_WITH_CONTEXT: f32 = 1.80;
@@ -601,27 +606,29 @@ pub fn choose_with_user_priors(scores: &[f64], priors: &[f32], has_context: bool
     choose_by_exact_scores(&adjusted, has_context)
 }
 
-/// 等比例收束一组候选加分，确保任意两候选的最终差值 `max(deltas) - min(deltas) <= max_spread`。
+/// 封顶一组候选的证据差：谁都不会比证据最强的候选低超过 `max_spread`，不超限的候选之间差值原样保留。
+///
+/// 只截断落后太多的，不能整组等比例缩小：缩小时，池里只要混进一个毫无证据的句子，
+/// 真正在竞争的两句之间的差也跟着变小（`youlebanxiaoshiyong` 的池里多一句「游乐半小时用」，
+/// 「游了半小时泳」对「有了半小时用」的证据优势就从 6.3 缩到 4.0）。
 fn clamp_pairwise_spread(deltas: &mut [f64], max_spread: f64) {
     if deltas.len() < 2 || !(max_spread.is_finite() && max_spread > 0.0) {
         return;
     }
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    for &d in deltas.iter() {
-        if d < lo {
-            lo = d;
-        }
-        if d > hi {
-            hi = d;
-        }
+    let floor = deltas.iter().copied().fold(f64::NEG_INFINITY, f64::max) - max_spread;
+    for d in deltas.iter_mut() {
+        *d = d.max(floor);
     }
-    let spread = hi - lo;
-    if spread > max_spread {
-        let scale = max_spread / spread;
-        for d in deltas.iter_mut() {
-            *d *= scale;
+}
+
+/// 无上文且首选不是纠错结果时，候选按解码器代价比首选高出多少扣分，两步裁决共用（取值见 [`L1_COST_PRIOR_WEIGHT_NO_CONTEXT`]）。
+/// 三元模型补进来的整句用的是合成代价（比首选至少高 2.5），等于要求模型对词库没想到的句子多一点把握。
+fn no_context_cost_penalty(l1_costs: &[f32], i: usize) -> f64 {
+    match (l1_costs.first(), l1_costs.get(i)) {
+        (Some(&base), Some(&c)) if base.is_finite() && c.is_finite() && c > base => {
+            L1_COST_PRIOR_WEIGHT_NO_CONTEXT * f64::from(c - base)
         }
+        _ => 0.0,
     }
 }
 
@@ -668,7 +675,7 @@ fn channel_colloc_deltas(
 /// - 首选为模糊音纠错（`top_is_fuzzy == true`）时零保护，直接按有上文门槛（0 nat）放行精确候选；
 /// - 有上文且非纠错时：
 ///   - 九宫格跨读音挑战者扣除超出 `0.85` 死区的 L1 代价差 × `0.55`；
-///   - 直接语料证据超出 `1.35` 死区部分按 `5.60` 对称折算（通道最大两两差值 ≤ `6.5`）；
+///   - 直接语料证据超出 `1.10` 死区部分按 `5.60` 对称折算（通道最大两两差值 ≤ `6.5`）；
 ///   - 间接桥接推测超出 `1.80` 死区部分按 `2.60` 对称折算（通道最大两两差值 ≤ `6.5`）；
 ///   - 两通道合并后总最大两两差值 ≤ `7.0`；
 /// - 无上文且非纠错时：
@@ -849,33 +856,44 @@ pub(crate) fn choose_top_backups_with_priors_and_l1_costs(
     let adjusted: Vec<f64> = scores
         .iter()
         .enumerate()
-        .map(|(i, &s)| {
-            let mut adj = s + combined_colloc[i];
-            let c = l1_costs[i];
-            if c.is_finite() && c > base {
-                adj -= L1_COST_PRIOR_WEIGHT_NO_CONTEXT * f64::from(c - base);
-            }
-            adj
-        })
+        .map(|(i, &s)| s + combined_colloc[i] - no_context_cost_penalty(l1_costs, i))
         .collect();
     let final_scores = apply_user_priors(&adjusted);
     finish_top(&final_scores, false)
 }
 
-/// 端侧大模型 + 三元语言模型 + 句末 `"。"` 闭合的联合裁决（附录 B & 5.2）：
-/// - `joint[i] = llm_score[i] + 0.5 * eos_delta[i] + 1.0 * trigram_score_or_floor[i] + user_prior[i]`；
-/// - 保留既有规则/模型裁决结果 `cur_pick` 为默认，仅当联合冠军领先 `cur_pick` 超过 `JOINT_OVERRIDE_MARGIN`（6.0；
-///   若 `cur_pick` 拥有显式 L1 实证搭配/桥接证据优势则按比例叠加以防误伤历史语料规律）时才改判；
+/// 端侧大模型 + 三元语言模型 + 句末 `"。"` 闭合的联合裁决：
+/// - `joint[i] = llm_score[i] + 1.0 * eos_delta[i] + 0.6 * trigram_score_or_floor[i] + user_prior[i]`，
+///   无上文时和第一步一样，再按 [`no_context_cost_penalty`] 减去解码器代价差；
+/// - 默认保留第一步的裁决 `cur_pick`，仅当联合冠军领先它超过 [`JOINT_OVERRIDE_MARGIN`]
+///   （`cur_pick` 的搭配证据更多时，按 [`JOINT_EVIDENCE_MARGIN_WEIGHT`] 加高）时才改判；
 /// - 无论是否改判，近分备选整句均按 `joint[i]` 降序排列（上限 3 条），确保联合高分挑战者优先展示在前五位。
+///
+/// # 取值依据
+///
+/// 2026-12-23 换成自己量化的模型文件时一起调的。首选正确数，斜杠前后是新旧两份模型文件
+/// （候选池和引导语都用现在的；「没见过」只用来核对，没有参与挑选）：
+///
+/// | 门槛 / 句末 / 三元 / 代价先验 / 证据 | 调参 5,600 句 | 修过 1,927 句 | `data/eval` 1,637 句 | 没见过 3,668 句 |
+/// |---|---|---|---|---|
+/// | 6.0 / 0.5 / 1.0 / 不扣 / 1.2（原来） | 4,215 / 4,194 | 1,835 / 1,834 | 1,599 / 1,599 | 2,836 / 2,831 |
+/// | **2.0 / 1.0 / 0.6 / 0.70 / 2.7** | 4,314 / 4,304 | 1,840 / 1,837 | 1,602 / 1,602 | 2,859 / 2,867 |
+/// | 门槛 3.0，其余不变 | 4,272 / 4,257 | 1,838 / 1,838 | 1,601 / 1,604 | 2,856 / 2,846 |
+/// | 不扣代价先验，其余不变 | 4,350 / 4,341 | 1,833 / 1,830 | 1,594 / 1,595 | 2,867 / 2,877 |
+///
+/// 单项在这附近小幅变动，结果几乎不变；原来的门槛 6.0 才是明显偏高，模型看得出来的错也改不过来。
+/// 证据的斜率不能小：降到 1.2 时「冲绳攻略」「公立需要住校」这类有语料依据的句子会被模型翻掉。
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_joint_trigram_eos_decision(
     scores: &[f64],
     eos_deltas: Option<&[f64]>,
     trigram_scores: &[Option<f32>],
     priors: &[f32],
+    l1_costs: &[f32],
     l1_colloc_bonuses: &[f32],
     l1_inferred_colloc_bonuses: &[f32],
     l1_reading_penalties: &[f32],
+    cost_prior: bool,
     cur_pick: usize,
     cur_backups: Vec<usize>,
 ) -> (usize, Vec<usize>) {
@@ -917,7 +935,8 @@ pub(crate) fn apply_joint_trigram_eos_decision(
             - read_pen_i
             + JOINT_EOS_WEIGHT * eos_i
             + JOINT_TRIGRAM_WEIGHT * f64::from(tri)
-            + prior_i;
+            + prior_i
+            - if cost_prior { no_context_cost_penalty(l1_costs, i) } else { 0.0 };
     }
 
     let mut best_joint = cur_pick;
@@ -933,10 +952,10 @@ pub(crate) fn apply_joint_trigram_eos_decision(
             .copied()
             .unwrap_or(0.0)
             .max(0.0);
-        f64::from((d + inf).min(5.0))
+        f64::from((d + inf).min(JOINT_EVIDENCE_CAP))
     };
     let cur_ev_adv = (ev_of(cur_pick) - ev_of(best_joint)).max(0.0);
-    let effective_margin = JOINT_OVERRIDE_MARGIN + cur_ev_adv * 1.2;
+    let effective_margin = JOINT_OVERRIDE_MARGIN + cur_ev_adv * JOINT_EVIDENCE_MARGIN_WEIGHT;
 
     let final_pick = if joint[best_joint].is_finite()
         && (!joint[cur_pick].is_finite() || (joint[best_joint] - joint[cur_pick]) > effective_margin)
@@ -1576,7 +1595,7 @@ impl InProcessShared {
                     });
                 let has_context = !trimmed_ctx.is_empty() && !bare_question_opener;
                 // 基线裁决 `cur_pick` 仅在原有候选池内比较（屏蔽三元新补充的 `[三元备选]`），
-                // 防止合成 `l1_cost` 在原有 0/2.3 nat 规则下提前劫持首选；随后再通过联合打分门槛 `> 6.0` 统一裁决。
+                // 防止合成 `l1_cost` 在原有 0/2.3 nat 规则下提前劫持首选；随后再通过联合打分门槛 [`JOINT_OVERRIDE_MARGIN`] 统一裁决。
                 let has_supplements = job.is_trigram_supplement.len() == scores.len()
                     && job.is_trigram_supplement.iter().any(|&b| b);
                 let cur_scores: Cow<'_, [f64]> = if has_supplements {
@@ -1613,9 +1632,11 @@ impl InProcessShared {
                         eos_deltas.as_deref(),
                         &job.trigram_scores,
                         &job.priors,
+                        &job.l1_costs,
                         &job.l1_colloc_bonuses,
                         &job.l1_inferred_colloc_bonuses,
                         &job.l1_reading_penalties,
+                        !has_context && !job.top_is_fuzzy,
                         cur_pick,
                         cur_backup_idxs,
                     )
@@ -2524,12 +2545,11 @@ mod tests {
             choose_with_priors_and_l1_costs(&[-12.56, -10.36], &[0.0, 0.0], &[10.0, 13.2], &[0.0, 0.0], &[0.0, 0.0], &[0.0, 5.73], &[false, false], true, false),
             0
         );
-        // 三候选一正一负时（如 +5 与 -5 原始跨度 10 > 6.5），`clamp_pairwise_spread` 确保任意两候选差值严格 <= max_spread
+        // 三候选一正一负时（原始跨度 12 > 6.5），`clamp_pairwise_spread` 确保任意两候选差值严格 <= max_spread，
+        // 而且只动落后太多的那一个
         let mut d = vec![0.0, 6.0, -6.0];
         clamp_pairwise_spread(&mut d, 6.5);
-        let spread = d.iter().copied().fold(f64::NEG_INFINITY, f64::max)
-            - d.iter().copied().fold(f64::INFINITY, f64::min);
-        assert!((spread - 6.5).abs() < 1e-9, "spread must clamp to 6.5, got {spread}");
+        assert_eq!(d, [0.0, 6.0, -0.5]);
         // 有上文且九宫格跨读音（diff_reading_from_top[1] == true）：
         // 1) L1 差值在死区 0.85 以内（如 `出发早了` vs `出发晚了`）：零惩罚，完全交由语境似然裁决
         assert_eq!(
@@ -2548,37 +2568,51 @@ mod tests {
         );
     }
 
+    /// 池里多一个毫无证据的句子，不能改变真正在竞争的两句之间的证据差
+    #[test]
+    fn capping_evidence_keeps_the_gap_between_contenders() {
+        let mut two = vec![0.0, -6.3];
+        clamp_pairwise_spread(&mut two, 7.0);
+        assert_eq!(two, [0.0, -6.3]);
+        let mut three = vec![0.0, -6.3, -11.0];
+        clamp_pairwise_spread(&mut three, 7.0);
+        assert_eq!(three, [0.0, -6.3, -7.0]);
+    }
+
     #[test]
     fn joint_trigram_eos_overrides_only_above_margin_and_ranks_backups() {
-        // 1) 联合分差 4.5 <= 6.0：保持既有 cur_pick=0 不变，但把联合分最高的候选 1 排作第 1 备选
-        let (pick, backups) = apply_joint_trigram_eos_decision(
-            &[-20.0, -17.5, -22.0],
-            Some(&[-4.0, -2.0, -3.0]),
-            &[Some(-8.0), Some(-7.0), Some(-9.5)],
-            &[0.0, 0.0, 0.0],
-            &[0.0, 0.0, 0.0],
-            &[0.0, 0.0, 0.0],
-            &[0.0, 0.0, 0.0],
-            0,
-            vec![2],
-        );
+        let eos = [-4.0, -3.0, -3.0];
+        let trigram = [Some(-8.0), Some(-7.5), None];
+        let decide = |scores: &[f64], l1_costs: &[f32], direct: &[f32], cost_prior: bool| {
+            apply_joint_trigram_eos_decision(
+                scores,
+                Some(&eos),
+                &trigram,
+                &[0.0; 3],
+                l1_costs,
+                direct,
+                &[0.0; 3],
+                &[0.0; 3],
+                cost_prior,
+                0,
+                vec![2],
+            )
+        };
+        // 1) 联合分差 1.8 <= 2.0：保持既有 cur_pick=0 不变，但把联合分最高的候选 1 排作第 1 备选
+        let (pick, backups) = decide(&[-20.0, -19.5, -22.0], &[10.0; 3], &[0.0; 3], true);
         assert_eq!(pick, 0);
         assert_eq!(backups.first().copied(), Some(1));
 
-        // 2) 联合分差 7.5 > 6.0：改判为候选 1，原首选 0 排作第 1 备选
-        let (pick2, backups2) = apply_joint_trigram_eos_decision(
-            &[-24.0, -18.5, -26.0],
-            Some(&[-5.0, -3.0, -4.0]),
-            &[Some(-9.0), Some(-8.0), None],
-            &[0.0, 0.0, 0.0],
-            &[0.0, 0.0, 0.0],
-            &[0.0, 0.0, 0.0],
-            &[0.0, 0.0, 0.0],
-            0,
-            vec![1],
-        );
-        assert_eq!(pick2, 1);
-        assert_eq!(backups2.first().copied(), Some(0));
+        // 2) 联合分差 2.3 > 2.0：改判为候选 1，原首选 0 排作第 1 备选
+        let close = [-20.0, -19.0, -22.0];
+        let (pick, backups) = decide(&close, &[10.0; 3], &[0.0; 3], true);
+        assert_eq!(pick, 1);
+        assert_eq!(backups.first().copied(), Some(0));
+        // 原首选多 1 分搭配证据，门槛升到 4.7：不改判
+        assert_eq!(decide(&close, &[10.0; 3], &[1.0, 0.0, 0.0], true).0, 0);
+        // 候选 1 的解码器代价高 1.0：无上文时先扣 0.70，分差剩 1.6，不改判；有上文时不看代价
+        assert_eq!(decide(&close, &[10.0, 11.0, 12.0], &[0.0; 3], true).0, 0);
+        assert_eq!(decide(&close, &[10.0, 11.0, 12.0], &[0.0; 3], false).0, 1);
 
         // 3) 缺失 eos_deltas 时原样保留既有裁决
         let (pick3, backups3) = apply_joint_trigram_eos_decision(
@@ -2589,6 +2623,8 @@ mod tests {
             &[0.0, 0.0],
             &[0.0, 0.0],
             &[0.0, 0.0],
+            &[0.0, 0.0],
+            true,
             0,
             vec![1],
         );

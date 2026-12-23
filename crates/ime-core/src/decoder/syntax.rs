@@ -7,6 +7,12 @@ use crate::lattice::{BilingualLattice, EdgeKind, LatticeEdge};
 use ime_lexicon::CompiledLexicon;
 use std::rc::Rc;
 
+/// 「并 / 先 / 刚 / 已… + 动作动词」（如「先+编译」）计入直接搭配证据的分值。
+/// 有上文时，超出死区（`ime-ai` 的 `L1_DIRECT_COLLOC_DEADZONE_WITH_CONTEXT` = 1.10）的 0.60 折算成 3.36 nat：
+/// 挡得住模型的词频偏好（「那我们｜还是先编译」落后「变异」1.5～2.5 nat），也让得过明确的上文
+/// （「病毒｜还是先变异」领先 4.5 nat）。两个常量要一起调
+const PREVERB_ACTION_EVIDENCE: f32 = 1.70;
+
 /// 计算相邻两词块（`prev_word` -> `edge`）的构词法与量词-名词搭配奖励，供整句 Beam Search 与逐段分步选词共同复用
 pub(crate) fn word_pair_collocation_bonus(prev_word: &str, edge: &LatticeEdge) -> f32 {
     if prev_word.is_empty() {
@@ -1226,7 +1232,9 @@ pub(super) fn grammar_transition_bonus<'a>(
 
     // 0c. 词库驱动的汉语中心语素话题前置 O-V 校验（如「贷款+还了」←词库「还款/还贷」、「尾款+交了」←「交款」、
     //     「余款+结了」←「结款」、「快递费+付了」←「付费」、「账单+付了」←「付账」、「车票+退了」←「退票」）：
-    //     不硬编码名词或动词表，直接查 `lexicon` 中 `V + 前词中心语素` 是否为真实高频双字动宾词（`cost < 13.0`）。
+    //     不硬编码名词或动词表，直接查 `lexicon` 中 `V + 前词中心语素` 是否为真实高频双字动宾词。
+    //     只看拼起来是不是一个词还不够：「好深+出了」会撞上「出好」、「耗神+出了」会撞上「出神」，都不是动宾。
+    //     所以那个语素还得能作宾语（[`is_separable_vo_object_char`]），或者语料里真有「动词 + 前词」这个搭配（如「交+房租」「还+房贷」）。
     if !has_common_exact_whole_word && !edge.is_fuzzy && !w.is_ascii() {
         let v_stem: Option<(char, &str)> = if edge.kind == EdgeKind::ChineseWord
             && edge.syllable_count == 2
@@ -1278,14 +1286,18 @@ pub(super) fn grammar_transition_bonus<'a>(
                     {
                         continue;
                     }
-                    let limit = if is_tail { 13.6 } else { 12.6 };
+                    let limit = if is_tail { 13.8 } else { 12.6 };
                     let vo_key = format!("{v_syl}'{o_syl}");
                     let vo_text = format!("{v_char}{o_char}");
                     for id in lexicon.syllable_trie().exact_lookup(&vo_key) {
                         let entry = lexicon.entry(id);
                         if entry.text() == vo_text {
                             let c = entry.cost();
-                            if c < limit && c < best_vo_cost {
+                            let takes_object = || {
+                                is_separable_vo_object_char(o_char)
+                                    || lexicon.bigram_bonus(v_char.encode_utf8(&mut [0u8; 4]), &prev_e.text) > 0.0
+                            };
+                            if c < limit && c < best_vo_cost && takes_object() {
                                 best_vo_cost = c;
                             }
                             break;
@@ -1381,7 +1393,7 @@ pub(super) fn grammar_transition_bonus<'a>(
                             bonus += target - already;
                         }
                         // 词库统计实证的动作动词搭配（如「并+编译/修复/整理」）汇入直接证据通道，扣除已有直接二元分防重复计分。
-                        direct_evidence += (1.95 - direct_lex_bg.max(0.0)).max(0.0);
+                        direct_evidence += (PREVERB_ACTION_EVIDENCE - direct_lex_bg.max(0.0)).max(0.0);
                     } else if is_aspectual_preverb_adverb(&prev_e.text)
                         && (is_attested_action_verb(lexicon, w) || direct_lex_bg >= 0.85)
                     {
@@ -1392,9 +1404,9 @@ pub(super) fn grammar_transition_bonus<'a>(
                         }
                         // 仅对词库统计实证的动作动词（如「先+编译」「已+修复」「刚+打包」）汇入直接证据通道，
                         // 在中性上文下防止 0.5B 模型仅凭微小词频噪声翻成非动作词（如「还是先变异」），
-                        // 同时保持强语境可覆盖（如「病毒|还是先变异」+8.75 nat 仍稳胜）。
+                        // 同时保持强语境可覆盖（如「病毒|还是先变异」）。
                         if is_attested_action_verb(lexicon, w) {
-                            direct_evidence += (1.95 - direct_lex_bg.max(0.0)).max(0.0);
+                            direct_evidence += (PREVERB_ACTION_EVIDENCE - direct_lex_bg.max(0.0)).max(0.0);
                         }
                     }
                 }

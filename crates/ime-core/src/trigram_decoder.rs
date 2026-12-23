@@ -8,7 +8,7 @@
 //! - 同时服务于全拼与九宫格（T9），输出：
 //!   1. 首帧补救候选（规则首选仍为默认，仅当三元首选领先规则首选 `>= 2.0` 时才替换）；
 //!   2. 候选池补充（取去重后的三元前 4 整句并入大模型打分池，提升前排整句召回率）；
-//!   3. 各候选的 `trigram_score`（供 `ime-ai` 与端侧大模型做 `llm + 0.5*eos + 1.0*tri` 联合打分）。
+//!   3. 各候选的 `trigram_score`（供 `ime-ai` 与端侧大模型做联合打分，权重见 `apply_joint_trigram_eos_decision`）。
 
 use crate::decoder::{
     active_line_before_cursor, reading_emission_penalty, split_edge_into_syllables, Candidate,

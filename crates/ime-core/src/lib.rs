@@ -2933,6 +2933,28 @@ mod tests {
         }
     }
 
+    /// 宾语提前（「尾款+结了」←「结款」）只认真正的动宾：拼起来碰巧是个词（「出好」「出神」）不算搭配证据，
+    /// 否则「好深出了钱」「耗神出了钱」会比「豪绅出了钱」多出一截证据，模型也翻不回来
+    #[test]
+    fn test_fronted_object_evidence_needs_a_real_object() {
+        let engine = build_test_engine();
+        let evidence = |py: &str, text: &str| {
+            let out = engine.decode(py, AppScene::Chat, "");
+            let found = out.candidates.iter().find(|c| c.text == text);
+            found.unwrap_or_else(|| panic!("{py} 的候选里没有「{text}」")).l1_colloc_bonus
+        };
+        for (py, text) in [("weikuanjieleba", "尾款结了吧"), ("yukuanjieleba", "余款结了吧"), ("fangzujiaole", "房租交了")] {
+            let got = evidence(py, text);
+            assert!(got >= 1.6, "「{text}」应有动宾搭配证据，实际 {got}");
+        }
+        let py = "haoshenchuleqian";
+        let base = evidence(py, "豪绅出了钱");
+        for text in ["好深出了钱", "耗神出了钱"] {
+            let got = evidence(py, text);
+            assert!((got - base).abs() < 0.01, "「{text}」的搭配证据 {got} 不该比「豪绅出了钱」的 {base} 多");
+        }
+    }
+
     /// 打印常用输入的前 6 个候选（回归抽查用）：`cargo test -p ime-core dump_top_candidates -- --ignored --nocapture`
     #[test]
     #[ignore]
