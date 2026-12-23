@@ -923,7 +923,7 @@ final class AIWiringTests: XCTestCase {
         let engine = RecordingEngine()
         var settings = IMESettings()
         settings.aiMode = .local
-        settings.localModelID = "qwen2.5-0.5b-q4km"
+        settings.localModelID = "qwen2.5-0.5b-2026.12.23"
 
         // 模拟冷启动顺序：先 apply(deferColdLocalLoad: true)，再 attach(engine)
         ai.apply(settings, deferColdLocalLoad: true)
@@ -951,6 +951,11 @@ final class AIWiringTests: XCTestCase {
         for model in ModelCatalog.all {
             XCTAssertGreaterThanOrEqual(model.minimumAvailableMiB, 95)
             XCTAssertGreaterThanOrEqual(model.minimumAvailableMiB, model.residentMiB + 25)
+            // 这一版和旧版文件都按这个模型的门槛算
+            for name in [model.fileName] + model.earlierFiles.map(\.fileName) {
+                XCTAssertEqual(LocalModelLoader.minimumAvailableBytes(for: URL(fileURLWithPath: "/tmp/\(name)")),
+                               UInt64(model.minimumAvailableMiB) << 20)
+            }
         }
     }
 

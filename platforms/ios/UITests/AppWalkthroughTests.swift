@@ -4,6 +4,7 @@ import XCTest
 /// 截图写到 SCREENSHOT_DIR（xcodebuild 用 TEST_RUNNER_SCREENSHOT_DIR 传入）下的 app/ 目录。
 final class AppWalkthroughTests: XCTestCase {
     private var app: XCUIApplication!
+    private let qwen25 = "qwen2.5-0.5b-2026.12.23"
 
     override func setUp() {
         super.setUp()
@@ -65,7 +66,7 @@ final class AppWalkthroughTests: XCTestCase {
 
     /// 把两个模型清回「未下载」，让每条测试从同样的状态开始
     private func cleanModels() {
-        for id in ["qwen2.5-0.5b-q4km", "qwen3-0.6b-q4km"] {
+        for id in [qwen25, "qwen3-0.6b-q4km"] {
             for action in ["delete", "cancel"] {
                 let b = button("\(action)-\(id)")
                 if b.exists, b.isHittable {
@@ -142,7 +143,7 @@ final class AppWalkthroughTests: XCTestCase {
         tab("AI 选词")
         tapMode("local")
         cleanModels()
-        let id = "qwen2.5-0.5b-q4km"
+        let id = qwen25
         scrollTo(button("download-\(id)"))
         button("download-\(id)").tap()
         XCTAssertTrue(button("pause-\(id)").waitForExistence(timeout: 5))
@@ -156,6 +157,45 @@ final class AppWalkthroughTests: XCTestCase {
         button("delete-\(id)").tap()
         app.buttons["删除"].firstMatch.tap()
         XCTAssertTrue(button("download-\(id)").waitForExistence(timeout: 5))
+    }
+
+    /// 以前下载过旧版的用户：旧版一直能用，更新可做可不做，下完换成新版
+    func testUpdateKeepsTheEarlierModelUntilDone() {
+        launch(["SIM_DOWNLOAD_SECONDS": "5"])
+        tab("AI 选词")
+        tapMode("local")
+        cleanModels()
+        app.terminate()
+
+        launch(["SIM_DOWNLOAD_SECONDS": "5", "SIM_EARLIER_MODEL": "1"])
+        tab("AI 选词")
+        let update = button("download-\(qwen25)")
+        scrollTo(update)
+        XCTAssertEqual(update.label, "更新")
+        XCTAssertTrue(button("delete-\(qwen25)").exists)
+        let use = button("use-\(qwen25)")
+        XCTAssertTrue(use.exists, "旧版应当能用")
+        if use.isEnabled { use.tap() }
+        shot("18-update-available")
+        tab("首页")
+        XCTAssertTrue(app.staticTexts["当前：本地模型（已就绪，有新版）"].waitForExistence(timeout: 5))
+        shot("19-update-home")
+        tab("AI 选词")
+        scrollTo(update)
+        update.tap()
+        XCTAssertTrue(button("pause-\(qwen25)").waitForExistence(timeout: 5))
+        XCTAssertEqual(use.label, "使用中", "更新期间旧版照常使用")
+        shot("20-updating")
+        XCTAssertTrue(app.staticTexts["已下载"].waitForExistence(timeout: 20), "更新没有完成")
+        XCTAssertEqual(use.label, "使用中")
+        shot("21-updated")
+        app.terminate()
+
+        launch()
+        tab("首页")
+        XCTAssertTrue(app.staticTexts["当前：本地模型（已就绪）"].waitForExistence(timeout: 5))
+        tab("AI 选词")
+        cleanModels()
     }
 
     func testFailureThenAbandon() {
@@ -191,7 +231,7 @@ final class AppWalkthroughTests: XCTestCase {
         tab("AI 选词")
         tapMode("local")
         cleanModels()
-        let id = "qwen2.5-0.5b-q4km"
+        let id = qwen25
         scrollTo(button("download-\(id)"))
         shot("15-cellular-banner")
         button("download-\(id)").tap()
@@ -209,7 +249,7 @@ final class AppWalkthroughTests: XCTestCase {
         tab("AI 选词")
         tapMode("local")
         cleanModels()
-        let id = "qwen2.5-0.5b-q4km"
+        let id = qwen25
         scrollTo(button("download-\(id)"))
         button("download-\(id)").tap()
         XCTAssertTrue(app.alerts["存储空间不够"].waitForExistence(timeout: 5))

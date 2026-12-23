@@ -30,6 +30,8 @@ typealias VoiceASRDownloadManager = DownloadManager<VoiceASRModel>
 @MainActor
 final class DownloadManager<Item: DownloadableFile>: ObservableObject {
     @Published private(set) var states: [String: ModelDownloadState] = [:]
+    /// 这一版没装好、但以前下载的旧版还能用的模型
+    @Published private(set) var updatableIDs: Set<String> = []
 
     /// 某个模型下完并通过校验
     var onCompleted: ((Item) -> Void)?
@@ -101,8 +103,14 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
         states[model.id] ?? .notDownloaded
     }
 
+    /// 有能用的文件：这一版已经装好，或者以前下载的旧版还在
+    func isUsable(_ model: Item) -> Bool {
+        state(of: model) == .downloaded || updatableIDs.contains(model.id)
+    }
+
+    /// 有能用的文件的模型
     var downloadedIDs: [String] {
-        catalog.filter { state(of: $0) == .downloaded }.map(\.id)
+        catalog.filter(isUsable).map(\.id)
     }
 
     /// 点「下载」或「继续」之前先问一下：空间够不够、是不是蜂窝网络
@@ -183,30 +191,34 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
         if state(of: model) != .downloaded { states[model.id] = nil }
     }
 
-    /// 删除已下载的模型（以及一切没下完的东西）
+    /// 删除已下载的模型（旧版，以及一切没下完的东西）
     func delete(_ model: Item) {
-        let wasDownloaded = state(of: model) == .downloaded
+        let wasUsable = isUsable(model)
         cancel(model)
         if let directory = modelsDirectory {
             try? fileManager.removeItem(at: directory.appendingPathComponent(model.fileName))
             try? fileManager.removeItem(at: directory.appendingPathComponent(model.fileName + ".part"))
+            model.removeEarlierFiles(in: directory)
         }
         states[model.id] = nil
-        if wasDownloaded { onRemoved?(model) }
+        updatableIDs.remove(model.id)
+        if wasUsable { onRemoved?(model) }
     }
 
     /// 回到前台时重新对一遍磁盘：别处删了文件，状态要跟着变
     func refresh() {
         for model in catalog {
+            let wasUsable = isUsable(model)
             switch state(of: model) {
             case .downloaded where !fileIsComplete(model):
                 states[model.id] = nil
-                onRemoved?(model)
             case .notDownloaded where fileIsComplete(model):
                 states[model.id] = .downloaded
             default:
                 break
             }
+            checkEarlierFile(model)
+            if wasUsable, !isUsable(model) { onRemoved?(model) }
         }
     }
 
@@ -219,7 +231,11 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
             states[id] = .downloading(received: received, total: total > 0 ? total : model.bytes)
 
         case .active(let id, let received, let total):
-            guard let model = model(id) else { return }
+            guard let model = model(id) else {
+                // App 升级后换了文件，上一版还在后台下的没用了，别再费流量
+                transport.cancel(id: id)
+                return
+            }
             switch state(of: model) {
             case .notDownloaded, .failed, .paused:
                 // App 重新打开时发现任务还在后台跑
@@ -372,12 +388,14 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
             states[model.id] = .failed(.storage(error.localizedDescription))
             return
         }
-        states[model.id] = .downloaded
-        onCompleted?(model)
+        finishInstall(model)
     }
 
-
-
+    private func finishInstall(_ model: Item) {
+        states[model.id] = .downloaded
+        checkEarlierFile(model)
+        onCompleted?(model)
+    }
 
     /// 核对通过的文件挪进 Models 目录：先用 .part 名字，改名成正式文件名才算数
     private func install(_ model: Item, staged: URL, in directory: URL) {
@@ -395,8 +413,7 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
             states[model.id] = .failed(.storage(error.localizedDescription))
             return
         }
-        states[model.id] = .downloaded
-        onCompleted?(model)
+        finishInstall(model)
     }
 
     // MARK: - 磁盘
@@ -417,6 +434,16 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
         let url = directory.appendingPathComponent(model.fileName)
         guard let size = try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize else { return false }
         return Int64(size) == model.installedBytes
+    }
+
+    /// 这一版装好了就删掉旧版的文件，没装好就记下旧版还能不能用
+    private func checkEarlierFile(_ model: Item) {
+        guard let directory = modelsDirectory else { return }
+        if state(of: model) == .downloaded { model.removeEarlierFiles(in: directory) }
+        let updatable = model.hasEarlierFile(in: directory)
+        if updatable != updatableIDs.contains(model.id) {
+            if updatable { updatableIDs.insert(model.id) } else { updatableIDs.remove(model.id) }
+        }
     }
 
     /// 建 Models 目录，并排除在 iCloud / 电脑备份之外（模型能重新下载，不值得占备份空间）
@@ -467,6 +494,7 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
             } else if let data = readResumeFile(model.id) {
                 states[model.id] = .paused(received: ResumeInfo.bytesReceived(in: data) ?? 0, total: model.bytes)
             }
+            checkEarlierFile(model)
         }
     }
 

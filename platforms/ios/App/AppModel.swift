@@ -198,9 +198,19 @@ final class AppModel: ObservableObject {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("SimulatedDownloads", isDirectory: true)
         let staging = root.appendingPathComponent("Staging", isDirectory: true)
+        let models = root.appendingPathComponent("Models", isDirectory: true)
+        // SIM_EARLIER_MODEL=1：先放好旧版文件，用来走一遍更新
+        if ProcessInfo.processInfo.environment["SIM_EARLIER_MODEL"] == "1" {
+            try? FileManager.default.createDirectory(at: models, withIntermediateDirectories: true)
+            for file in ModelCatalog.all.flatMap(\.earlierFiles) {
+                let url = models.appendingPathComponent(file.fileName)
+                FileManager.default.createFile(atPath: url.path, contents: nil)
+                try? FileHandle(forWritingTo: url).truncate(atOffset: UInt64(file.bytes))
+            }
+        }
         return ModelDownloadManager(catalog: ModelCatalog.all,
                                     transport: SimulatedTransport(stagingDirectory: staging),
-                                    directory: root.appendingPathComponent("Models", isDirectory: true),
+                                    directory: models,
                                     stagingDirectory: staging,
                                     network: network, freeSpace: freeSpace,
                                     verifiesChecksums: false)

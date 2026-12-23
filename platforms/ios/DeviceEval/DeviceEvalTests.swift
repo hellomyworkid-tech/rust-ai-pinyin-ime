@@ -13,7 +13,7 @@ import XCTest
 /// 模型从哪来（App Group 里已经有的直接用）：
 /// - 真机：先用 devicectl 把 GGUF 拷进 App 容器的 Library/Caches/ImportedModels/（见 README），
 ///   评测开始时核对大小和 SHA-256，再挪进 App Group 的模型目录（键盘也就能用了）；
-/// - 也可以设 DEVICE_EVAL_DOWNLOAD=1，从 ModelCatalog 的地址下载（每个 400–500MB）；
+/// - 也可以设 DEVICE_EVAL_DOWNLOAD=1，从 ModelCatalog 的地址下载（每个约 400MB）；
 /// - 模拟器：DEVICE_EVAL_MODEL=<路径[:路径…]> 直接把 Mac 上的 GGUF 拷进 App Group。
 ///
 /// 可选的环境变量（交给 xcodebuild 时加 TEST_RUNNER_ 前缀）：
@@ -21,7 +21,7 @@ import XCTest
 /// - DEVICE_EVAL_ROUNDS=<n>：会话模拟的轮数（默认 3）
 /// - DEVICE_EVAL_POLICIES=<逗号分隔>：testD 量哪几种 chooser_memory（默认 blocked,contested,always,taught；
 ///   Apple 模型每次要 0.4 秒多，四种一起跑接近一个测试的 60 分钟上限，可以分几次跑）
-/// - DEVICE_EVAL_SESSION_MODEL=<ModelCatalog 的 id>：本地模型会话模拟用哪个模型（默认 qwen2.5-0.5b-q4km）
+/// - DEVICE_EVAL_SESSION_MODEL=<ModelCatalog 的 id>：本地模型会话模拟用哪个模型（默认 Qwen2.5）
 ///
 /// 结果打印在测试日志里，同时写进 App 容器的 Library/Caches/DeviceEval/*.json（作为测试附件也会保留）。
 /// testF、testG 是评测本身的自检（用假模型或拼出来的结果），不需要下载模型，模拟器上也能跑。
@@ -67,9 +67,9 @@ final class DeviceEvalTests: XCTestCase {
         let files = FileManager.default
         let imported = files.urls(for: .cachesDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("ImportedModels", isDirectory: true)
-        for model in ModelCatalog.all where !model.isDownloaded {
+        for model in ModelCatalog.all where !model.isUpToDate {
             let source = imported.appendingPathComponent(model.fileName)
-            guard files.fileExists(atPath: source.path), let destination = model.localURL else { continue }
+            guard files.fileExists(atPath: source.path), let destination = model.installURL else { continue }
             let size = (try? source.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? -1
             let start = CFAbsoluteTimeGetCurrent()
             let hash = sha256Hex(of: source)
@@ -85,14 +85,14 @@ final class DeviceEvalTests: XCTestCase {
         for path in (environment["DEVICE_EVAL_MODEL"] ?? "").split(separator: ":").map(String.init) where !path.isEmpty {
             let source = URL(fileURLWithPath: path)
             guard let model = ModelCatalog.all.first(where: { $0.fileName == source.lastPathComponent }),
-                  !model.isDownloaded, let destination = model.localURL else { continue }
+                  !model.isUpToDate, let destination = model.installURL else { continue }
             try files.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
             try? files.removeItem(at: destination)
             try files.copyItem(at: source, to: destination)
         }
         if environment["DEVICE_EVAL_DOWNLOAD"] == "1" {
-            for model in ModelCatalog.all where !model.isDownloaded {
-                guard let destination = model.localURL else { continue }
+            for model in ModelCatalog.all where !model.isUpToDate {
+                guard let destination = model.installURL else { continue }
                 print("下载 \(model.title)（\(model.bytes) 字节）…")
                 let start = CFAbsoluteTimeGetCurrent()
                 let (temporary, response) = try await URLSession.shared.download(from: model.downloadURL)
@@ -379,8 +379,8 @@ final class DeviceEvalTests: XCTestCase {
         guard RustEngine.supportsLocalModel else { throw XCTSkip("这个构建不含本地模型") }
         let models = try await prepareModels()
         // DEVICE_EVAL_SESSION_MODEL 选模型（ModelCatalog 的 id），默认 Qwen2.5
-        let wanted = environment["DEVICE_EVAL_SESSION_MODEL"] ?? "qwen2.5-0.5b-q4km"
-        guard let model = models.first(where: { $0.id == wanted }) ?? models.first else {
+        let wanted = ModelCatalog.find(environment["DEVICE_EVAL_SESSION_MODEL"]) ?? ModelCatalog.all[0]
+        guard let model = models.first(where: { $0.id == wanted.id }) ?? models.first else {
             throw XCTSkip("App Group 里没有下载好的模型")
         }
         let a = try EvalCases.load("alternating_cases")
@@ -916,7 +916,7 @@ final class DeviceEvalTests: XCTestCase {
 
         // Route 3: Local Qwen2.5-0.5B
         let models = try await prepareModels()
-        if let q25 = models.first(where: { $0.id == "qwen2.5-0.5b-q4km" }) ?? models.first {
+        if let q25 = models.first(where: { $0.id == ModelCatalog.all[0].id }) ?? models.first {
             let eng = try RustEngine(lexiconURL: lexURL, userDictionaryURL: nil)
             let beforeMB = Self.currentFootprintAndPeakMB().curMB
             let (ai, loadMs) = try await attachLocalModel(q25, to: eng)

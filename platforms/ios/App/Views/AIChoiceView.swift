@@ -69,7 +69,7 @@ struct AIChoiceView: View {
         switch mode {
         case .off: return "只按规则选词，不使用任何模型。"
         case .apple: return "用系统自带的 Apple 智能模型。不用下载，几乎不占键盘内存；需要支持 Apple 智能的设备。实测选词不如本地模型准，每次约等半秒。"
-        case .local: return "下载一个开源小模型，在键盘里运行。要下载约 400–500 MB，键盘运行时多占 50–80 MB 内存；实测选词更准，多数在 1 秒内出结果。"
+        case .local: return "下载一个开源小模型，在键盘里运行。要下载约 400 MB，键盘运行时多占 50–80 MB 内存；实测选词更准，多数在 1 秒内出结果。"
         }
     }
 }
@@ -174,6 +174,8 @@ private struct ModelRow: View {
 
     private var state: ModelDownloadState { downloads.state(of: model) }
     private var selected: Bool { settings.settings.localModelID == model.id }
+    /// 旧版还能用，正在换新版（或可以换）
+    private var isUpdate: Bool { downloads.updatableIDs.contains(model.id) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -216,7 +218,7 @@ private struct ModelRow: View {
                 Text(model.note).font(.footnote).foregroundStyle(.secondary)
             }
             Spacer()
-            if state == .downloaded {
+            if downloads.isUsable(model) {
                 Button {
                     settings.update { $0.localModelID = model.id }
                 } label: {
@@ -233,11 +235,20 @@ private struct ModelRow: View {
     @ViewBuilder
     private var statusView: some View {
         switch state {
+        case .notDownloaded where isUpdate:
+            Text("有新版：文件更小，选词更快。更新完成前继续使用旧版。")
+                .font(.subheadline)
+            HStack {
+                button("更新", systemImage: "arrow.down.circle", id: "download") { begin() }
+                Spacer()
+                button("删除", systemImage: "trash", role: .destructive, id: "delete") { prompt = .delete }
+            }
+
         case .notDownloaded:
             button("下载", systemImage: "arrow.down.circle", id: "download") { begin() }
 
         case .downloading(let received, let total):
-            progress(received: received, total: total, caption: nil)
+            progress(received: received, total: total, caption: isUpdate ? "正在更新" : nil)
             HStack(spacing: 16) {
                 button("暂停", systemImage: "pause.circle", id: "pause") { downloads.pause(model) }
                 button("取消", systemImage: "xmark.circle", role: .destructive, id: "cancel") { downloads.cancel(model) }

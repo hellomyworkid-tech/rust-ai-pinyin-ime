@@ -246,10 +246,16 @@ private struct AIRouteSection: View {
         return downloads.downloadedIDs.contains(id)
     }
 
+    private var selectedLocalHasUpdate: Bool {
+        guard let id = settings.settings.localModelID else { return false }
+        return downloads.updatableIDs.contains(id)
+    }
+
     private var currentRouteLabel: String {
         switch settings.settings.aiMode {
         case .local:
-            return selectedLocalReady ? "本地模型（已就绪）" : "本地模型（待下载）"
+            guard selectedLocalReady else { return "本地模型（待下载）" }
+            return selectedLocalHasUpdate ? "本地模型（已就绪，有新版）" : "本地模型（已就绪）"
         case .apple:
             return apple.status.isAvailable ? "Apple 端侧模型（可用）" : "Apple 端侧模型（当前设备不可用）"
         case .off:
@@ -274,7 +280,7 @@ private struct AIRouteSection: View {
 
             routeOption(
                 title: "本地模型（推荐 · 选词最准）",
-                detail: "需下载约 400–500 MB，键盘运行约占 50–80 MB 内存；同机实测选词明显更准，多数在 1 秒内出结果。",
+                detail: "需下载约 400 MB，键盘运行约占 50–80 MB 内存；同机实测选词明显更准，多数在 1 秒内出结果。",
                 selected: settings.settings.aiMode == .local,
                 accessibilityID: "homeSelectLocalAI"
             ) {

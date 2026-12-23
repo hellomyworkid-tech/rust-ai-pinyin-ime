@@ -17,7 +17,7 @@ final class SettingsStoreTests: XCTestCase {
     func testRoundTripThroughTemporaryDirectory() throws {
         var settings = IMESettings()
         settings.aiMode = .local
-        settings.localModelID = "qwen2.5-0.5b-q4km"
+        settings.localModelID = "qwen2.5-0.5b-2026.12.23"
         settings.fuzzy.zZh = false
         settings.fuzzy.nL = true
         settings.fuzzy.typoCorrection = false
@@ -61,6 +61,13 @@ final class SettingsStoreTests: XCTestCase {
         edit(&object)
         try JSONSerialization.data(withJSONObject: object).write(to: fileURL)
         return IMESettings.load(from: fileURL)
+    }
+
+    /// 换过文件的模型，设置里存着旧文件的 id：读出来换成现在的，选中的模型不会丢
+    func testEarlierModelIDIsTranslated() throws {
+        let loaded = try loadAfterEditing { $0["localModelID"] = "qwen2.5-0.5b-q4km" }
+        XCTAssertEqual(loaded.localModelID, "qwen2.5-0.5b-2026.12.23")
+        XCTAssertEqual(try loadAfterEditing { $0["localModelID"] = "以后才有的模型" }.localModelID, "以后才有的模型")
     }
 
     /// 缺一个键（以后的版本加了字段、旧文件里没有）只让那一个字段回到默认值（SW-4）
@@ -196,7 +203,7 @@ final class SettingsStoreTests: XCTestCase {
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: roDir.path)
         var fromApp = IMESettings()
         fromApp.aiMode = .local
-        fromApp.localModelID = "qwen2.5-0.5b-q4km"
+        fromApp.localModelID = "qwen2.5-0.5b-2026.12.23"
         fromApp.emojiCandidates = true
         try fromApp.save(to: roSharedURL)
         try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: 20)], ofItemAtPath: roSharedURL.path)

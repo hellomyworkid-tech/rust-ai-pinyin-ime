@@ -27,17 +27,32 @@ protocol DownloadableFile: Identifiable, Equatable where ID == String {
     var installedSHA256: String? { get }
     /// 下载的是 xz 压缩包：核对后先解压再装
     var isXZCompressed: Bool { get }
+    /// 目录里有同一项以前版本的文件。这一版装好之前继续用它
+    func hasEarlierFile(in directory: URL) -> Bool
+    func removeEarlierFiles(in directory: URL)
 }
 
 extension DownloadableFile {
     /// 解压要另外占的空间（下载的压缩包和解出来的文件会同时在盘上）
     var expansionBytes: Int64 { isXZCompressed ? installedBytes : 0 }
+
+    func hasEarlierFile(in directory: URL) -> Bool { false }
+    func removeEarlierFiles(in directory: URL) {}
 }
 
 extension LocalModel: DownloadableFile {
     var installedBytes: Int64 { bytes }
     var installedSHA256: String? { nil }
     var isXZCompressed: Bool { false }
+
+    func hasEarlierFile(in directory: URL) -> Bool { earlierURL(in: directory) != nil }
+
+    /// 键盘若还映射着旧文件，删掉名字不影响它，下次出现时换新的
+    func removeEarlierFiles(in directory: URL) {
+        for file in earlierFiles {
+            try? FileManager.default.removeItem(at: directory.appendingPathComponent(file.fileName))
+        }
+    }
 }
 
 extension VoiceASRModel: DownloadableFile {

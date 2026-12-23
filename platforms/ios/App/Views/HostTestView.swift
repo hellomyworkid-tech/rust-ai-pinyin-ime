@@ -84,12 +84,16 @@ enum HostTestSetup {
         }
         if let path = environment["HOST_TEST_MODEL"], !path.isEmpty,
            let model = ModelCatalog.find(environment["HOST_TEST_MODEL_ID"]),
-           let destination = model.localURL {
+           let directory = AppGroup.modelsDirectory {
             let files = FileManager.default
-            if !model.isDownloaded {
-                try? files.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let source = URL(fileURLWithPath: path)
+            // 旧版文件照原名放，用来试「以前下载过旧版」的情况
+            let isEarlier = model.earlierFiles.contains { $0.fileName == source.lastPathComponent }
+            let destination = directory.appendingPathComponent(isEarlier ? source.lastPathComponent : model.fileName)
+            if isEarlier ? !model.isDownloaded : !model.isUpToDate {
+                try? files.createDirectory(at: directory, withIntermediateDirectories: true)
                 try? files.removeItem(at: destination)
-                try? files.copyItem(at: URL(fileURLWithPath: path), to: destination)
+                try? files.copyItem(at: source, to: destination)
             }
             if model.isDownloaded {
                 settings.aiMode = .local

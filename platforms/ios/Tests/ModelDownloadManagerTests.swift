@@ -605,6 +605,100 @@ final class ModelDownloadManagerTests: XCTestCase {
         XCTAssertEqual(state, .downloading(received: 400, total: 1000))
     }
 
+    // MARK: - 换了文件的模型
+
+    /// 同一个模型换过文件：以前下载的叫 old-model.gguf，2000 字节
+    private var updatedModel: LocalModel {
+        LocalModel(id: model.id, title: model.title, fileName: model.fileName, downloadURL: model.downloadURL,
+                   bytes: model.bytes, residentMiB: model.residentMiB, note: model.note,
+                   earlierFiles: [.init(id: "old-model", fileName: "old-model.gguf", bytes: 2000)])
+    }
+    private var earlierFile: URL { modelsDirectory.appendingPathComponent("old-model.gguf") }
+
+    private func managerWithEarlierFile(size: Int = 2000) throws -> ModelDownloadManager {
+        try FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
+        try Data(count: size).write(to: earlierFile)
+        return makeManager(catalog: [updatedModel])
+    }
+
+    func testEarlierFileStaysUsableUntilTheNewOneIsInstalled() throws {
+        let manager = try managerWithEarlierFile()
+        XCTAssertEqual(manager.state(of: updatedModel), .notDownloaded)
+        XCTAssertEqual(manager.updatableIDs, [model.id])
+        XCTAssertEqual(manager.downloadedIDs, [model.id], "旧版能用")
+
+        manager.start(updatedModel)
+        transport.emit(.progress(id: model.id, received: 400, total: 1000))
+        XCTAssertEqual(manager.downloadedIDs, [model.id], "更新期间旧版照常能用")
+        XCTAssertTrue(exists(earlierFile))
+
+        transport.emit(.finished(id: model.id, file: try stagedFile(size: 1000)))
+        XCTAssertEqual(manager.state(of: updatedModel), .downloaded)
+        XCTAssertTrue(exists(finalFile))
+        XCTAssertFalse(exists(earlierFile), "新版装好后删掉旧版")
+        XCTAssertTrue(manager.updatableIDs.isEmpty)
+        XCTAssertEqual(completed, [model.id])
+        XCTAssertTrue(removed.isEmpty)
+    }
+
+    func testFailedOrCancelledUpdateKeepsTheEarlierFile() throws {
+        let manager = try managerWithEarlierFile()
+        manager.start(updatedModel)
+        transport.emit(.finished(id: model.id, file: try stagedFile(size: 999)))
+        XCTAssertEqual(manager.state(of: updatedModel), .failed(.sizeMismatch(expected: 1000, actual: 999)))
+        XCTAssertTrue(manager.isUsable(updatedModel))
+        manager.cancel(updatedModel)
+        XCTAssertEqual(manager.state(of: updatedModel), .notDownloaded)
+        XCTAssertTrue(manager.isUsable(updatedModel))
+        XCTAssertTrue(exists(earlierFile))
+        XCTAssertTrue(removed.isEmpty)
+    }
+
+    func testDeleteRemovesTheEarlierFile() throws {
+        let manager = try managerWithEarlierFile()
+        manager.delete(updatedModel)
+        XCTAssertFalse(exists(earlierFile))
+        XCTAssertFalse(manager.isUsable(updatedModel))
+        XCTAssertEqual(removed, [model.id])
+    }
+
+    func testRefreshNoticesTheEarlierFileIsGone() throws {
+        let manager = try managerWithEarlierFile()
+        try FileManager.default.removeItem(at: earlierFile)
+        manager.refresh()
+        XCTAssertFalse(manager.isUsable(updatedModel))
+        XCTAssertEqual(removed, [model.id])
+    }
+
+    func testEarlierFileOfTheWrongSizeIsNotUsable() throws {
+        let manager = try managerWithEarlierFile(size: 1999)
+        XCTAssertFalse(manager.isUsable(updatedModel))
+        XCTAssertTrue(manager.downloadedIDs.isEmpty)
+    }
+
+    /// 新版刚装好、旧版还没删，App 就退出了：下次启动时删掉
+    func testEarlierFileLeftBehindIsRemovedAtLaunch() throws {
+        try FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
+        try Data(count: 1000).write(to: finalFile)
+        let manager = try managerWithEarlierFile()
+        XCTAssertEqual(manager.state(of: updatedModel), .downloaded)
+        XCTAssertFalse(exists(earlierFile))
+        XCTAssertTrue(manager.updatableIDs.isEmpty)
+    }
+
+    /// 升级 App 时旧文件正下到一半：续传数据和还在后台跑的任务都不要了，免得白费流量
+    func testUnfinishedDownloadOfTheEarlierFileIsDropped() throws {
+        let leftoverResume = stagingDirectory.appendingPathComponent("old-model.resume")
+        try resumeData(received: 400).write(to: leftoverResume)
+        let manager = makeManager(catalog: [updatedModel])
+        XCTAssertFalse(exists(leftoverResume))
+        transport.emit(.active(id: "old-model", received: 400, total: 2000))
+        XCTAssertEqual(transport.cancels, ["old-model"])
+        XCTAssertEqual(manager.state(of: updatedModel), .notDownloaded)
+        manager.start(updatedModel)
+        XCTAssertEqual(transport.starts, [.init(id: model.id, url: model.downloadURL, resumeData: nil)])
+    }
+
     // MARK: - 空间与网络
 
     func testInsufficientSpaceBlocksStart() {

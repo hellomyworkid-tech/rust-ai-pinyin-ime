@@ -99,7 +99,7 @@ struct IMESettings: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = IMESettings()
         aiMode = c.value(.aiMode) ?? d.aiMode
-        localModelID = c.value(.localModelID)
+        localModelID = ModelCatalog.currentID(c.value(.localModelID))
         fuzzy = c.value(.fuzzy) ?? d.fuzzy
         keyClickSound = c.value(.keyClickSound) ?? d.keyClickSound
         haptics = c.value(.haptics) ?? d.haptics

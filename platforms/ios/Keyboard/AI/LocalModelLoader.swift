@@ -289,7 +289,7 @@ final class LocalModelLoader {
     static let memoryRetryMarginBytes: UInt64 = 16 * 1024 * 1024
 
     static func minimumAvailableBytes(for url: URL) -> UInt64 {
-        if let model = ModelCatalog.all.first(where: { $0.fileName == url.lastPathComponent }) {
+        if let model = ModelCatalog.model(forFile: url.lastPathComponent) {
             return UInt64(model.minimumAvailableMiB) * 1024 * 1024
         }
         return minimumAvailableBytes

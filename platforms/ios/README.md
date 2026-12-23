@@ -83,9 +83,10 @@ App/
 ```
 
 - **模型文件落地**：后台会话下完先放进 App 自己的暂存目录（`<id>.download`）→ 校验字节数与 `ModelCatalog` 一致 →
-  改名为 `<id>.verify`，在后台线程上核对 SHA-256（`ModelCatalog` 里记着 Hugging Face 公布的哈希；这段时间界面显示
+  改名为 `<id>.verify`，在后台线程上核对 SHA-256（记在 `ModelCatalog` 里；这段时间界面显示
   「正在校验文件」，并用 `UIApplication` 的后台任务向系统要一段运行时间，免得 App 被后台下载唤醒后没核对完就被挂起）→
   挪到 `Models/<文件名>.part` → 改名为 `Models/<文件名>`。键盘只认最后这个名字，所以读不到半成品。
+  换过文件的模型（见「本地模型文件」）：新版装好之前继续用已下载的旧版，装好后删掉旧版。
   传输层迟到或重复的完成事件、下一次下载完成都只碰 `<id>.download`，碰不到正在核对的文件；
   核对期间取消或删除时文件随即删掉，那次核对的结果回来后只丢掉结果，不再碰这个路径（那里可能已是重新下载的文件）。
   `Models` 目录和暂存目录都排除备份。启动时清掉 `Models` 里遗留的 `.part`；暂存目录里留下的 `<id>.download` /
@@ -101,7 +102,7 @@ App/
   只按词频选词，要在「AI 选词」页里点一次「使用」（App Group 里有同名的真模型时则照常可用）。
   在这个模式下删掉选中的假模型，也会改掉真设置里的选择；
   环境变量 `SIM_DOWNLOAD_SECONDS`、`SIM_DOWNLOAD_FAIL=<模型 id>`、`SIM_DOWNLOAD_SHORT=<模型 id>`、
-  `SIM_EXPENSIVE=1`（按蜂窝网络处理）、`SIM_FREE_BYTES=<字节>`（假装剩余空间）。
+  `SIM_EXPENSIVE=1`（按蜂窝网络处理）、`SIM_FREE_BYTES=<字节>`（假装剩余空间）、`SIM_EARLIER_MODEL=1`（先放好旧版模型文件，用来走一遍更新）。
   启动参数 `-hostTest` 显示键盘冒烟测试用的宿主（几个类型不同的输入框），由 `HostTestSetup` 准备设置，见「测试」。
 
 ## AI 选词的三种方式
@@ -142,12 +143,12 @@ App/
 **边说边整理**：`VoicePolishUnits` 把识别文字切成 12–40 字的小段，在句末或逗号处断开；中间隔着「不对」「错了」的两句放在同一段里，模型才看得到完整的改口。
 说话时，识别器定稿一段，就在后台低优先级整理一段；说完只剩最后两三段要等，从点「说完」算起最多等 3 秒，来不及的段用 `VoiceRulePolisher`。
 每段单独过两道护栏，不通过的只有那一段用规则结果；接成全文以后，上屏前再过一次 `VoicePolishGuard`。
-iPhone 16 Pro Max 真键盘上放 170 秒录音（约 680 字），全文都由模型整理：
+iPhone 16 Pro Max 真键盘上放 170 秒录音（约 680 字），全文都由模型整理（SenseVoice 一行用 2026.12.23 的模型文件，Apple 一行是换文件之前测的）：
 
 | 识别方式 | 说完到上屏 | 键盘内存峰值 | 离 177 MB 上限至少还有 |
 |---|---|---|---|
 | Apple 系统离线语音 | 1.4 秒 | 87 MB | 90 MB |
-| SenseVoice | 0.8 秒 | 105 MB | 72 MB |
+| SenseVoice | 0.7 秒 | 106 MB | 71 MB |
 
 `project.yml` 的 Release 构建后检查会强制核验 `AIPinyinKeyboard.appex` 内必须包含非空 LoRA 文件；
 可复现训练、评测与发布门槛（15/15 PASS，详见 `tools/voice_polish/release/manifest.json`）见 `tools/voice_polish/README.md`。
@@ -212,6 +213,18 @@ scripts/build-rust.sh            # 或 scripts/build-rust.sh --no-llama：不含
 - **换词库**：`data/compiled/merged_lexicon.bin` 换了之后，要重新生成 golden 基线（`verify-all.sh` 里的 golden 一步），
   `Tests/Fixtures/update_nihao.json` 这类「状态机完整输出」的 fixture 也可能要重生成（同分的生僻字换了位置）。
 
+### 本地模型文件
+
+默认的 Qwen2.5-0.5B 不用官方的 GGUF，而是用官方权重自己量化（没有再训练）：官方的 `q4_k_m` 有一半以上的权重存成了手机上算得慢的 Q5_0。
+做法、原因和实测数字写在 `scripts/package-local-model.sh` 和 `Shared/ModelCatalog.swift` 的注释里。
+
+- **发布包**：`scripts/package-local-model.sh <版本>` 核对官方权重的 SHA-256，转换、量化、在文件头里写明来源和改动，写出
+  `build/local-model-release/<版本>/`，并打印要抄进 `Shared/ModelCatalog.swift` 的字段。同样的输入每次得到逐字节相同的文件。
+  模型文件和协议全文上传到 GitHub Release（标签 `model-qwen2.5-0.5b-<版本>`，不要设成 Latest）。
+  旧版本要保留，已经发布的 App 还在下载它们。先发布、再装要下载它的构建。
+- **换文件**：id 和文件名都跟着版本换，旧的记进 `earlierFiles`。已下载旧版的用户继续用旧版，App 里显示「有新版」，点「更新」下完新版后旧版才删；
+  设置里存的旧 id 读取时自动换成新的。
+
 ### 2. Xcode 工程
 
 模拟器构建不需要签名团队：`CODE_SIGN_IDENTITY=-` 会把 App Group 权限写进模拟器二进制
@@ -254,7 +267,7 @@ scripts/enable-keyboard.sh 'iPhone 18 Pro'
 
 ```sh
 # 单元测试（模拟器上跑，不需要启用键盘）
-TEST_RUNNER_IME_LLM_TEST_MODEL=/path/to/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+TEST_RUNNER_IME_LLM_TEST_MODEL=/path/to/qwen2.5-0.5b-instruct-ime-2026.12.23.gguf \
 xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyin \
   -destination 'platform=iOS Simulator,name=iPhone 18 Pro' \
   -derivedDataPath build/DerivedData CODE_SIGN_IDENTITY=- \
@@ -262,7 +275,7 @@ xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyin \
 
 # 冒烟测试（先跑 enable-keyboard.sh），截图写到 build/screenshots/
 TEST_RUNNER_SCREENSHOT_DIR=$PWD/build/screenshots \
-TEST_RUNNER_HOST_TEST_MODEL=/path/to/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+TEST_RUNNER_HOST_TEST_MODEL=/path/to/qwen2.5-0.5b-instruct-ime-2026.12.23.gguf \
 xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyin \
   -destination 'platform=iOS Simulator,name=iPhone 18 Pro' \
   -derivedDataPath build/DerivedData CODE_SIGN_IDENTITY=- \
@@ -274,7 +287,7 @@ xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyin \
 | 变量 | 用在哪 | 没有设置时 |
 | --- | --- | --- |
 | `TEST_RUNNER_IME_LLM_TEST_MODEL` | `RustEngineAITests` 的本地模型测试：经 `LocalModelLoader` 加载 GGUF，在「我对天发誓这是我的」后打 shiyan，模型把「誓言」排到首位；再模拟内存警告卸载 | 这条测试跳过 |
-| `TEST_RUNNER_HOST_TEST_MODEL`（可选 `TEST_RUNNER_HOST_TEST_MODEL_ID`，默认 `qwen2.5-0.5b-q4km`） | `KeyboardSmokeTests.testLocalModelPicksByContext`：`HostTestSetup` 把模型拷进 App Group 的模型目录、选中它，键盘真的在扩展进程里加载 | 这条测试跳过 |
+| `TEST_RUNNER_HOST_TEST_MODEL`（可选 `TEST_RUNNER_HOST_TEST_MODEL_ID`，默认 Qwen2.5） | `KeyboardSmokeTests.testLocalModelPicksByContext`：`HostTestSetup` 把模型拷进 App Group 的模型目录、选中它，键盘真的在扩展进程里加载 | 这条测试跳过 |
 | `TEST_RUNNER_SCREENSHOT_DIR` | 两组 UI 测试的截图目录 | 不写截图 |
 
 单元测试里和引擎有关的部分：
@@ -297,7 +310,7 @@ UI 测试里，宿主 App 以 `-hostTest` 启动时 `HostTestSetup` 先把设置
 - **触屏的音节选字与改写**（`KeySession::touch_syllable_editing`，iOS 打开、Windows 关闭）：点选某个音节时该音节与右侧对应的整句预览字同步标蓝，直接按字母键会删除被选中的音节并在原处改写新拼音（改写出的单音节或多音节及对应预览字持续标蓝，候选保持整句）；在点的音节上选完字回到整句，
   不自动跳到别的音节，首选是按这次选字重新排过的整句（有 AI 时带 ✦）；选到句尾且整句都已选定才直接上屏。
   点着已选定的音节按退格，撤销那里的选字。在候选栏里选前缀词（「他的名字」）仍是逐段选词：接着选剩下的部分。
-- `AppWalkthroughTests`（7 条）：宿主 App 逐屏截图（`build/screenshots/app/`）、下载暂停 / 继续 / 完成 / 删除、
+- `AppWalkthroughTests`（9 条）：宿主 App 逐屏截图（`build/screenshots/app/`）、下载暂停 / 继续 / 完成 / 删除、换成新版模型文件、
   失败、大小不符、蜂窝网络提醒、空间不足，以及首页试打字框里键盘照常工作。
 
 XCUITest 能直接看到键盘扩展里的键（`app.keys["q"]`、`app.buttons["你好"]`），靠的是键和候选的无障碍标签。
@@ -310,7 +323,7 @@ XCUITest 能直接看到键盘扩展里的键（`app.keys["q"]`、`app.buttons["
 用真引擎、真模型逐个字母输入，量首选准确率、最后一键之后等 AI 的时间、逐键耗时和进程内存。
 
 ```sh
-# 手机连上、解锁；第一次要在 App 里下载一个模型，或者加 TEST_RUNNER_DEVICE_EVAL_DOWNLOAD=1 让评测自己下（每个 400–500MB）
+# 手机连上、解锁；第一次要在 App 里下载一个模型，或者加 TEST_RUNNER_DEVICE_EVAL_DOWNLOAD=1 让评测自己下（每个约 400MB）
 xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyinDeviceEval \
   -destination 'platform=iOS,id=<UDID>' -allowProvisioningUpdates test
 
@@ -380,6 +393,8 @@ xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyin -destination 'platform=i
 
 表里都是 2026-11-12 用最终版本在手机上重测的数（11-11 的内存读数是 59→67、80→92 MB）。后两列只算第 1 次确实经过改选的组，
 这两列和会话、习惯词的结果都与 Mac 逐项相同。
+Qwen2.5 一行用的是官方文件。换成自己量化的文件后（2026-12-23，同一台手机的键盘里自动打 20 句，每 0.16 秒按一个键），
+打完字等 AI 的时间中位从 253 毫秒降到 150 毫秒，内存峰值不变。
 UI 测试报「Timed out while enabling automation mode」时，在手机的 设置 → 开发者 里打开「启用 UI 自动化」，解锁后再跑。
 
 ## 上架前
