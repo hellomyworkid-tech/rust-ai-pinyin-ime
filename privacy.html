@@ -72,7 +72,7 @@
       <p>只有「AI 拼音」主应用会在以下明确情形下发起只读 HTTPS 下载请求，且请求中<strong>绝不包含</strong>任何用户输入数据、音频或用户身份信息：</p>
       <ol>
         <li>首次打开主应用，或词库、语言模型有更新时，从 GitHub Release 自动下载离线完整词库和用于整句选词的统计语言模型，并在本地校验 SHA-256；</li>
-        <li>您在主应用「AI 选词」或「输入设置 › 语音识别方式」页面主动点击「下载」时，从模型发布方服务器（Hugging Face）下载开源 GGUF 选词模型或本地语音模型文件并在本地校验 SHA-256。</li>
+        <li>您在主应用「AI 选词」或「输入设置 › 语音识别方式」页面主动点击「下载」或「更新」时，从 GitHub Release 或 Hugging Face 下载开源 GGUF 选词模型或本地语音模型文件，并在本地校验 SHA-256。</li>
       </ol>
 
       <h2>5. 数据删除与控制权</h2>
@@ -110,7 +110,7 @@
       <p>All AI context-aware disambiguation, voice recognition, and optional voice transcript polishing run strictly on your device using either Apple's on-device <code>FoundationModels</code> / offline <code>Speech</code> frameworks or user-downloaded open-source local GGUF models (Qwen2.5 / Qwen3 via <code>llama.cpp</code>, and optional SenseVoice-Small via <code>SenseVoice.cpp</code>).</p>
 
       <h2>4. Host App Read-Only Asset Downloads</h2>
-      <p>Only the host app makes read-only HTTPS requests, exclusively to download static open-source files verified by SHA-256 on device: (1) the full offline lexicon and a statistical language model used for sentence-level candidate ranking, downloaded automatically from GitHub Releases on initial setup and when updated, and (2) optional local GGUF language or voice recognition models from Hugging Face only when initiated by the user. No typed text, audio, or personal information is ever sent.</p>
+      <p>Only the host app makes read-only HTTPS requests, exclusively to download static open-source files verified by SHA-256 on device: (1) the full offline lexicon and a statistical language model used for sentence-level candidate ranking, downloaded automatically from GitHub Releases on initial setup and when updated, and (2) optional local GGUF language or voice recognition models from GitHub Releases or Hugging Face only when initiated by the user. No typed text, audio, or personal information is ever sent.</p>
 
       <h2>5. Contact</h2>
       <p>If you have any questions about this Privacy Policy, please visit our <a href="support.html">Support Page</a> or open an issue on <a href="https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/issues" target="_blank" rel="noopener">GitHub</a>.</p>
