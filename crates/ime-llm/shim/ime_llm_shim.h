@@ -22,7 +22,7 @@ extern "C" {
 #define IME_LLM_API
 #endif
 
-#define IME_LLM_ABI_VERSION 5
+#define IME_LLM_ABI_VERSION 6
 
 // ime_llm_load 的 flags 位
 #define IME_LLM_FLAG_VERBOSE 1u // 输出 llama.cpp 日志到 stderr（默认静默）
@@ -37,6 +37,7 @@ extern "C" {
 #define IME_LLM_ERR_ARGS         (-100) // 垫片层参数检查未通过（状态未变）
 #define IME_LLM_ERR_EXCEPTION    (-101) // 捕获到 C++ 异常（状态未知，调用方应清空 KV）
 #define IME_LLM_ERR_CONTEXT      (-102) // 上下文已释放且重建失败（状态未变，调用方应清空 KV 后重试）
+#define IME_LLM_ERR_STATE        (-103) // ime_llm_kv_seq_move 没搬成（这个序列已经没了，调用方应清空 KV）
 // 其余负值为 llama.cpp 的致命错误（状态未知，调用方应清空 KV）
 
 // ime_llm_generate 的负值错误码（>= 0 表示写入 out_utf8 的有效 UTF-8 字节数，不含 NUL）
@@ -66,7 +67,7 @@ IME_LLM_API ime_llm *ime_llm_load(const char *model_path, int32_t n_ctx, int32_t
                                   int32_t n_seq_max, int32_t n_outputs_max, uint32_t flags, char *err, int32_t err_cap);
 
 // ime_llm_load 对并行序列数与 logits 行数的收敛规则（不需要模型，可单独调用）：
-//   *n_seq_max     不超过 llama.cpp 的并行序列数上限，也不超过 n_ctx
+//   *n_seq_max     不超过 llama.cpp 序列数上限的一半（另一半见 ime_llm_n_seq_ids），也不超过 n_ctx
 //   *n_outputs_max 不小于收敛后的 *n_seq_max，也不超过 n_ctx
 // 于是总有 *n_seq_max <= *n_outputs_max <= n_ctx；输出缓冲为 *n_outputs_max * n_vocab * 4 字节。
 // 三个值都必须为正；参数不合法返回 0（不修改输出），成功返回 1。
@@ -89,6 +90,9 @@ IME_LLM_API int32_t ime_llm_n_vocab(const ime_llm *h);
 IME_LLM_API int32_t ime_llm_n_ctx(const ime_llm *h);
 IME_LLM_API int32_t ime_llm_n_batch(const ime_llm *h);
 IME_LLM_API int32_t ime_llm_n_seq_max(const ime_llm *h);
+// ime_llm_kv_* 和 ime_llm_row_* 接受的序列号是 0..n_seq_ids，多于 ime_llm_decode 能用的 0..n_seq_max。
+// 多出来的序列号不增加任何缓冲，只用来占住 KV 单元：一个单元要等所有序列都不要它了才释放
+IME_LLM_API int32_t ime_llm_n_seq_ids(const ime_llm *h);
 IME_LLM_API int32_t ime_llm_n_outputs_max(const ime_llm *h);
 IME_LLM_API int32_t ime_llm_n_threads(const ime_llm *h);
 
@@ -104,6 +108,9 @@ IME_LLM_API int32_t ime_llm_tokenize(const ime_llm *h, const char *text, int32_t
 IME_LLM_API void ime_llm_kv_clear(ime_llm *h);
 IME_LLM_API int32_t ime_llm_kv_seq_rm(ime_llm *h, int32_t seq, int32_t p0, int32_t p1);
 IME_LLM_API void ime_llm_kv_seq_cp(ime_llm *h, int32_t src, int32_t dst, int32_t p0, int32_t p1);
+// 把序列 src 改成序列 dst：它的 KV 单元搬到最前面的空位（内容原样抄过去，不重算），留着的概率分布也跟着走。
+// dst 和序列 0 必须是空的，src 的单元不能和别的序列共用；src、dst 都不能是 0。成功返回 0，负值为错误
+IME_LLM_API int32_t ime_llm_kv_seq_move(ime_llm *h, int32_t src, int32_t dst);
 
 // 解码一批 token：第 i 个 token 为 tokens[i]，位置 pos[i]，由序列 seq[i] 起的 n_seq[i] 个序列共用（至少 1 个；
 // 只算一次、只占一个 KV 单元，这几个序列在它之前的内容必须完全相同），want[i] != 0 表示需要它的 logits。
@@ -114,6 +121,14 @@ IME_LLM_API int32_t ime_llm_decode(ime_llm *h, const int32_t *tokens, const int3
 // 读取最近一次 decode 中第 batch_index 个 token（必须 want != 0）之后的下一 token 对数概率：
 // 对整个词表做精确 log-softmax，out[k] = log P(targets[k])。成功返回 0。
 IME_LLM_API int32_t ime_llm_logprobs(ime_llm *h, int32_t batch_index, const int32_t *targets, int32_t n_targets, double *out);
+
+// 把这一行概率分布留到以后用，记在序列号 seq 名下（一个序列号留一行，覆盖原来的）。整行 logits 有 n_vocab 个数，
+// 这里只存输出层之前的那个向量和归一化常数（Qwen2.5-0.5B 每行约 1 KB），读的时候再和要查的那几个 token 的权重相乘。
+// 返回 1 表示存好了；0 表示这个模型或这种权重布局做不到（输出层不是一次单纯的矩阵乘法、权重不在普通内存里），
+// 只能用 ime_llm_logprobs 现读；负值为错误。释放上下文后全部作废
+IME_LLM_API int32_t ime_llm_row_keep(ime_llm *h, int32_t batch_index, int32_t seq);
+// 读留在序列号 seq 名下的那一行，含义同 ime_llm_logprobs
+IME_LLM_API int32_t ime_llm_row_logprobs(const ime_llm *h, int32_t seq, const int32_t *targets, int32_t n_targets, double *out);
 
 // 用已加载的同一个模型执行单序列贪心文本生成（可选挂载 LoRA 适配器）。
 // 为控制 iOS 键盘扩展（177 MiB 上限）峰值内存：进入前先释放原打分上下文，使用独立的轻量单序列上下文

@@ -77,8 +77,11 @@ pub struct BackendLimits {
     pub n_ctx: usize,
     /// 单次 `decode` 的 token 数上限
     pub n_batch: usize,
-    /// 并行序列数上限
+    /// 并行序列数上限：`decode` 能用的序列号是 `0..n_seq_max`
     pub n_seq_max: usize,
+    /// 除 `decode` 以外的操作能用的序列号是 `0..n_seq_ids`。`n_seq_max` 以后的只用来占住 KV 单元
+    /// （一个单元要等所有序列都不要它了才释放）和留着概率分布（[`LmBackend::keep_row`]），不增加后端的缓冲
+    pub n_seq_ids: usize,
     /// 单次 `decode` 中 `want_logits` 的 token 数上限
     pub n_outputs_max: usize,
 }
@@ -234,12 +237,28 @@ pub trait LmBackend: Send {
     /// 让序列 `dst` 共享序列 `src` 在 `[p0, p1)` 内的缓存内容
     fn kv_seq_cp(&mut self, src: i32, dst: i32, p0: i32, p1: i32);
 
+    /// 把序列 `src` 改成序列 `dst`：它的 KV 单元搬到最前面的空位，内容不变，留着的概率分布也跟着走。
+    /// `dst` 和序列 0 必须是空的，`src` 的单元不能和别的序列共用
+    fn kv_seq_move(&mut self, src: i32, dst: i32) -> Result<(), LlmError>;
+
     /// 解码一批 token。`Err` 表示后端状态未知，调用方必须清空 KV 后才能继续使用。
     fn decode(&mut self, batch: &[BatchItem]) -> Result<DecodeOutcome, LlmError>;
 
     /// 最近一次成功 `decode` 中，第 `batch_index` 个 token（必须 `want_logits`）之后各 `targets` 的对数概率
     /// （对整个词表做精确 log-softmax）。写入 `out[..targets.len()]`。
     fn logprobs(&mut self, batch_index: usize, targets: &[i32], out: &mut [f64]) -> Result<(), LlmError>;
+
+    /// 把最近一次成功 `decode` 中第 `batch_index` 个 token（必须 `want_logits`）之后的概率分布留在序列号 `seq` 名下
+    /// （覆盖原来的），以后用 [`Self::row_logprobs`] 读。返回 `false` 表示这个后端留不了，
+    /// 只能趁下一次 `decode` 之前用 [`Self::logprobs`] 读
+    fn keep_row(&mut self, _batch_index: usize, _seq: i32) -> Result<bool, LlmError> {
+        Ok(false)
+    }
+
+    /// 读留在序列号 `seq` 名下的概率分布，含义同 [`Self::logprobs`]
+    fn row_logprobs(&mut self, _seq: i32, _targets: &[i32], _out: &mut [f64]) -> Result<(), LlmError> {
+        Err(LlmError::Unsupported)
+    }
 
     /// 安装取消标记，让后端能在一次 `decode` 的计算中途响应取消。计算中途只按 [`CancelFlag::should_abort`]
     /// 决定是否中止，不能用 [`CancelFlag::is_cancelled`]：不可中止区段里的一批即使已被取消也要算完。
@@ -287,11 +306,20 @@ impl<B: LmBackend + ?Sized> LmBackend for Box<B> {
     fn kv_seq_cp(&mut self, src: i32, dst: i32, p0: i32, p1: i32) {
         (**self).kv_seq_cp(src, dst, p0, p1)
     }
+    fn kv_seq_move(&mut self, src: i32, dst: i32) -> Result<(), LlmError> {
+        (**self).kv_seq_move(src, dst)
+    }
     fn decode(&mut self, batch: &[BatchItem]) -> Result<DecodeOutcome, LlmError> {
         (**self).decode(batch)
     }
     fn logprobs(&mut self, batch_index: usize, targets: &[i32], out: &mut [f64]) -> Result<(), LlmError> {
         (**self).logprobs(batch_index, targets, out)
+    }
+    fn keep_row(&mut self, batch_index: usize, seq: i32) -> Result<bool, LlmError> {
+        (**self).keep_row(batch_index, seq)
+    }
+    fn row_logprobs(&mut self, seq: i32, targets: &[i32], out: &mut [f64]) -> Result<(), LlmError> {
+        (**self).row_logprobs(seq, targets, out)
     }
     fn install_cancel(&mut self, flag: Arc<CancelFlag>) {
         (**self).install_cancel(flag)

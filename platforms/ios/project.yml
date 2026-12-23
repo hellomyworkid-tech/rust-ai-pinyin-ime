@@ -105,7 +105,7 @@ targets:
           - "-lc++"
           - "-framework"
           - "Accelerate"
-          - "-Wl,-u,_ime_llm_abi_version,-u,_ime_llm_load,-u,_ime_llm_resolve_limits,-u,_ime_llm_free,-u,_ime_llm_release_context,-u,_ime_llm_restore_context,-u,_ime_llm_context_released,-u,_ime_llm_n_vocab,-u,_ime_llm_n_ctx,-u,_ime_llm_n_batch,-u,_ime_llm_n_seq_max,-u,_ime_llm_n_outputs_max,-u,_ime_llm_n_threads,-u,_ime_llm_set_abort_callback,-u,_ime_llm_tokenize,-u,_ime_llm_kv_clear,-u,_ime_llm_kv_seq_rm,-u,_ime_llm_kv_seq_cp,-u,_ime_llm_decode,-u,_ime_llm_logprobs,-u,_ime_llm_generate,-u,_ime_llm_phys_footprint,-u,_ime_sv_load,-u,_ime_sv_free,-u,_ime_sv_transcribe_pcm16,-u,_ime_sv_free_string"
+          - "-Wl,-u,_ime_llm_abi_version,-u,_ime_llm_load,-u,_ime_llm_resolve_limits,-u,_ime_llm_free,-u,_ime_llm_release_context,-u,_ime_llm_restore_context,-u,_ime_llm_context_released,-u,_ime_llm_n_vocab,-u,_ime_llm_n_ctx,-u,_ime_llm_n_batch,-u,_ime_llm_n_seq_max,-u,_ime_llm_n_seq_ids,-u,_ime_llm_n_outputs_max,-u,_ime_llm_n_threads,-u,_ime_llm_set_abort_callback,-u,_ime_llm_tokenize,-u,_ime_llm_kv_clear,-u,_ime_llm_kv_seq_rm,-u,_ime_llm_kv_seq_cp,-u,_ime_llm_kv_seq_move,-u,_ime_llm_decode,-u,_ime_llm_logprobs,-u,_ime_llm_row_keep,-u,_ime_llm_row_logprobs,-u,_ime_llm_generate,-u,_ime_llm_phys_footprint,-u,_ime_sv_load,-u,_ime_sv_free,-u,_ime_sv_transcribe_pcm16,-u,_ime_sv_free_string"
       configs:
         Release:
           DEPLOYMENT_POSTPROCESSING: YES

@@ -10,7 +10,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 /// 模型加载选项
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LlmOptions {
-    /// 上下文长度（token）。所有并行候选分支共用这些 KV 单元。默认 256。
+    /// 上下文长度（token）。所有候选分支和留给下一次用的 token 共用这些 KV 单元。默认 256，再大也用不上：
+    /// 每个 token 的单元要由一个序列号占住，序列号一共 256 个（见 [`BackendLimits::n_seq_ids`]）。
     /// 比 `max_parallel` 还小时，并行序列数随之降到这个值。llama.cpp 会把实际的上下文长度向上取整
     /// （实测请求 1 ~ 16 时得到的都是 256），生效的值见 [`LlmScorer::limits`]
     pub context_size: u32,
@@ -19,7 +20,7 @@ pub struct LlmOptions {
     /// 放到 GPU 的层数。默认 0（纯 CPU：键盘扩展里加载 Metal 后端本身就要多占约 90 MiB）
     pub gpu_layers: i32,
     /// 并行序列数上限（一批里最多同时展开多少个候选分支）。默认 8。
-    /// 实际生效的值不超过 llama.cpp 的上限，也不超过 `context_size`。它同时是 logits 行数的下限（见 `max_outputs`）
+    /// 实际生效的值不超过 128（llama.cpp 序列号总数的一半），也不超过 `context_size`。它同时是 logits 行数的下限（见 `max_outputs`）
     pub max_parallel: u32,
     /// 单次解码最多读取多少行 logits，超出时引擎自动把一批拆成多次解码。默认 8。
     ///

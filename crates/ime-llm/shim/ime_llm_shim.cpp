@@ -7,6 +7,8 @@
 //     （n_outputs_max 取收敛后的值，不小于并行序列数，见 resolve_limits）
 #include "ime_llm_shim.h"
 
+#include "ggml-backend.h"
+#include "ggml-cpu.h"
 #include "llama.h"
 
 #include <algorithm>
@@ -18,6 +20,7 @@
 #include <new>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(__APPLE__)
@@ -63,6 +66,18 @@ struct ime_llm {
     // 最近一次成功 decode 的 want 标记，用于校验 ime_llm_logprobs 的行号
     std::vector<uint8_t> last_want;
     std::vector<float> scratch;
+    // 最近一次 decode 里每个输出 token 在输出层之前的向量（n_embd 个数一行，共 out_rows 行，拿不到时为 0 行），
+    // 以及输出层的权重，由 capture_output 抄下
+    int32_t n_embd = 0;
+    std::vector<float> out_input;
+    int64_t out_rows = 0;
+    const ggml_tensor *out_weight = nullptr;
+    // ime_llm_row_keep 留下的概率分布，每个序列号一格：向量（转成权重点乘时用的类型）和 row_norm 的两个结果
+    // （没留过的，第二个是 NaN）
+    size_t row_bytes = 0;
+    std::vector<uint8_t> rows;
+    std::vector<std::pair<float, double>> row_norms;
+    std::vector<uint8_t> moving; // ime_llm_kv_seq_move 倒手用
     // 中止回调：decode 期间只读；设置发生在两次 decode 之间（同一把 Rust 锁内）
     std::atomic<ime_llm_abort_fn> abort_fn{nullptr};
     std::atomic<void *> abort_user{nullptr};
@@ -182,13 +197,37 @@ void row_norm(const float *row, int32_t n, std::vector<float> &scratch, float &m
 #endif
 }
 
+// 计算图的最后一步是「输出层权重 x 每个输出 token 的向量 = logits」。算完这一步时把那些向量抄下来，
+// ime_llm_row_keep 用它代替整行 logits。只对最后一步感兴趣，所以整张图照样一次算完，也照样能中途中止
+bool capture_output(ggml_tensor *t, bool ask, void *data) {
+    if (ask) {
+        return strcmp(t->name, "result_output") == 0;
+    }
+    ime_llm *h = (ime_llm *)data;
+    const ggml_tensor *weight = t->src[0];
+    const ggml_tensor *input = t->src[1];
+    const auto in_plain_memory = [](const ggml_tensor *x) {
+        const ggml_backend_buffer_t buffer = x->view_src != nullptr ? x->view_src->buffer : x->buffer;
+        return x->data != nullptr && buffer != nullptr && ggml_backend_buffer_is_host(buffer);
+    };
+    if (t->op == GGML_OP_MUL_MAT && weight->ne[0] == h->n_embd && weight->ne[1] == h->n_vocab &&
+        input->type == GGML_TYPE_F32 && ggml_is_contiguous(input) && in_plain_memory(weight) &&
+        in_plain_memory(input) && h->out_rows + ggml_nrows(input) <= h->n_outputs_max) {
+        memcpy(h->out_input.data() + h->out_rows * h->n_embd, input->data, ggml_nbytes(input));
+        h->out_rows += ggml_nrows(input);
+        h->out_weight = weight;
+    }
+    return true;
+}
+
 // 把请求的并行序列数与 logits 行数收敛到 llama.cpp 能接受的组合：
-//   n_seq_max <= min(llama.cpp 的序列数上限, n_ctx)，且 n_seq_max <= n_outputs_max <= n_ctx。
+//   n_seq_max <= min(llama.cpp 序列数上限的一半, n_ctx)，且 n_seq_max <= n_outputs_max <= n_ctx。
+// 序列号的另一半留给引擎占住 KV 单元用，见 ime_llm_n_seq_ids。
 // llama.cpp 创建上下文时按 max(n_outputs_max, n_seq_max) 行预留输出缓冲，并断言它不超过 n_outputs_max；
 // 所以必须先把 n_seq_max 压到 n_ctx 以内，再抬高 n_outputs_max，否则 n_ctx < n_seq_max 时
 // n_outputs_max 被压回 n_ctx 后小于 n_seq_max，断言失败会直接 abort 整个进程。
 void resolve_limits(int32_t n_ctx, int32_t &n_seq_max, int32_t &n_outputs_max) {
-    const int32_t seq_cap = (int32_t)llama_max_parallel_sequences();
+    const int32_t seq_cap = (int32_t)llama_max_parallel_sequences() / 2;
     if (n_seq_max > seq_cap) {
         n_seq_max = seq_cap;
     }
@@ -237,6 +276,11 @@ void release_context(ime_llm *h) {
     h->mem = nullptr;
     std::vector<uint8_t>().swap(h->last_want);
     std::vector<float>().swap(h->scratch);
+    std::vector<float>().swap(h->out_input);
+    std::vector<uint8_t>().swap(h->rows);
+    std::vector<std::pair<float, double>>().swap(h->row_norms);
+    std::vector<uint8_t>().swap(h->moving);
+    h->out_rows = 0;
 }
 
 // 按 h->cparams 创建上下文。失败时不留下半成品，原因写入 why
@@ -263,6 +307,7 @@ bool create_context(ime_llm *h, std::string &why) {
     h->batch = llama_batch_init(h->n_batch, 0, h->n_seq_max);
     h->batch_ready = true;
     h->scratch.reserve((size_t)h->n_vocab);
+    h->out_input.resize((size_t)h->n_outputs_max * (size_t)h->n_embd);
     return true;
 }
 
@@ -322,6 +367,13 @@ ime_llm *ime_llm_load(const char *model_path, int32_t n_ctx, int32_t n_threads, 
             return nullptr;
         }
 
+        // 引擎要按位置把一个序列拆开、拼起来，循环结构的状态拆不开：llama.cpp 不报错，但分数是错的
+        if (llama_model_is_recurrent(h->model) || llama_model_is_hybrid(h->model)) {
+            write_err(err, err_cap, "recurrent and hybrid models are not supported");
+            destroy(h);
+            return nullptr;
+        }
+
         llama_context_params cp = llama_context_default_params();
         cp.n_ctx = (uint32_t)n_ctx;
         cp.n_batch = (uint32_t)n_ctx;
@@ -334,8 +386,11 @@ ime_llm *ime_llm_load(const char *model_path, int32_t n_ctx, int32_t n_threads, 
         cp.no_perf = true;
         cp.abort_callback = abort_trampoline;
         cp.abort_callback_data = h;
+        cp.cb_eval = capture_output;
+        cp.cb_eval_user_data = h;
         h->cparams = cp;
         h->vocab = llama_model_get_vocab(h->model);
+        h->n_embd = llama_model_n_embd(h->model);
         h->n_vocab = llama_vocab_n_tokens(h->vocab);
         h->n_outputs_max = n_outputs_max;
         h->n_threads = n_threads;
@@ -430,6 +485,7 @@ int32_t ime_llm_n_vocab(const ime_llm *h) { return h ? h->n_vocab : 0; }
 int32_t ime_llm_n_ctx(const ime_llm *h) { return h ? h->n_ctx : 0; }
 int32_t ime_llm_n_batch(const ime_llm *h) { return h ? h->n_batch : 0; }
 int32_t ime_llm_n_seq_max(const ime_llm *h) { return h ? h->n_seq_max : 0; }
+int32_t ime_llm_n_seq_ids(const ime_llm *h) { return h ? (int32_t)llama_max_parallel_sequences() : 0; }
 int32_t ime_llm_n_outputs_max(const ime_llm *h) { return h ? h->n_outputs_max : 0; }
 int32_t ime_llm_n_threads(const ime_llm *h) { return h ? h->n_threads : 0; }
 
@@ -467,7 +523,7 @@ void ime_llm_kv_clear(ime_llm *h) {
 }
 
 int32_t ime_llm_kv_seq_rm(ime_llm *h, int32_t seq, int32_t p0, int32_t p1) {
-    if (h == nullptr || seq < 0 || seq >= h->n_seq_max) {
+    if (h == nullptr || seq < 0 || seq >= ime_llm_n_seq_ids(h)) {
         return 0;
     }
     if (h->mem == nullptr) {
@@ -481,13 +537,40 @@ int32_t ime_llm_kv_seq_rm(ime_llm *h, int32_t seq, int32_t p0, int32_t p1) {
 }
 
 void ime_llm_kv_seq_cp(ime_llm *h, int32_t src, int32_t dst, int32_t p0, int32_t p1) {
-    if (h == nullptr || h->mem == nullptr || src < 0 || dst < 0 || src >= h->n_seq_max || dst >= h->n_seq_max ||
-        src == dst) {
+    const int32_t n_ids = ime_llm_n_seq_ids(h);
+    if (h == nullptr || h->mem == nullptr || src < 0 || dst < 0 || src >= n_ids || dst >= n_ids || src == dst) {
         return;
     }
     try {
         llama_memory_seq_cp(h->mem, src, dst, p0, p1);
     } catch (...) {
+    }
+}
+
+int32_t ime_llm_kv_seq_move(ime_llm *h, int32_t src, int32_t dst) {
+    const int32_t n_ids = ime_llm_n_seq_ids(h);
+    if (h == nullptr || h->mem == nullptr || src <= 0 || dst <= 0 || src >= n_ids || dst >= n_ids || src == dst) {
+        return IME_LLM_ERR_ARGS;
+    }
+    try {
+        // llama.cpp 保存序列时只认解码用的序列号，所以借序列 0 倒一下手
+        llama_memory_seq_cp(h->mem, src, 0, -1, -1);
+        h->moving.resize(llama_state_seq_get_size(h->ctx, 0));
+        const size_t size = llama_state_seq_get_data(h->ctx, h->moving.data(), h->moving.size(), 0);
+        llama_memory_seq_rm(h->mem, 0, -1, -1);
+        llama_memory_seq_rm(h->mem, src, -1, -1);
+        if (size == 0 || llama_state_seq_set_data(h->ctx, h->moving.data(), size, 0) != size) {
+            return IME_LLM_ERR_STATE;
+        }
+        llama_memory_seq_cp(h->mem, 0, dst, -1, -1);
+        llama_memory_seq_rm(h->mem, 0, -1, -1);
+        if (!h->rows.empty()) {
+            memcpy(h->rows.data() + (size_t)dst * h->row_bytes, h->rows.data() + (size_t)src * h->row_bytes, h->row_bytes);
+            h->row_norms[(size_t)dst] = h->row_norms[(size_t)src];
+        }
+        return 0;
+    } catch (...) {
+        return IME_LLM_ERR_EXCEPTION;
     }
 }
 
@@ -517,6 +600,7 @@ int32_t ime_llm_decode(ime_llm *h, const int32_t *tokens, const int32_t *pos, co
     }
     try {
         h->last_want.clear();
+        h->out_rows = 0;
         llama_batch &b = h->batch;
         b.n_tokens = n;
         for (int32_t i = 0; i < n; i++) {
@@ -572,6 +656,70 @@ int32_t ime_llm_logprobs(ime_llm *h, int32_t batch_index, const int32_t *targets
     } catch (...) {
         return IME_LLM_ERR_EXCEPTION;
     }
+}
+
+int32_t ime_llm_row_keep(ime_llm *h, int32_t batch_index, int32_t seq) {
+    if (h == nullptr || batch_index < 0 || (size_t)batch_index >= h->last_want.size() ||
+        h->last_want[(size_t)batch_index] == 0 || seq < 0 || seq >= ime_llm_n_seq_ids(h)) {
+        return IME_LLM_ERR_ARGS;
+    }
+    const int64_t output = std::count_if(h->last_want.begin(), h->last_want.begin() + batch_index,
+                                         [](uint8_t want) { return want != 0; });
+    if (output >= h->out_rows) {
+        return 0;
+    }
+    try {
+        const ggml_type_traits_cpu *dot = ggml_get_type_traits_cpu(h->out_weight->type);
+        if (dot == nullptr || dot->vec_dot == nullptr) {
+            return 0;
+        }
+        // 转换用的函数在「点乘时另一边的类型」那里，和 llama.cpp 算矩阵乘法时一样
+        const ggml_from_float_t from_float = ggml_get_type_traits_cpu(dot->vec_dot_type)->from_float;
+        if (from_float == nullptr && dot->vec_dot_type != GGML_TYPE_F32) {
+            return 0;
+        }
+        const float *logits = llama_get_logits_ith(h->ctx, batch_index);
+        if (logits == nullptr) {
+            return IME_LLM_ERR_ARGS;
+        }
+        if (h->rows.empty()) {
+            h->row_bytes = ggml_row_size(dot->vec_dot_type, h->n_embd);
+            h->rows.resize(h->row_bytes * (size_t)ime_llm_n_seq_ids(h));
+            h->row_norms.assign((size_t)ime_llm_n_seq_ids(h), {0.0f, std::nan("")});
+        }
+        auto &[mx, lse] = h->row_norms[(size_t)seq];
+        row_norm(logits, h->n_vocab, h->scratch, mx, lse);
+        const float *input = h->out_input.data() + output * h->n_embd;
+        uint8_t *row = h->rows.data() + (size_t)seq * h->row_bytes;
+        if (from_float != nullptr) {
+            from_float(input, row, h->n_embd);
+        } else {
+            memcpy(row, input, h->row_bytes);
+        }
+        return 1;
+    } catch (...) {
+        return IME_LLM_ERR_EXCEPTION;
+    }
+}
+
+int32_t ime_llm_row_logprobs(const ime_llm *h, int32_t seq, const int32_t *targets, int32_t n_targets, double *out) {
+    if (h == nullptr || targets == nullptr || out == nullptr || n_targets < 0 || seq < 0 ||
+        (size_t)seq >= h->row_norms.size() || std::isnan(h->row_norms[(size_t)seq].second)) {
+        return IME_LLM_ERR_ARGS;
+    }
+    const auto &[mx, lse] = h->row_norms[(size_t)seq];
+    const ggml_tensor *w = h->out_weight;
+    const ggml_vec_dot_t vec_dot = ggml_get_type_traits_cpu(w->type)->vec_dot;
+    const uint8_t *row = h->rows.data() + (size_t)seq * h->row_bytes;
+    for (int32_t k = 0; k < n_targets; k++) {
+        if (targets[k] < 0 || targets[k] >= h->n_vocab) {
+            return IME_LLM_ERR_ARGS;
+        }
+        float logit = 0.0f;
+        vec_dot(h->n_embd, &logit, 0, (const char *)w->data + (size_t)targets[k] * w->nb[1], 0, row, 0, 1);
+        out[k] = (double)logit - (double)mx - lse;
+    }
+    return 0;
 }
 
 namespace {

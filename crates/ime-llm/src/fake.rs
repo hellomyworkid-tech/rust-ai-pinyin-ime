@@ -1,17 +1,20 @@
 //! 测试用的假后端：不需要任何模型文件，却严格模拟 llama.cpp KV 缓存的约束。
 //!
 //! - 「模型」是确定性的：下一 token 的对数概率只取决于（该序列到当前位置为止的全部 token，目标 token）的哈希，
-//!   因此只要引擎把 KV 操作（复用、复制、移除）做错一步，得分就会与 [`FakeBackend::reference_score`] 不一致
+//!   因此只要引擎把 KV 操作（复用、复制、搬动、移除）做错一步，得分就会与 [`FakeBackend::reference_score`] 不一致
 //! - 违反容量上限（单批 token 数、logits 行数、序列号范围、位置不连续）会直接返回错误，
 //!   这些情况在真实的 llama.cpp 里是断言失败
-//! - KV 单元按「统一缓存」计数：`kv_seq_cp` 共享单元，不额外占用；几个序列共用的 token 也只占一个单元，
-//!   并且要求它们在这个 token 之前的内容完全相同（llama.cpp 只按其中一个序列算注意力，内容不同时其余序列会算错）
+//! - KV 缓存和 llama.cpp 一样是一排单元，新的 token 放进从 `head` 起找到的空单元（`find_slot`）。
+//!   解码前逐个检查用到的序列：位置从 0 起连着、每个单元都是接着前一个算出来的、单元的先后和位置的先后一致
+//!   （llama.cpp 的注意力按单元的先后累加，乱了得分就不再和从头算一遍时逐位相同，见 `tree.rs`）
+//! - 几个序列共用的 token 只占一个单元，并且要求它们在这个 token 之前的内容完全相同
+//!   （llama.cpp 只按其中一个序列算注意力，内容不同时其余序列会算错）
 //! - 取消与 llama.cpp 的中止回调一致：一批是否中止只看 [`CancelFlag::should_abort`]
 //!   （不可中止区段里为 `false`，这一批照常算完），被中止的批不进缓存
 
 use crate::backend::{BackendLimits, BatchItem, CancelFlag, DecodeOutcome, GenerateOptions, LmBackend};
 use crate::LlmError;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -37,16 +40,17 @@ fn logprob_from(history: u64, target: i32) -> f64 {
 }
 
 /// 这个 token 属于哪几个序列
-fn seqs_of(item: &BatchItem) -> std::ops::Range<usize> {
-    item.seq as usize..(item.seq + item.n_seq) as usize
+fn seqs_of(item: &BatchItem) -> std::ops::Range<i32> {
+    item.seq..item.seq + item.n_seq
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 struct Cell {
     token: i32,
-    /// 统一缓存中的单元编号；`kv_seq_cp` 之后多个序列共享同一编号
-    id: u64,
-    /// 到该位置为止（含）的 token 历史哈希
+    pos: i32,
+    /// 属于哪几个序列；都不要它了就空出来
+    seqs: BTreeSet<i32>,
+    /// 到这个 token 为止（含）的 token 历史哈希
     history: u64,
 }
 
@@ -60,6 +64,8 @@ pub struct FakeCounters {
     /// 没有任何 token 请求 logits 的 decode 次数
     pub decodes_without_outputs: usize,
     pub kv_clears: usize,
+    /// `kv_seq_move` 的调用次数
+    pub kv_moves: usize,
     pub tokenize_calls: usize,
     /// `release_context` 的调用次数（释放时 KV 缓存一并清空）
     pub context_releases: usize,
@@ -70,23 +76,28 @@ pub struct FakeCounters {
 #[derive(Debug)]
 pub struct FakeBackend {
     limits: BackendLimits,
-    seqs: Vec<Vec<Cell>>,
-    next_cell_id: u64,
+    cells: Vec<Option<Cell>>,
+    /// 从哪个单元起找空位
+    head: usize,
     /// 最近一次 decode 各行的历史哈希（未请求 logits 的行为 `None`）
     rows: Vec<Option<u64>>,
+    /// `keep_row` 留下的：序列号 → 历史哈希。这个序列清空时一起作废
+    kept_rows: BTreeMap<i32, u64>,
     /// 分词时优先合并的多字符片段（模拟 BPE 跨越「前缀 / 候选」边界合并的情况）
     merges: Vec<(String, i32)>,
     cancel: Option<Arc<CancelFlag>>,
     /// 第 N 次（从 1 起）decode 调用返回 `Aborted`（见 [`FakeBackend::abort_on_decode()`]）
     abort_on_decode: Option<usize>,
+    /// 第 N 次（从 1 起）decode 调用返回错误（见 [`FakeBackend::fail_on_decode()`]）
+    fail_on_decode: Option<usize>,
     /// 第 N 次（从 1 起）decode 调用时触发取消标记（见 [`FakeBackend::cancel_on_decode()`]）
     cancel_on_decode: Option<usize>,
     /// 第 N 次（从 1 起）decode 调用时暂停，过一会儿由另一线程继续或取消（见 [`FakeBackend::hold_on_decode()`]）
     hold_on_decode: Option<(usize, fn(&CancelFlag))>,
     /// 累计成功解码的 token 数会超过这个值的 decode 在取消标记上记一次取消（见 [`FakeBackend::abort_after_tokens`]）
     abort_token_limit: Option<usize>,
-    /// 为 `true` 时部分移除（`p0 > 0`）失败，模拟不支持部分移除的缓存类型
-    pub refuse_partial_rm: bool,
+    /// 为 `true` 时 `keep_row` 返回 `false`，模拟留不了概率的后端
+    pub cannot_keep_rows: bool,
     /// `generate` 测试桩返回的预设文本（`None` 时返回 `LlmError::Unsupported`）
     pub generate_reply: Option<String>,
     /// 记录最近一次 `generate` 收到的 LoRA 路径
@@ -98,16 +109,18 @@ impl FakeBackend {
     pub fn new(limits: BackendLimits) -> Self {
         Self {
             limits,
-            seqs: vec![Vec::new(); limits.n_seq_max],
-            next_cell_id: 0,
+            cells: vec![None; limits.n_ctx],
+            head: 0,
             rows: Vec::new(),
+            kept_rows: BTreeMap::new(),
             merges: Vec::new(),
             cancel: None,
             abort_on_decode: None,
+            fail_on_decode: None,
             cancel_on_decode: None,
             hold_on_decode: None,
             abort_token_limit: None,
-            refuse_partial_rm: false,
+            cannot_keep_rows: false,
             generate_reply: None,
             last_generate_lora: None,
             counters: FakeCounters::default(),
@@ -116,7 +129,7 @@ impl FakeBackend {
 
     /// 与默认 [`crate::LlmOptions`] 相同的容量：n_ctx 256、8 条并行序列、单批 8 行 logits
     pub fn with_default_limits() -> Self {
-        Self::new(BackendLimits { n_ctx: 256, n_batch: 256, n_seq_max: 8, n_outputs_max: 8 })
+        Self::new(BackendLimits { n_ctx: 256, n_batch: 256, n_seq_max: 8, n_outputs_max: 8, n_seq_ids: 256 })
     }
 
     /// 让分词器把 `piece` 合并成单个 token
@@ -134,6 +147,11 @@ impl FakeBackend {
         self.abort_on_decode = Some(self.counters.decode_calls + nth);
     }
 
+    /// 从现在起第 `nth` 次 decode 返回错误（真后端的计算失败）
+    pub fn fail_on_decode(&mut self, nth: usize) {
+        self.fail_on_decode = Some(self.counters.decode_calls + nth);
+    }
+
     /// 从现在起第 `nth` 次 decode 算到一半时，另一线程在取消标记上调用 `cancel`。
     /// 这一批是否中止只看 [`CancelFlag::should_abort`]：不可中止区段里照常算完
     pub fn cancel_on_decode(&mut self, nth: usize) {
@@ -141,7 +159,7 @@ impl FakeBackend {
     }
 
     /// 从现在起第 `nth` 次 decode 算到一半时，另一线程按下了下一个键（[`CancelFlag::hold`]），
-    /// 几毫秒之后再做 `then`（[`CancelFlag::resume`] 或 [`CancelFlag::cancel`]）
+    /// 20 毫秒之后再做 `then`（[`CancelFlag::resume`] 或 [`CancelFlag::cancel`]）
     pub fn hold_on_decode(&mut self, nth: usize, then: fn(&CancelFlag)) {
         self.hold_on_decode = Some((self.counters.decode_calls + nth, then));
     }
@@ -156,15 +174,38 @@ impl FakeBackend {
         self.abort_token_limit = budget.map(|b| self.counters.tokens_decoded + b);
     }
 
-    /// 当前占用的 KV 单元数（共享单元只算一次）
+    /// 当前占用的 KV 单元数
     pub fn cells_used(&self) -> usize {
-        let ids: HashSet<u64> = self.seqs.iter().flatten().map(|c| c.id).collect();
-        ids.len()
+        self.cells.iter().flatten().count()
+    }
+
+    /// 序列 `seq` 占着哪几个单元，按位置排
+    pub fn seq_cells(&self, seq: i32) -> Vec<usize> {
+        let mut found: Vec<(i32, usize)> = Vec::new();
+        for (i, cell) in self.cells.iter().enumerate() {
+            if let Some(cell) = cell.as_ref().filter(|cell| cell.seqs.contains(&seq)) {
+                found.push((cell.pos, i));
+            }
+        }
+        found.sort_unstable();
+        found.into_iter().map(|(_, i)| i).collect()
     }
 
     /// 序列 `seq` 当前缓存的 token
-    pub fn seq_tokens(&self, seq: usize) -> Vec<i32> {
-        self.seqs[seq].iter().map(|c| c.token).collect()
+    pub fn seq_tokens(&self, seq: i32) -> Vec<i32> {
+        self.seq_cells(seq).into_iter().filter_map(|i| Some(self.cells[i].as_ref()?.token)).collect()
+    }
+
+    /// 给 `n` 个 token 找空单元，与 llama.cpp 的 `llama_kv_cache::find_slot` 相同：从 `head` 起往后找，到头再从 0 起
+    fn find_slot(&self, n: usize) -> Option<Vec<usize>> {
+        let start = if self.head > self.cells_used() + 2 * n { 0 } else { self.head };
+        let free: Vec<usize> =
+            (start..self.cells.len()).chain(0..start).filter(|&i| self.cells[i].is_none()).take(n).collect();
+        (free.len() == n).then_some(free)
+    }
+
+    fn check_seq(&self, seq: i32) {
+        assert!((0..self.limits.n_seq_ids as i32).contains(&seq), "序列号 {seq} 越界");
     }
 
     pub fn tokenize_text(&self, text: &str) -> Vec<i32> {
@@ -211,49 +252,66 @@ impl LmBackend for FakeBackend {
 
     fn kv_clear(&mut self) {
         self.counters.kv_clears += 1;
-        for s in &mut self.seqs {
-            s.clear();
-        }
+        self.cells.fill(None);
+        self.head = 0;
         self.rows.clear();
+        self.kept_rows.clear();
     }
 
     fn kv_seq_rm(&mut self, seq: i32, p0: i32, p1: i32) -> bool {
-        let Some(cells) = self.seqs.get_mut(seq.max(0) as usize) else { return false };
-        if seq < 0 {
-            return false;
+        self.check_seq(seq);
+        for (i, slot) in self.cells.iter_mut().enumerate() {
+            let Some(cell) = slot else { continue };
+            if cell.pos >= p0 && (p1 < 0 || cell.pos < p1) && cell.seqs.remove(&seq) && cell.seqs.is_empty() {
+                *slot = None;
+                self.head = self.head.min(i);
+            }
         }
-        let p0 = p0.max(0) as usize;
-        let p1 = if p1 < 0 { usize::MAX } else { p1 as usize };
-        if p0 > 0 && p0 < cells.len() && self.refuse_partial_rm {
-            return false;
+        if self.seq_cells(seq).is_empty() {
+            self.kept_rows.remove(&seq);
         }
-        if p1 < cells.len() {
-            // 引擎只会移除尾部；中间挖洞在这里视为不支持
-            return p0 >= p1;
-        }
-        cells.truncate(p0.min(cells.len()));
         true
     }
 
     fn kv_seq_cp(&mut self, src: i32, dst: i32, p0: i32, p1: i32) {
-        let (src, dst) = (src as usize, dst as usize);
-        if src >= self.seqs.len() || dst >= self.seqs.len() || src == dst {
-            return;
+        self.check_seq(src);
+        self.check_seq(dst);
+        for cell in self.cells.iter_mut().flatten() {
+            if cell.pos >= p0 && (p1 < 0 || cell.pos < p1) && cell.seqs.contains(&src) {
+                cell.seqs.insert(dst);
+            }
         }
-        let p0 = p0.max(0) as usize;
-        let end = if p1 < 0 { self.seqs[src].len() } else { (p1 as usize).min(self.seqs[src].len()) };
-        // 目标序列在该范围内已有的内容被覆盖（引擎只在目标为空时调用）
-        let copied: Vec<Cell> = self.seqs[src][p0.min(end)..end].to_vec();
-        self.seqs[dst].truncate(p0);
-        if self.seqs[dst].len() == p0 {
-            self.seqs[dst].extend(copied);
+        let tokens = self.seq_cells(dst);
+        let mut positions: Vec<i32> = tokens.iter().filter_map(|&i| Some(self.cells[i].as_ref()?.pos)).collect();
+        positions.dedup();
+        assert_eq!(positions.len(), tokens.len(), "序列 {dst} 的同一个位置上有两个单元");
+    }
+
+    fn kv_seq_move(&mut self, src: i32, dst: i32) -> Result<(), LlmError> {
+        self.counters.kv_moves += 1;
+        assert!(src > 0 && dst > 0 && self.seq_cells(0).is_empty() && self.seq_cells(dst).is_empty(), "{src} → {dst}");
+        let from = self.seq_cells(src);
+        let row = self.kept_rows.get(&src).copied();
+        let mut moving: Vec<Cell> = from.iter().filter_map(|&i| self.cells[i].clone()).collect();
+        assert!(!moving.is_empty() && moving.iter().all(|cell| cell.seqs.len() == 1), "序列 {src} 的单元不能和别的序列共用");
+        self.kv_seq_rm(src, -1, -1);
+        let to = self.find_slot(moving.len()).expect("刚空出来这么多");
+        for (cell, &i) in moving.iter_mut().zip(&to) {
+            cell.seqs = BTreeSet::from([dst]);
+            self.cells[i] = Some(cell.clone());
+            self.head = i + 1;
         }
+        self.kept_rows.extend(row.map(|row| (dst, row)));
+        Ok(())
     }
 
     fn decode(&mut self, batch: &[BatchItem]) -> Result<DecodeOutcome, LlmError> {
         self.counters.decode_calls += 1;
         self.counters.max_batch_tokens = self.counters.max_batch_tokens.max(batch.len());
         let call = self.counters.decode_calls;
+        if self.fail_on_decode == Some(call) {
+            return Err(LlmError::Backend("测试注入的失败".to_string()));
+        }
         if batch.is_empty() || batch.len() > self.limits.n_batch {
             return Err(LlmError::Backend(format!("批大小 {} 超出 n_batch {}", batch.len(), self.limits.n_batch)));
         }
@@ -265,24 +323,49 @@ impl LmBackend for FakeBackend {
                 self.limits.n_outputs_max
             )));
         }
-        // 位置连续性检查（llama.cpp 要求每条序列的起始位置紧接缓存中的最后位置）
-        let mut next_pos: Vec<usize> = self.seqs.iter().map(|s| s.len()).collect();
+        // 各个序列现在的内容：（单元，到它为止的历史哈希）
+        let mut paths: BTreeMap<i32, Vec<(usize, u64)>> = BTreeMap::new();
         for item in batch {
             if item.seq < 0 || item.n_seq < 1 || (item.seq + item.n_seq) as usize > self.limits.n_seq_max {
                 return Err(LlmError::Backend(format!("序列号 {} 起的 {} 个越界", item.seq, item.n_seq)));
             }
-            for s in seqs_of(item) {
-                if item.pos < 0 || item.pos as usize != next_pos[s] {
-                    return Err(LlmError::Backend(format!(
-                        "序列 {s} 位置不连续：缓存到 {}，本批给出 {}",
-                        next_pos[s], item.pos
-                    )));
+            for s in seqs_of(item).filter(|s| !paths.contains_key(s)).collect::<Vec<_>>() {
+                let mut path: Vec<(usize, u64)> = Vec::new();
+                for i in self.seq_cells(s) {
+                    let Some(cell) = &self.cells[i] else { continue };
+                    let before = path.last().map_or(FNV_OFFSET, |&(_, history)| history);
+                    if cell.pos as usize != path.len() || cell.history != mix(before, cell.token) {
+                        return Err(LlmError::Backend(format!("序列 {s} 在位置 {} 接不上", cell.pos)));
+                    }
+                    path.push((i, cell.history));
                 }
-                next_pos[s] += 1;
+                paths.insert(s, path);
             }
         }
-        if self.cells_used() + batch.len() > self.limits.n_ctx {
-            return Ok(DecodeOutcome::NoKvSlot);
+        let Some(slots) = self.find_slot(batch.len()) else { return Ok(DecodeOutcome::NoKvSlot) };
+        let mut placed: Vec<Cell> = Vec::with_capacity(batch.len());
+        for (item, &slot) in batch.iter().zip(&slots) {
+            let path = paths[&item.seq].clone();
+            if let Some(s) = seqs_of(item).find(|s| paths[s] != path) {
+                return Err(LlmError::Backend(format!("序列 {} 和 {s} 的内容不同，不能共用一个 token", item.seq)));
+            }
+            // llama.cpp 要求每条序列的起始位置紧接缓存中的最后位置
+            if item.pos < 0 || item.pos as usize != path.len() {
+                return Err(LlmError::Backend(format!(
+                    "序列 {} 位置不连续：缓存到 {}，本批给出 {}",
+                    item.seq,
+                    path.len(),
+                    item.pos
+                )));
+            }
+            let history = mix(path.last().map_or(FNV_OFFSET, |&(_, history)| history), item.token);
+            for s in seqs_of(item) {
+                paths.get_mut(&s).expect("上面刚查过").push((slot, history));
+            }
+            placed.push(Cell { token: item.token, pos: item.pos, seqs: seqs_of(item).collect(), history });
+        }
+        if let Some((s, path)) = paths.iter().find(|(_, path)| !path.is_sorted()) {
+            return Err(LlmError::Backend(format!("序列 {s} 的单元先后和位置不一致: {path:?}")));
         }
         // 先模拟「这一批算到一半时另一线程调用了 cancel」，再像 llama.cpp 那样问中止回调
         if self.cancel_on_decode == Some(call) {
@@ -295,7 +378,7 @@ impl LmBackend for FakeBackend {
                 flag.hold();
                 let flag = Arc::clone(flag);
                 std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    std::thread::sleep(std::time::Duration::from_millis(20));
                     then(&flag);
                 });
             }
@@ -318,20 +401,10 @@ impl LmBackend for FakeBackend {
             // 与 llama.cpp 一致：被中止的批不会留在缓存里
             return Ok(DecodeOutcome::Aborted);
         }
-        self.rows.clear();
-        for item in batch {
-            let first = item.seq as usize;
-            let same_cells = |a: &[Cell], b: &[Cell]| a.iter().map(|c| c.id).eq(b.iter().map(|c| c.id));
-            if let Some(s) = seqs_of(item).find(|&s| !same_cells(&self.seqs[s], &self.seqs[first])) {
-                return Err(LlmError::Backend(format!("序列 {first} 和 {s} 的内容不同，不能共用一个 token")));
-            }
-            let prev = self.seqs[first].last().map_or(FNV_OFFSET, |c| c.history);
-            let history = mix(prev, item.token);
-            for s in seqs_of(item) {
-                self.seqs[s].push(Cell { token: item.token, id: self.next_cell_id, history });
-            }
-            self.next_cell_id += 1;
-            self.rows.push(item.want_logits.then_some(history));
+        self.rows = batch.iter().zip(&placed).map(|(item, cell)| item.want_logits.then_some(cell.history)).collect();
+        for (cell, i) in placed.into_iter().zip(slots) {
+            self.cells[i] = Some(cell);
+            self.head = i + 1;
         }
         self.counters.tokens_decoded += batch.len();
         Ok(DecodeOutcome::Ok)
@@ -350,6 +423,28 @@ impl LmBackend for FakeBackend {
         Ok(())
     }
 
+    fn keep_row(&mut self, batch_index: usize, seq: i32) -> Result<bool, LlmError> {
+        self.check_seq(seq);
+        let Some(Some(history)) = self.rows.get(batch_index).copied() else {
+            return Err(LlmError::Backend(format!("第 {batch_index} 行没有 logits")));
+        };
+        if self.cannot_keep_rows {
+            return Ok(false);
+        }
+        self.kept_rows.insert(seq, history);
+        Ok(true)
+    }
+
+    fn row_logprobs(&mut self, seq: i32, targets: &[i32], out: &mut [f64]) -> Result<(), LlmError> {
+        let Some(&history) = self.kept_rows.get(&seq) else {
+            return Err(LlmError::Backend(format!("序列 {seq} 没有留着概率")));
+        };
+        for (o, &t) in out.iter_mut().zip(targets) {
+            *o = logprob_from(history, t);
+        }
+        Ok(())
+    }
+
     fn install_cancel(&mut self, flag: Arc<CancelFlag>) {
         self.cancel = Some(flag);
     }
@@ -357,9 +452,8 @@ impl LmBackend for FakeBackend {
     /// 模拟真实后端：释放上下文后 KV 缓存为空（不计入 `kv_clears`）
     fn release_context(&mut self) {
         self.counters.context_releases += 1;
-        for s in &mut self.seqs {
-            s.clear();
-        }
+        self.kv_clear();
+        self.counters.kv_clears -= 1;
     }
 
     fn generate(&mut self, prompt: &str, options: &GenerateOptions) -> Result<String, LlmError> {
@@ -427,12 +521,65 @@ mod tests {
         // 序列 0 和 2 在位置 1 已经不同
         assert!(backend.kv_seq_rm(2, 1, -1));
         backend.decode(&[item(6, 1, 2, 1)]).unwrap();
-        backend.kv_seq_rm(1, -1, -1);
         backend.kv_seq_cp(0, 1, -1, -1);
         assert!(backend.decode(&[item(5, 2, 1, 2)]).is_err());
         // 序列号越界、至少要属于一个序列
         assert!(backend.decode(&[item(5, 2, 7, 2)]).is_err());
         assert!(backend.decode(&[item(5, 2, 0, 0)]).is_err());
+    }
+
+    /// 拆成一个个单元再拼起来：拼错了、单元的先后乱了都要报错，不能悄悄给出一个分数
+    #[test]
+    fn a_reassembled_sequence_must_be_a_real_path_in_cell_order() {
+        let item = |token, pos| BatchItem { token, pos, seq: 0, n_seq: 1, want_logits: true };
+        let mut backend = FakeBackend::with_default_limits();
+        let mut out = [0.0];
+        // 单元 0、1 是「7 8」，单元 2、3 是「7 9」，分别由序列 10、11、12、13 占住
+        for (first, second, keeper) in [(7, 8, 10), (7, 9, 12)] {
+            backend.decode(&[item(first, 0), item(second, 1)]).unwrap();
+            for pos in 0..2 {
+                backend.kv_seq_cp(0, keeper + pos, pos, pos + 1);
+                assert!(backend.keep_row(pos as usize, keeper + pos).unwrap());
+            }
+            backend.kv_seq_rm(0, -1, -1);
+        }
+        assert_eq!((backend.seq_cells(10), backend.seq_cells(13)), (vec![0], vec![3]));
+        backend.row_logprobs(13, &[5], &mut out).unwrap();
+        assert_eq!(out[0], FakeBackend::reference_score(&[7, 9, 5], 2));
+
+        // 拼成「7 9」接着算，与从头算相同
+        backend.kv_seq_cp(12, 0, -1, -1);
+        backend.kv_seq_cp(13, 0, -1, -1);
+        backend.decode(&[item(6, 2)]).unwrap();
+        backend.logprobs(0, &[5], &mut out).unwrap();
+        assert_eq!(out[0], FakeBackend::reference_score(&[7, 9, 6, 5], 3));
+        backend.kv_seq_rm(0, -1, -1);
+        // 少了一个位置：接不上
+        backend.kv_seq_cp(13, 0, -1, -1);
+        assert!(backend.decode(&[item(6, 2)]).is_err());
+        backend.kv_seq_rm(0, -1, -1);
+
+        // 去掉「7 8」，把「7 9」依次搬到最前面，概率跟着走；序列清空以后概率就没有了
+        backend.kv_seq_rm(10, -1, -1);
+        backend.kv_seq_rm(11, -1, -1);
+        assert!(backend.row_logprobs(10, &[5], &mut out).is_err());
+        backend.kv_seq_move(12, 10).unwrap();
+        backend.kv_seq_move(13, 11).unwrap();
+        assert_eq!((backend.seq_cells(10), backend.seq_cells(11), backend.cells_used()), (vec![0], vec![1], 2));
+        backend.row_logprobs(11, &[5], &mut out).unwrap();
+        assert_eq!(out[0], FakeBackend::reference_score(&[7, 9, 5], 2));
+        assert!(backend.row_logprobs(13, &[5], &mut out).is_err());
+
+        // 新算的填进了前面空出来的单元：接在它后面的旧单元排在它前面，不能这样用
+        backend.kv_seq_rm(10, -1, -1);
+        backend.decode(&[item(7, 0)]).unwrap();
+        assert_eq!(backend.seq_cells(0), [0]);
+        backend.kv_seq_rm(0, -1, -1);
+        backend.kv_seq_move(11, 10).unwrap();
+        backend.decode(&[item(7, 0)]).unwrap();
+        backend.kv_seq_cp(10, 0, -1, -1);
+        assert_eq!(backend.seq_cells(0), [1, 0]);
+        assert!(backend.decode(&[item(6, 2)]).is_err());
     }
 
     /// 与 llama.cpp 的中止回调一样，一批是否中止只看 `should_abort`：已取消的请求在不可中止区段里照常算完，

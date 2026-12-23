@@ -9,7 +9,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 /// 必须与 `ime_llm_shim.h` 中的 `IME_LLM_ABI_VERSION` 一致
-const SHIM_ABI_VERSION: i32 = 5;
+const SHIM_ABI_VERSION: i32 = 6;
 
 const FLAG_VERBOSE: u32 = 1;
 const FLAG_NO_MMAP: u32 = 2;
@@ -71,12 +71,14 @@ mod sys {
         fn ime_llm_n_ctx(h: *const RawHandle) -> i32;
         fn ime_llm_n_batch(h: *const RawHandle) -> i32;
         fn ime_llm_n_seq_max(h: *const RawHandle) -> i32;
+        fn ime_llm_n_seq_ids(h: *const RawHandle) -> i32;
         fn ime_llm_n_outputs_max(h: *const RawHandle) -> i32;
         fn ime_llm_set_abort_callback(h: *mut RawHandle, cb: Option<AbortFn>, user: *mut c_void);
         fn ime_llm_tokenize(h: *const RawHandle, text: *const c_char, text_len: i32, out: *mut i32, cap: i32) -> i32;
         fn ime_llm_kv_clear(h: *mut RawHandle);
         fn ime_llm_kv_seq_rm(h: *mut RawHandle, seq: i32, p0: i32, p1: i32) -> i32;
         fn ime_llm_kv_seq_cp(h: *mut RawHandle, src: i32, dst: i32, p0: i32, p1: i32);
+        fn ime_llm_kv_seq_move(h: *mut RawHandle, src: i32, dst: i32) -> i32;
         fn ime_llm_decode(
             h: *mut RawHandle,
             tokens: *const i32,
@@ -87,6 +89,9 @@ mod sys {
             n: i32,
         ) -> i32;
         fn ime_llm_logprobs(h: *mut RawHandle, batch_index: i32, targets: *const i32, n_targets: i32, out: *mut f64)
+            -> i32;
+        fn ime_llm_row_keep(h: *mut RawHandle, batch_index: i32, seq: i32) -> i32;
+        fn ime_llm_row_logprobs(h: *const RawHandle, seq: i32, targets: *const i32, n_targets: i32, out: *mut f64)
             -> i32;
         fn ime_llm_generate(
             h: *mut RawHandle,
@@ -174,6 +179,10 @@ mod sys {
             unsafe { ime_llm_n_seq_max(h) }
         }
 
+        pub(super) unsafe fn n_seq_ids(&self, h: *const RawHandle) -> i32 {
+            unsafe { ime_llm_n_seq_ids(h) }
+        }
+
         pub(super) unsafe fn n_outputs_max(&self, h: *const RawHandle) -> i32 {
             unsafe { ime_llm_n_outputs_max(h) }
         }
@@ -205,6 +214,10 @@ mod sys {
             unsafe { ime_llm_kv_seq_cp(h, src, dst, p0, p1) }
         }
 
+        pub(super) unsafe fn kv_seq_move(&self, h: *mut RawHandle, src: i32, dst: i32) -> i32 {
+            unsafe { ime_llm_kv_seq_move(h, src, dst) }
+        }
+
         pub(super) unsafe fn decode(
             &self,
             h: *mut RawHandle,
@@ -227,6 +240,21 @@ mod sys {
             out: *mut f64,
         ) -> i32 {
             unsafe { ime_llm_logprobs(h, batch_index, targets, n_targets, out) }
+        }
+
+        pub(super) unsafe fn row_keep(&self, h: *mut RawHandle, batch_index: i32, seq: i32) -> i32 {
+            unsafe { ime_llm_row_keep(h, batch_index, seq) }
+        }
+
+        pub(super) unsafe fn row_logprobs(
+            &self,
+            h: *const RawHandle,
+            seq: i32,
+            targets: *const i32,
+            n_targets: i32,
+            out: *mut f64,
+        ) -> i32 {
+            unsafe { ime_llm_row_logprobs(h, seq, targets, n_targets, out) }
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -299,12 +327,14 @@ mod sys {
         n_ctx_fn: unsafe extern "C" fn(*const RawHandle) -> i32,
         n_batch_fn: unsafe extern "C" fn(*const RawHandle) -> i32,
         n_seq_max_fn: unsafe extern "C" fn(*const RawHandle) -> i32,
+        n_seq_ids_fn: unsafe extern "C" fn(*const RawHandle) -> i32,
         n_outputs_max_fn: unsafe extern "C" fn(*const RawHandle) -> i32,
         set_abort_callback_fn: unsafe extern "C" fn(*mut RawHandle, Option<AbortFn>, *mut c_void),
         tokenize_fn: unsafe extern "C" fn(*const RawHandle, *const c_char, i32, *mut i32, i32) -> i32,
         kv_clear_fn: unsafe extern "C" fn(*mut RawHandle),
         kv_seq_rm_fn: unsafe extern "C" fn(*mut RawHandle, i32, i32, i32) -> i32,
         kv_seq_cp_fn: unsafe extern "C" fn(*mut RawHandle, i32, i32, i32, i32),
+        kv_seq_move_fn: unsafe extern "C" fn(*mut RawHandle, i32, i32) -> i32,
         decode_fn: unsafe extern "C" fn(
             *mut RawHandle,
             *const i32,
@@ -315,6 +345,8 @@ mod sys {
             i32,
         ) -> i32,
         logprobs_fn: unsafe extern "C" fn(*mut RawHandle, i32, *const i32, i32, *mut f64) -> i32,
+        row_keep_fn: unsafe extern "C" fn(*mut RawHandle, i32, i32) -> i32,
+        row_logprobs_fn: unsafe extern "C" fn(*const RawHandle, i32, *const i32, i32, *mut f64) -> i32,
         generate_fn: unsafe extern "C" fn(
             *mut RawHandle,
             *const c_char,
@@ -391,14 +423,18 @@ mod sys {
                 n_ctx_fn: lookup(lib, c"ime_llm_n_ctx")?,
                 n_batch_fn: lookup(lib, c"ime_llm_n_batch")?,
                 n_seq_max_fn: lookup(lib, c"ime_llm_n_seq_max")?,
+                n_seq_ids_fn: lookup(lib, c"ime_llm_n_seq_ids")?,
                 n_outputs_max_fn: lookup(lib, c"ime_llm_n_outputs_max")?,
                 set_abort_callback_fn: lookup(lib, c"ime_llm_set_abort_callback")?,
                 tokenize_fn: lookup(lib, c"ime_llm_tokenize")?,
                 kv_clear_fn: lookup(lib, c"ime_llm_kv_clear")?,
                 kv_seq_rm_fn: lookup(lib, c"ime_llm_kv_seq_rm")?,
                 kv_seq_cp_fn: lookup(lib, c"ime_llm_kv_seq_cp")?,
+                kv_seq_move_fn: lookup(lib, c"ime_llm_kv_seq_move")?,
                 decode_fn: lookup(lib, c"ime_llm_decode")?,
                 logprobs_fn: lookup(lib, c"ime_llm_logprobs")?,
+                row_keep_fn: lookup(lib, c"ime_llm_row_keep")?,
+                row_logprobs_fn: lookup(lib, c"ime_llm_row_logprobs")?,
                 generate_fn: lookup(lib, c"ime_llm_generate")?,
             })
         }
@@ -465,6 +501,10 @@ mod sys {
             unsafe { (self.n_seq_max_fn)(h) }
         }
 
+        pub(super) unsafe fn n_seq_ids(&self, h: *const RawHandle) -> i32 {
+            unsafe { (self.n_seq_ids_fn)(h) }
+        }
+
         pub(super) unsafe fn n_outputs_max(&self, h: *const RawHandle) -> i32 {
             unsafe { (self.n_outputs_max_fn)(h) }
         }
@@ -496,6 +536,10 @@ mod sys {
             unsafe { (self.kv_seq_cp_fn)(h, src, dst, p0, p1) }
         }
 
+        pub(super) unsafe fn kv_seq_move(&self, h: *mut RawHandle, src: i32, dst: i32) -> i32 {
+            unsafe { (self.kv_seq_move_fn)(h, src, dst) }
+        }
+
         pub(super) unsafe fn decode(
             &self,
             h: *mut RawHandle,
@@ -518,6 +562,21 @@ mod sys {
             out: *mut f64,
         ) -> i32 {
             unsafe { (self.logprobs_fn)(h, batch_index, targets, n_targets, out) }
+        }
+
+        pub(super) unsafe fn row_keep(&self, h: *mut RawHandle, batch_index: i32, seq: i32) -> i32 {
+            unsafe { (self.row_keep_fn)(h, batch_index, seq) }
+        }
+
+        pub(super) unsafe fn row_logprobs(
+            &self,
+            h: *const RawHandle,
+            seq: i32,
+            targets: *const i32,
+            n_targets: i32,
+            out: *mut f64,
+        ) -> i32 {
+            unsafe { (self.row_logprobs_fn)(h, seq, targets, n_targets, out) }
         }
 
         #[allow(clippy::too_many_arguments)]
@@ -669,6 +728,7 @@ impl LlamaBackend {
                 n_ctx: shim.n_ctx(handle.as_ptr()).max(0) as usize,
                 n_batch: shim.n_batch(handle.as_ptr()).max(0) as usize,
                 n_seq_max: shim.n_seq_max(handle.as_ptr()).max(0) as usize,
+                n_seq_ids: shim.n_seq_ids(handle.as_ptr()).max(0) as usize,
                 n_outputs_max: shim.n_outputs_max(handle.as_ptr()).max(0) as usize,
             }
         };
@@ -745,6 +805,14 @@ impl LmBackend for LlamaBackend {
         unsafe { self.shim.kv_seq_cp(self.handle.as_ptr(), src, dst, p0, p1) }
     }
 
+    fn kv_seq_move(&mut self, src: i32, dst: i32) -> Result<(), LlmError> {
+        // SAFETY: 同上
+        match unsafe { self.shim.kv_seq_move(self.handle.as_ptr(), src, dst) } {
+            0 => Ok(()),
+            r => Err(LlmError::Backend(format!("把序列 {src} 搬成 {dst} 失败，返回值 {r}"))),
+        }
+    }
+
     fn decode(&mut self, batch: &[BatchItem]) -> Result<DecodeOutcome, LlmError> {
         self.buf_tokens.clear();
         self.buf_pos.clear();
@@ -798,6 +866,28 @@ impl LmBackend for LlamaBackend {
             Ok(())
         } else {
             Err(LlmError::Backend(format!("读取第 {batch_index} 行 logits 失败，返回值 {r}")))
+        }
+    }
+
+    fn keep_row(&mut self, batch_index: usize, seq: i32) -> Result<bool, LlmError> {
+        let batch_index = batch_index.min(i32::MAX as usize) as i32;
+        // SAFETY: 句柄有效，独占访问；行号和序列号由垫片检查
+        match unsafe { self.shim.row_keep(self.handle.as_ptr(), batch_index, seq) } {
+            0 => Ok(false),
+            1 => Ok(true),
+            r => Err(LlmError::Backend(format!("留下第 {batch_index} 行概率失败，返回值 {r}"))),
+        }
+    }
+
+    fn row_logprobs(&mut self, seq: i32, targets: &[i32], out: &mut [f64]) -> Result<(), LlmError> {
+        if out.len() < targets.len() || targets.len() > i32::MAX as usize {
+            return Err(LlmError::Backend("row_logprobs 参数不合法".to_string()));
+        }
+        let n = targets.len() as i32;
+        // SAFETY: `out` 至少能容纳 `targets.len()` 个元素；序列号与 token 范围由垫片检查
+        match unsafe { self.shim.row_logprobs(self.handle.as_ptr(), seq, targets.as_ptr(), n, out.as_mut_ptr()) } {
+            0 => Ok(()),
+            r => Err(LlmError::Backend(format!("读取序列 {seq} 留着的概率失败，返回值 {r}"))),
         }
     }
 
@@ -958,6 +1048,8 @@ mod tests {
         assert_eq!(resolve(256, 2, 5), Some((2, 5)));
         // 也不超过上下文长度
         assert_eq!(resolve(16, 4, 100), Some((4, 16)));
+        // 序列号一共 256 个，解码最多用一半，另一半留给引擎占住算过的 token
+        assert_eq!(resolve(4096, 1000, 8), Some((128, 128)));
         for n_ctx in [1, 2, 3, 4, 7, 8, 9, 63, 64, 256, 4096] {
             for n_seq in [1, 2, 7, 8, 9, 64, 1000, i32::MAX] {
                 for n_out in [1, 2, 8, 9, 64, 1000, i32::MAX] {
@@ -971,6 +1063,20 @@ mod tests {
         assert_eq!(resolve(0, 8, 8), None);
         assert_eq!(resolve(256, 0, 8), None);
         assert_eq!(resolve(256, 8, -1), None);
+    }
+
+    /// iOS 上引擎到动态框架里按名字找垫片的函数，链接器不知道有人要用它们：工程里没有逐个点名（`-u`）的会被去掉，
+    /// 到了手机上 AI 就整个不可用
+    #[test]
+    fn the_ios_project_keeps_every_function_looked_up_by_name() {
+        let project = concat!(env!("CARGO_MANIFEST_DIR"), "/../../platforms/ios/project.yml");
+        let project = std::fs::read_to_string(project).expect("读 platforms/ios/project.yml");
+        let names: Vec<&str> =
+            include_str!("llama.rs").split("lookup(lib, c\"").skip(1).filter_map(|rest| rest.split('"').next()).collect();
+        assert!(names.contains(&"ime_llm_decode") && names.contains(&"ime_llm_row_keep"), "{names:?}");
+        let missing: Vec<&str> =
+            names.into_iter().filter(|name| !project.contains(&format!("-u,_{name},"))).collect();
+        assert!(missing.is_empty(), "platforms/ios/project.yml 的 OTHER_LDFLAGS 里没有 {missing:?}");
     }
 
     /// 草稿指针：模型依次写出 `written`（`true` 表示标点），返回每一步之后该猜草稿里的第几个
@@ -1130,6 +1236,81 @@ mod tests {
         let limit = backend.limits().n_seq_max as i32;
         assert!(backend.decode(&[item(next[0], last + 2, 0, 0)]).is_err());
         assert!(backend.decode(&[item(next[0], last + 2, 1, limit)]).is_err());
+    }
+
+    /// 引擎把算过的 token 一个一个分开留着（[`crate::tree`]）：留着的概率和现读的一样；搬到最前面再拼回去，
+    /// 接着算出来的和没搬过时逐位相同（需设置 IME_LLM_TEST_MODEL）
+    #[test]
+    fn kept_rows_and_moved_cells_score_the_same_with_real_model() {
+        let Some(path) = std::env::var_os("IME_LLM_TEST_MODEL").filter(|p| !p.is_empty()) else {
+            eprintln!("跳过模型测试：未设置 IME_LLM_TEST_MODEL");
+            return;
+        };
+        let mut backend = LlamaBackend::load(Path::new(&path), &LlmOptions::default()).expect("加载模型");
+        let text = backend.tokenize("今天天气不错，我们一起去公园").unwrap();
+        let (&next, text) = text.split_last().unwrap();
+        let n = text.len() as i32;
+        let limits = backend.limits();
+        assert!(n >= 6 && limits.n_seq_ids as i32 > 100 + 2 * n, "{text:?} {limits:?}");
+        let targets = [next, text[0], text[1], text[2]];
+        let read = |out: Result<(), LlmError>, values: [f64; 4]| out.map(|()| values);
+        let row = |backend: &mut LlamaBackend, row: usize| {
+            let mut out = [0.0; 4];
+            read(backend.logprobs(row, &targets, &mut out), out)
+        };
+        let kept = |backend: &mut LlamaBackend, seq: i32| {
+            let mut out = [0.0; 4];
+            read(backend.row_logprobs(seq, &targets, &mut out), out)
+        };
+        let item = |token, pos, seq, want_logits| BatchItem { token, pos, seq, n_seq: 1, want_logits };
+
+        // 单元 0、1、2 先占着，这句话从单元 3 起；只要最后四个 token 之后的概率
+        backend.decode(&[item(next, 0, 1, true), item(next, 1, 1, true), item(next, 2, 1, true)]).unwrap();
+        let batch: Vec<BatchItem> = (0..n).map(|i| item(text[i as usize], i, 0, i >= n - 4)).collect();
+        backend.decode(&batch).unwrap();
+        let mut worst = 0.0f64;
+        for i in 0..n {
+            backend.kv_seq_cp(0, 100 + i, i, i + 1);
+            if i < n - 4 {
+                assert!(backend.keep_row(i as usize, 100 + i).is_err(), "没有请求 logits 的行");
+                continue;
+            }
+            let fresh = row(&mut backend, i as usize).unwrap();
+            assert!(backend.keep_row(i as usize, 100 + i).unwrap(), "这个模型留不了概率");
+            for (a, b) in fresh.iter().zip(kept(&mut backend, 100 + i).unwrap()) {
+                worst = worst.max((a - b).abs());
+            }
+        }
+        println!("[rows] 留着的和现读的概率最大相差 {worst:e} nat");
+        assert!(worst < 0.05, "{worst}");
+        backend.decode(&[item(next, n, 0, true)]).unwrap();
+        let in_place = row(&mut backend, 0).unwrap();
+        let last_row = kept(&mut backend, 100 + n - 1).unwrap();
+
+        // 前三个单元空出来，这句话挨个搬过去，再拼回序列 0 接着算
+        backend.kv_seq_rm(0, -1, -1);
+        backend.kv_seq_rm(1, -1, -1);
+        for i in 0..n {
+            backend.kv_seq_move(100 + i, 100 + n + i).unwrap();
+            backend.kv_seq_cp(100 + n + i, 0, -1, -1);
+            backend.kv_seq_rm(0, -1, -1);
+        }
+        assert_eq!(kept(&mut backend, 100 + 2 * n - 1).unwrap(), last_row, "概率没有跟着走");
+        for i in 0..n {
+            backend.kv_seq_cp(100 + n + i, 0, -1, -1);
+        }
+        backend.decode(&[item(next, n, 0, true)]).unwrap();
+        assert_eq!(row(&mut backend, 0).unwrap(), in_place, "搬过之后接着算，结果变了");
+
+        // 参数不对、没留过、释放之后：报错，不给出一个数
+        for (src, dst) in [(0, 200), (200, 0), (200, 200), (200, limits.n_seq_ids as i32), (-1, 200)] {
+            assert!(backend.kv_seq_move(src, dst).is_err(), "{src} → {dst}");
+        }
+        assert!(kept(&mut backend, 99).is_err() && kept(&mut backend, -1).is_err());
+        assert!(backend.keep_row(0, limits.n_seq_ids as i32).is_err() && backend.keep_row(1, 100).is_err());
+        backend.release_context();
+        assert!(kept(&mut backend, 100 + n).is_err());
+        assert!(backend.keep_row(0, 100).is_err() && backend.kv_seq_move(100 + n, 100).is_err());
     }
 
     /// 真实模型生成 + 打分上下文自动恢复验证（需设置 IME_LLM_TEST_MODEL）
