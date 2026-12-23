@@ -32,7 +32,7 @@
 
     <article class="doc-card" id="zh">
       <h1>AI 拼音（AI Pinyin）隐私政策</h1>
-      <div class="doc-meta">最后更新日期：2026 年 12 月 13 日 · 适用应用：AI 拼音（Bundle ID: <code>com.zengji.aipinyin</code>）</div>
+      <div class="doc-meta">最后更新日期：2026 年 12 月 23 日 · 适用应用：AI 拼音（Bundle ID: <code>com.zengji.aipinyin</code>）</div>
 
       <div class="callout">
         <strong>一句话总结：</strong>您输入的每一个字、说出的每一句话都只在您的 iPhone 本地处理。本应用<strong>不收集、不存储、不上传、不共享</strong>任何用户输入、语音录音或个人数据；键盘扩展本身<strong>完全不联网</strong>。
@@ -71,7 +71,7 @@
       <h2>4. 主应用的有限网络下载用途</h2>
       <p>只有「AI 拼音」主应用会在以下明确情形下发起只读 HTTPS 下载请求，且请求中<strong>绝不包含</strong>任何用户输入数据、音频或用户身份信息：</p>
       <ol>
-        <li>首次打开主应用或词库有更新时，从 GitHub Release 下载离线完整词库压缩包并在本地校验 SHA-256；</li>
+        <li>首次打开主应用，或词库、语言模型有更新时，从 GitHub Release 自动下载离线完整词库和用于整句选词的统计语言模型，并在本地校验 SHA-256；</li>
         <li>您在主应用「AI 选词」或「输入设置 › 语音识别方式」页面主动点击「下载」时，从模型发布方服务器（Hugging Face）下载开源 GGUF 选词模型或本地语音模型文件并在本地校验 SHA-256。</li>
       </ol>
 
@@ -84,7 +84,7 @@
 
     <article class="doc-card" id="en">
       <h1>Privacy Policy — AI Pinyin</h1>
-      <div class="doc-meta">Last Updated: December 13, 2026 · App: AI Pinyin (<code>com.zengji.aipinyin</code>)</div>
+      <div class="doc-meta">Last Updated: December 23, 2026 · App: AI Pinyin (<code>com.zengji.aipinyin</code>)</div>
 
       <div class="callout">
         <strong>Summary:</strong> Everything you type and dictate stays strictly on your iPhone. AI Pinyin collects, stores, transmits, and shares <strong>zero</strong> user data or audio. The keyboard extension makes <strong>zero</strong> network connections.
@@ -110,7 +110,7 @@
       <p>All AI context-aware disambiguation, voice recognition, and optional voice transcript polishing run strictly on your device using either Apple's on-device <code>FoundationModels</code> / offline <code>Speech</code> frameworks or user-downloaded open-source local GGUF models (Qwen2.5 / Qwen3 via <code>llama.cpp</code>, and optional SenseVoice-Small via <code>SenseVoice.cpp</code>).</p>
 
       <h2>4. Host App Read-Only Asset Downloads</h2>
-      <p>Only the host app makes read-only HTTPS requests, exclusively to download static open-source files verified by SHA-256 on device: (1) the full offline lexicon archive from GitHub Releases on initial setup, and (2) optional local GGUF language or voice recognition models from Hugging Face only when initiated by the user. No typed text, audio, or personal information is ever sent.</p>
+      <p>Only the host app makes read-only HTTPS requests, exclusively to download static open-source files verified by SHA-256 on device: (1) the full offline lexicon and a statistical language model used for sentence-level candidate ranking, downloaded automatically from GitHub Releases on initial setup and when updated, and (2) optional local GGUF language or voice recognition models from Hugging Face only when initiated by the user. No typed text, audio, or personal information is ever sent.</p>
 
       <h2>5. Contact</h2>
       <p>If you have any questions about this Privacy Policy, please visit our <a href="support.html">Support Page</a> or open an issue on <a href="https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/issues" target="_blank" rel="noopener">GitHub</a>.</p>
