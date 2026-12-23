@@ -32,10 +32,26 @@ struct HostTestView: View {
                         .keyboardType(.numberPad)
                         .accessibilityIdentifier("numberTextField")
                 }
+                Section("要求深色键盘") {
+                    DarkKeyboardField()
+                }
             }
             .navigationTitle("AI 拼音")
         }
     }
+}
+
+/// 自己要求深色键盘的输入框（主屏幕搜索、无痕浏览也是这样要求的）。SwiftUI 的 TextField 不能设 keyboardAppearance，用 UIKit 的
+private struct DarkKeyboardField: UIViewRepresentable {
+    func makeUIView(context: Context) -> UITextField {
+        let field = UITextField()
+        field.placeholder = "深色键盘"
+        field.keyboardAppearance = .dark
+        field.accessibilityIdentifier = "darkKeyboardTextField"
+        return field
+    }
+
+    func updateUIView(_ field: UITextField, context: Context) {}
 }
 
 /// UI 测试的准备工作：每次以 -hostTest 启动都把设置写成已知状态，测试之间互不影响。

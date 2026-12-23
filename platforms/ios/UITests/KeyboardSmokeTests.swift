@@ -576,17 +576,62 @@ final class KeyboardSmokeTests: XCTestCase {
         waitForText(word)
     }
 
-    /// 截图里最深像素的亮度（0 是黑，255 是白）。清楚的黑字接近 0，被模糊以后只剩一团灰
+    /// 浅色 App 里回一下主屏幕再回来，键盘仍是浅色。2026-12-23 手机上碰到：按键区忽然变成深色，
+    /// 底下系统画的那一条还是浅的，收起再唤出又好了。原因是照着输入框报的 keyboardAppearance 去覆盖系统给的深浅，
+    /// 而 App 从后台回来后，这个值常常还停在「深色」。多回来几次，因为不是每次都会错
+    func testKeyboardStaysLightAfterReturningToApp() {
+        focusAndWaitForKeyboard()
+        XCTAssertGreaterThan(brightness(of: key("q")), 200, "浅色模式下按键应是浅色")
+        for round in 1...5 {
+            XCUIDevice.shared.press(.home)
+            Thread.sleep(forTimeInterval: round.isMultiple(of: 2) ? 0.3 : 1.5)
+            app.activate()
+            XCTAssertTrue(key("q").waitForExistence(timeout: 10), "第 \(round) 次回来后键盘没有出现")
+            Thread.sleep(forTimeInterval: 0.8)
+            let light = brightness(of: key("q"))
+            if light <= 200 { screenshot("dark-after-return-\(round)") }
+            XCTAssertGreaterThan(light, 200, "第 \(round) 次从主屏幕回来，按键变成了深色")
+        }
+    }
+
+    /// 输入框自己要求深色键盘时（主屏幕搜索、无痕浏览）给深色，点到普通输入框又回到浅色
+    func testDarkFieldGetsDarkKeyboard() {
+        let dark = app.textFields["darkKeyboardTextField"]
+        XCTAssertTrue(dark.waitForExistence(timeout: 5))
+        dark.tap()
+        XCTAssertTrue(key("q").waitForExistence(timeout: 10), "键盘没有出现")
+        Thread.sleep(forTimeInterval: 0.8)
+        screenshot("dark-field")
+        XCTAssertLessThan(brightness(of: key("q")), 150, "输入框要求深色键盘，按键应是深色")
+
+        field.tap()
+        Thread.sleep(forTimeInterval: 0.8)
+        XCTAssertGreaterThan(brightness(of: key("q")), 200, "点到普通输入框后按键应回到浅色")
+    }
+
+    /// 一个控件截图的平均亮度（0 是黑，255 是白）
+    private func brightness(of element: XCUIElement) -> Int {
+        let pixels = luminance(in: element.screenshot())
+        guard !pixels.isEmpty else { return -1 }
+        return pixels.reduce(0) { $0 + Int($1) } / pixels.count
+    }
+
+    /// 截图里最深像素的亮度。清楚的黑字接近 0，被模糊以后只剩一团灰
     private func darkestLuminance(in shot: XCUIScreenshot) -> Int {
-        guard let image = shot.image.cgImage else { return 255 }
+        Int(luminance(in: shot).min() ?? 255)
+    }
+
+    /// 截图每个像素的亮度（0 是黑，255 是白）；画不出来时是空的
+    private func luminance(in shot: XCUIScreenshot) -> [UInt8] {
+        guard let image = shot.image.cgImage else { return [] }
         let width = image.width, height = image.height
         var pixels = [UInt8](repeating: 255, count: width * height)
-        pixels.withUnsafeMutableBytes { buffer in
-            let context = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
-                                    space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
-            context?.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let drawn = pixels.withUnsafeMutableBytes { buffer in
+            CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                      space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+                .map { $0.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height)) } != nil
         }
-        return Int(pixels.min() ?? 255)
+        return drawn ? pixels : []
     }
 
     /// iPhone Duo 展开内屏适配：自动启用左右两侧分离式键盘 + 左右双空格上屏 + 顶部工具栏一键合并/分离切换

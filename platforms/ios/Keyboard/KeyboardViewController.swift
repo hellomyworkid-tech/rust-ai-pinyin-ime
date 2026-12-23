@@ -355,6 +355,10 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
 
+        rootView.registerForTraitChanges([UITraitUserInterfaceStyle.self]) { [weak self] (_: KeyboardRootView, _: UITraitCollection) in
+            guard let self else { return }
+            KeyboardTrace.event("style.changed", "\(self.styleSummary) visible=\(self.isVisible)")
+        }
         registerForTraitChanges([UITraitHorizontalSizeClass.self, UITraitVerticalSizeClass.self]) { (self: Self, _) in
             guard self.isViewLoaded else { return }
             let landscape = self.traitCollection.verticalSizeClass == .compact
@@ -526,7 +530,7 @@ final class KeyboardViewController: UIInputViewController {
         isVisible = true
         didRegisterWithCoordinator = true
         KeyboardTrace.event("appear.did",
-                            "+\(KeyboardTrace.ms(since: appearStartedAt))ms sinceSpawn=\(KeyboardTrace.sinceProcessSpawnMs)ms")
+                            "+\(KeyboardTrace.ms(since: appearStartedAt))ms sinceSpawn=\(KeyboardTrace.sinceProcessSpawnMs)ms \(styleSummary)")
         LocalModelCoordinator.shared.controllerWillAppear(ObjectIdentifier(self))
 
         if currentDocumentID != nil, currentDocumentID != documentID {
@@ -676,6 +680,13 @@ final class KeyboardViewController: UIInputViewController {
         return proxy.perform(getter)?.takeUnretainedValue() as? UUID
     }
 
+    /// 诊断用：键盘现在是深是浅，以及输入框自己报的要求。两者会不一致，以前者为准（原因见 `KeyboardTheme`）
+    private var styleSummary: String {
+        let shown = rootView.traitCollection.userInterfaceStyle == .dark ? "dark" : "light"
+        let field = textDocumentProxy.keyboardAppearance == .dark ? "dark" : "light"
+        return "style=\(shown) field=\(field)"
+    }
+
     private func currentTraits() -> FieldTraits {
         let proxy = textDocumentProxy
         return FieldTraits(keyboardType: proxy.keyboardType ?? .default,
@@ -731,7 +742,6 @@ final class KeyboardViewController: UIInputViewController {
         traits = newTraits
         // 先把 documentID 置空，避免 beginField 内部 resetComposition 触发 render 时误删即将接管的记录
         documentID = nil
-        rootView.overrideUserInterfaceStyle = textDocumentProxy.keyboardAppearance == .dark ? .dark : .unspecified
         shift.reset()
         page = newTraits.startPage
         isSymbolPanelLocked = false

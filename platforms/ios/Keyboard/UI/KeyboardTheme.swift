@@ -1,6 +1,12 @@
 import UIKit
 
-/// 键盘配色，浅色 / 深色自动切换
+/// 键盘配色，浅色 / 深色自动切换。
+///
+/// 深浅只跟系统给键盘的界面风格走：输入框或 App 要求深色键盘时（例如主屏幕搜索），系统会把这个风格一起改成深色，
+/// 键盘下方由系统画的那一条也是同一个来源，两边始终一致。
+///
+/// 不要拿 `textDocumentProxy.keyboardAppearance` 去覆盖它。App 进后台时系统会把 App 短暂切成深色（给多任务界面拍快照），
+/// iOS 27.3 上这个值常常就停在那一刻的「深色」，回到前台也不更正，结果是在浅色 App 里按键区忽然变深、下方那一条还是浅的。
 enum KeyboardTheme {
     private static func dynamic(light: UIColor, dark: UIColor) -> UIColor {
         UIColor { $0.userInterfaceStyle == .dark ? dark : light }
