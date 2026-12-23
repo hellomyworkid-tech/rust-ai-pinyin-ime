@@ -289,13 +289,15 @@ final class VoicePolisherChainTests: XCTestCase {
         // 1) 无 LoRA：先过规则清洗 + 4-shot 模板
         final class Capture: @unchecked Sendable {
             var lastPrompt = ""
+            var lastDraft = ""
             var lastLora: URL?
         }
         let cap1 = Capture()
         let basePolisher = LocalLLMVoicePolisher(
             resolveModel: { LocalLLMVoicePolisher.ResolvedModel(modelURL: modelURL, loraURL: nil) },
-            generateText: { model, fixedPrompt, prompt, _ in
+            generateText: { model, fixedPrompt, prompt, draft, _ in
                 cap1.lastPrompt = fixedPrompt + prompt
+                cap1.lastDraft = draft
                 cap1.lastLora = model.loraURL
                 return "我后天下午三点到。"
             }
@@ -304,14 +306,16 @@ final class VoicePolisherChainTests: XCTestCase {
         XCTAssertEqual(out1, .polished("我后天下午三点到。"))
         XCTAssertNil(cap1.lastLora)
         XCTAssertTrue(cap1.lastPrompt.contains("原文：我后天下午三点到"), "无 LoRA 时应先经过规则清洗再送给 0.5B 底座")
+        XCTAssertEqual(cap1.lastDraft, "我后天下午三点到", "草稿就是交给模型整理的那段话")
         XCTAssertTrue(cap1.lastPrompt.contains("周三上午十点开会。"), "无 LoRA 时应附带 4-shot 护栏示例")
 
         // 2) 有 LoRA：先经 RULE 预清洗，再用精简单轮模板 + LoRA 路径 + 编辑安全护栏
         let cap2 = Capture()
         let loraPolisher = LocalLLMVoicePolisher(
             resolveModel: { LocalLLMVoicePolisher.ResolvedModel(modelURL: modelURL, loraURL: loraURL) },
-            generateText: { model, fixedPrompt, prompt, _ in
+            generateText: { model, fixedPrompt, prompt, draft, _ in
                 cap2.lastPrompt = fixedPrompt + prompt
+                cap2.lastDraft = draft
                 cap2.lastLora = model.loraURL
                 return "这个界面的布局有问题。"
             }
@@ -320,12 +324,13 @@ final class VoicePolisherChainTests: XCTestCase {
         XCTAssertEqual(out2, .polished("这个界面的布局有问题。"))
         XCTAssertEqual(cap2.lastLora, loraURL)
         XCTAssertTrue(cap2.lastPrompt.contains("待整理文本：这个界面的不局有问题"), "有 LoRA 时同样先做规则预清洗")
+        XCTAssertEqual(cap2.lastDraft, "这个界面的不局有问题")
         XCTAssertFalse(cap2.lastPrompt.contains("周三上午十点开会。"), "有专用 LoRA 时不需要冗余 few-shot")
 
         // 2b) 有 LoRA 但模型跨音篡改专名：编辑安全护栏应拒收，交由回退链落回 RULE
         let badLoraPolisher = LocalLLMVoicePolisher(
             resolveModel: { LocalLLMVoicePolisher.ResolvedModel(modelURL: modelURL, loraURL: loraURL) },
-            generateText: { _, _, _, _ in "我下周去成都出差。" }
+            generateText: { _, _, _, _, _ in "我下周去成都出差。" }
         )
         let blockedOut = await badLoraPolisher.polish("我下周去杭州出差", timing: .whileSpeaking)
         XCTAssertEqual(blockedOut, .failed, "跨音替换地名必须被 VoicePolishEditGuard 拒收")
@@ -353,7 +358,7 @@ final class VoicePolisherChainTests: XCTestCase {
                 resolveModel: { .init(modelURL: URL(fileURLWithPath: "/tmp/m.gguf"), memoryMiB: 36) },
                 isModelCached: { _ in cached },
                 availableMemory: { availableMiB * 1024 * 1024 },
-                generateText: { _, _, _, _ in "明天下午三点开会。" }
+                generateText: { _, _, _, _, _ in "明天下午三点开会。" }
             )
             let outcome = await polisher.polish("嗯那个明天下午三点开会", timing: timing)
             XCTAssertEqual(outcome, runs ? .polished("明天下午三点开会。") : .unavailable,
@@ -365,7 +370,7 @@ final class VoicePolisherChainTests: XCTestCase {
         let log = Log()
         let polisher = LocalLLMVoicePolisher(
             resolveModel: { .init(modelURL: URL(fileURLWithPath: "/tmp/m.gguf")) },
-            generateText: { _, _, prompt, _ in
+            generateText: { _, _, prompt, _, _ in
                 log.add(prompt.isEmpty ? "准备" : "整理")
                 return prompt.isEmpty ? "" : "明天下午三点开会。"
             },
@@ -384,7 +389,7 @@ final class VoicePolisherChainTests: XCTestCase {
         let log = Log()
         let polisher = LocalLLMVoicePolisher(
             resolveModel: { .init(modelURL: URL(fileURLWithPath: "/tmp/m.gguf")) },
-            generateText: { _, _, _, _ in
+            generateText: { _, _, _, _, _ in
                 log.add("开始")
                 Thread.sleep(forTimeInterval: 0.03)
                 log.add("结束")
@@ -402,7 +407,7 @@ final class VoicePolisherChainTests: XCTestCase {
         let stop = DispatchSemaphore(value: 0)
         let polisher = LocalLLMVoicePolisher(
             resolveModel: { .init(modelURL: URL(fileURLWithPath: "/tmp/m.gguf")) },
-            generateText: { _, _, _, _ in stop.wait(timeout: .now() + 5) == .success ? nil : "没有被停下" },
+            generateText: { _, _, _, _, _ in stop.wait(timeout: .now() + 5) == .success ? nil : "没有被停下" },
             cancelGeneration: { stop.signal() }
         )
         let start = ContinuousClock.now
@@ -418,7 +423,7 @@ final class VoicePolisherChainTests: XCTestCase {
         // 1) 截图二回放：LoRA 漏删实词「这个东西」被 EditGuard 拒收后，回退规则仍能稳定去掉「。呃，」
         let rejectingLora = LocalLLMVoicePolisher(
             resolveModel: { LocalLLMVoicePolisher.ResolvedModel(modelURL: modelURL, loraURL: loraURL) },
-            generateText: { _, _, _, _ in "我上网查了一下，他能。问一个。9公分。" }
+            generateText: { _, _, _, _, _ in "我上网查了一下，他能。问一个。9公分。" }
         )
         let chain1 = FallbackVoicePolisher(
             apple: StubModel(available: false, result: nil),
@@ -465,7 +470,7 @@ final class VoicePolisherChainTests: XCTestCase {
 
             let badBaseLocal = LocalLLMVoicePolisher(
                 resolveModel: { LocalLLMVoicePolisher.ResolvedModel(modelURL: modelURL, loraURL: nil) },
-                generateText: { _, _, _, _ in bad }
+                generateText: { _, _, _, _, _ in bad }
             )
             let cLocal = FallbackVoicePolisher(apple: StubModel(available: false, result: nil), local: badBaseLocal)
             let resLocal = await cLocal.polish(orig)

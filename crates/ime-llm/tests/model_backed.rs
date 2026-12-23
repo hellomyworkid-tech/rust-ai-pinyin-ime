@@ -15,6 +15,7 @@
 //!   - Qwen2.5-0.5B q4_k_m：ggml 按一次解码的 token 数选不同的矩阵乘法内核，得分随之不同。
 //!     macOS 本机构建下，本文件的用例最大相差 0.32 nat，900 次随机调用最大相差 0.81 nat（所以默认值取 1.0）；
 //!     按 iOS 的编译选项（armv8.4-a，无 i8mm）构建时同样的 900 次调用最大相差 0.000003 nat
+//!   - iOS 版 2026-12-23 起用的 Qwen2.5-0.5B 文件：两种构建都不是逐位一致，本文件的用例最大相差 0.80 nat
 #![cfg(feature = "llama")]
 
 use ime_llm::{phys_footprint_bytes, LlmError, LlmOptions, LlmScorer};
@@ -163,6 +164,42 @@ fn more_candidates_than_parallel_sequences() {
     assert!(matches!(err, LlmError::ContextOverflow { .. }), "{err:?}");
     let again = scorer.score(context, &candidates).unwrap();
     assert!(max_abs_diff(&batched, &again) <= tolerance());
+}
+
+/// 只有一部分候选相同的开头也只解码一次，得分仍和每个候选从头单独算的一样
+#[test]
+fn beginning_shared_by_some_candidates_is_decoded_once() {
+    let Some((_guard, shared)) = shared() else { return };
+    let scorer = &shared.scorer;
+    let context = "周末天气不错，我们";
+    let candidates = [
+        "明天上午去公园玩",
+        "明天上午去公园完",
+        "后天上午去公园玩",
+        "明天上午去工元玩",
+        "明天下午去公园玩",
+        "明天上午",
+    ];
+    let naive = scorer.score_naive(context, &candidates).unwrap();
+    let separately = scorer.last_stats();
+    scorer.clear_cache();
+    let (merged, eos) = scorer.score_with_eos(context, &candidates).unwrap();
+    let stats = scorer.last_stats();
+    let d = max_abs_diff(&naive, &merged);
+    assert!(d <= tolerance(), "差值 {d:.4}\nnaive  {naive:?}\nmerged {merged:?}");
+    // 句末增量 = 在这个候选后面再写「。」的对数概率：单独算一遍来对照
+    for (candidate, delta) in candidates.iter().zip(&eos) {
+        let alone = scorer.score_naive(context, &[candidate.to_string(), format!("{candidate}。")]).unwrap()[1];
+        assert!((alone - delta).abs() <= tolerance(), "「{candidate}」的句末增量 {delta:.4}，单独算是 {alone:.4}");
+    }
+    // 不合并时每个候选在公共前缀之后各算各的；这里还多算了句末那一个 token，仍然少得多
+    scorer.clear_cache();
+    scorer.score(context, &candidates).unwrap();
+    let branches = separately.branch_tokens_decoded - candidates.len() * separately.common_prefix_tokens;
+    let merged_branches = scorer.last_stats().branch_tokens_decoded;
+    println!("[merge] {} 个候选的分支：各算各的 {branches} 个 token，合并后 {merged_branches} 个（带句末 {} 个），差值 {d:.5}",
+        candidates.len(), stats.branch_tokens_decoded);
+    assert!(merged_branches * 4 <= branches * 3, "合并后 {merged_branches} 个，各算各的 {branches} 个");
 }
 
 #[test]

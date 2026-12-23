@@ -860,6 +860,7 @@ fn c_abi_tolerates_null_and_bad_arguments() {
         assert!(!ime_engine_is_composing(null));
         assert!(!ime_engine_is_english(null));
         ime_engine_set_context(null, std::ptr::null());
+        ime_engine_hold_ai(null, true);
         ime_engine_reset(null);
         ime_engine_set_ai_notify(null, None, std::ptr::null_mut());
         ime_engine_free(null);
@@ -1401,6 +1402,52 @@ fn local_model_fixes_the_homophone_by_context() {
     engine.set_context(Some("我对天发誓这是我的"));
     type_letters(&engine, "gongyuan");
     engine.reset();
+}
+
+/// 真模型：手指按在下一个字母键上时先停下，没打出字母就接着算；每个键都这样停一下，最后的首选和不停时一样
+#[test]
+fn local_model_pauses_while_the_next_key_is_pressed() {
+    let Some(model) = std::env::var_os("IME_LLM_TEST_MODEL") else {
+        eprintln!("跳过：没有设置 IME_LLM_TEST_MODEL");
+        return;
+    };
+    if !ImeEngine::llm_supported() {
+        eprintln!("跳过：这个构建没有启用 llama 特性");
+        return;
+    }
+    let _turn = real_model_test_turn();
+    let engine = engine();
+    let (tx, rx) = mpsc::channel();
+    let tx = Mutex::new(tx);
+    engine.set_notify(Some(Arc::new(move || {
+        let _ = tx.lock().unwrap().send(());
+    })));
+    engine.load_llm(std::path::Path::new(&model), 0).expect("load model");
+    let top = || json(&engine.refresh_after_ai())["visible_candidates"][0]["text"].clone();
+
+    engine.set_context(Some("我对天发誓这是我的"));
+    type_letters(&engine, "shiyan");
+    engine.hold_ai(true);
+    assert!(rx.recv_timeout(Duration::from_millis(150)).is_err(), "停着的时候不该出结果");
+    assert!(engine.ai_result_pending());
+    engine.hold_ai(false);
+    rx.recv_timeout(Duration::from_secs(20)).expect("接着算完应当触发刷新回调");
+    assert_eq!(top(), "誓言");
+    engine.reset();
+
+    engine.set_context(Some("他在婚礼上许下了"));
+    for c in "shiyan".chars() {
+        engine.hold_ai(true);
+        std::thread::sleep(Duration::from_millis(30));
+        engine.key(IME_KEY_CHAR, c as u32);
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    while engine.ai_result_pending() {
+        rx.recv_timeout(Duration::from_secs(20)).expect("模型结果应当触发刷新回调");
+    }
+    assert_eq!(top(), "誓言");
+    engine.reset();
+    engine.unload_llm();
 }
 
 /// 真模型：键盘收起时只释放推理上下文（`ime_trim_local_model_context`），模型仍挂在引擎上；

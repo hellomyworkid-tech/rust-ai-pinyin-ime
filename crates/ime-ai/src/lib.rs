@@ -356,6 +356,13 @@ impl DualModeAiOrchestrator {
         self.inprocess.lookup_or_request(None, &mut |d| Self::dispatch_inprocess(tx, d));
     }
 
+    /// 手指按到下一个字母键上（`true`）：字母要等抬起才打出来，那时在途的打分就作废了，先停下省电。
+    /// 这一下没有打出字母（`false`）就接着算。下一次重排时自动继续，不必另外传 `false`。
+    /// 只影响进程内打分器。
+    pub fn hold_llm_work(&self, held: bool) {
+        self.inprocess.hold(held);
+    }
+
     fn dispatch_inprocess(tx: &mpsc::Sender<AsyncJob>, dispatch: InProcessDispatch) {
         let _ = tx.send(match dispatch {
             InProcessDispatch::Score(job) => AsyncJob::Score(job),

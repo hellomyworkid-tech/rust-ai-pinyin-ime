@@ -15,6 +15,7 @@ final class RecordingEngine: IMEEngine {
         case predictNextWords(Int)
         case commitFullSentence
         case refreshAfterAI
+        case holdAI(Bool)
         case setContext(String?)
         case reset
         case deliverChoice(UInt64, String?)
@@ -162,6 +163,10 @@ final class RecordingEngine: IMEEngine {
         // 与真引擎一样先回到第 0 页
         pageIndex = 0
         return currentView()
+    }
+
+    func holdAI(_ held: Bool) {
+        calls.append(.holdAI(held))
     }
 
     func setContext(_ textBeforeCursor: String?) {

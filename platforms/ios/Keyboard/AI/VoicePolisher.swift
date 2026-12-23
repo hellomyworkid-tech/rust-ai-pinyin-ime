@@ -229,8 +229,11 @@ final class LocalLLMVoicePolisher: VoicePolishModel {
     }
 
     typealias ModelResolver = @MainActor () -> ResolvedModel?
-    /// 完整的提示词是 `fixedPrompt` 接 `prompt`；`prompt` 为空表示只做准备
-    typealias Generator = @Sendable (_ model: ResolvedModel, _ fixedPrompt: String, _ prompt: String, _ maxTokens: Int32) -> String?
+    /// 完整的提示词是 `fixedPrompt` 接 `prompt`；`prompt` 为空表示只做准备。
+    /// `draft` 是还没整理的原话：整理好的文字大多照抄它，模型拿它当草稿，一次能写好几个词
+    typealias Generator = @Sendable (
+        _ model: ResolvedModel, _ fixedPrompt: String, _ prompt: String, _ draft: String, _ maxTokens: Int32
+    ) -> String?
 
     /// 提示词加输出最多约 400 个 token
     nonisolated private static let contextSize: Int32 = 512
@@ -296,12 +299,13 @@ final class LocalLLMVoicePolisher: VoicePolishModel {
         self.releaseMemory = releaseMemory
     }
 
-    nonisolated static let generateWithRustEngine: Generator = { model, fixedPrompt, prompt, maxTokens in
+    nonisolated static let generateWithRustEngine: Generator = { model, fixedPrompt, prompt, draft, maxTokens in
         RustEngine.generateWithLocalModel(
             modelURL: model.modelURL,
             loraURL: model.loraURL,
             fixedPrefix: fixedPrompt,
             prompt: prompt,
+            draft: draft,
             contextSize: contextSize,
             maxTokens: maxTokens,
             stop: "<|im_end|>"
@@ -359,7 +363,7 @@ final class LocalLLMVoicePolisher: VoicePolishModel {
 
     func prewarm() {
         guard let model = usableModel(.whileSpeaking) else { return }
-        start(model, prompt: "", maxTokens: 1, priority: VoicePolishTiming.whileSpeaking.priority)
+        start(model, prompt: "", draft: "", maxTokens: 1, priority: VoicePolishTiming.whileSpeaking.priority)
     }
 
     func polish(_ text: String, timing: VoicePolishTiming) async -> VoicePolishOutcome {
@@ -367,7 +371,8 @@ final class LocalLLMVoicePolisher: VoicePolishModel {
         // v2 实测（dev +2、test +1）表明先经过确定性口语规则预清洗再交给本地模型（含 LoRA 与底座）效果更稳、耗时更低
         let input = VoiceRulePolisher.polish(text)
         let maxTokens = Int32(min(220, max(48, VoicePolishGuard.contentCount(input) * 2 + 24)))
-        let run = start(model, prompt: Self.prompt(for: input, model: model), maxTokens: maxTokens, priority: timing.priority)
+        let prompt = Self.prompt(for: input, model: model)
+        let run = start(model, prompt: prompt, draft: input, maxTokens: maxTokens, priority: timing.priority)
         guard let raw = await run.value(until: timing.deadline) else {
             Self.logger.info("voice_polish_local outcome=timeout_or_nil lora=\(model.loraURL != nil ? 1 : 0) inChars=\(input.count)")
             return .failed
@@ -392,13 +397,15 @@ final class LocalLLMVoicePolisher: VoicePolishModel {
 
     /// 在后台跑一次模型，排在上一次后面
     @discardableResult
-    private func start(_ model: ResolvedModel, prompt: String, maxTokens: Int32, priority: TaskPriority) -> Task<String?, Never> {
+    private func start(
+        _ model: ResolvedModel, prompt: String, draft: String, maxTokens: Int32, priority: TaskPriority
+    ) -> Task<String?, Never> {
         let fixedPrompt = Self.fixedPrompt(for: model)
         let previous = lastRun, generateText = generateText, cancelGeneration = cancelGeneration
         let run = Task.detached(priority: priority) {
             await withTaskCancellationHandler {
                 _ = await previous?.value
-                return Task.isCancelled ? nil : generateText(model, fixedPrompt, prompt, maxTokens)
+                return Task.isCancelled ? nil : generateText(model, fixedPrompt, prompt, draft, maxTokens)
             } onCancel: {
                 cancelGeneration()
             }

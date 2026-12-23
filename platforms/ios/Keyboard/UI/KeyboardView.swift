@@ -5,6 +5,9 @@ protocol KeyboardViewDelegate: AnyObject {
     func keyboardView(_ keyboardView: KeyboardView, didTrigger action: KeyAction)
     /// 有键被按下（用于按键音、触感）
     func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView)
+    /// 手指按到字母键上，抬起就会打出一个字母（true）；抬起了、改成上划或者触摸被取消了（false）。
+    /// 总在同一次触摸打出的键（`didTrigger`）之后通知；有键打出而手指还按在字母键上时会再通知一次 true
+    func keyboardView(_ keyboardView: KeyboardView, isLetterComing: Bool)
     /// 长按空格进入 / 退出触控板光标控制模式
     func keyboardView(_ keyboardView: KeyboardView, didChangeTrackpadActive active: Bool)
     /// 触控板滑动产生的光标步进（负值向左，正值向右）
@@ -18,6 +21,7 @@ protocol KeyboardViewDelegate: AnyObject {
 }
 
 extension KeyboardViewDelegate {
+    func keyboardView(_ keyboardView: KeyboardView, isLetterComing: Bool) {}
     func keyboardView(_ keyboardView: KeyboardView, didChangeTrackpadActive active: Bool) {}
     func keyboardView(_ keyboardView: KeyboardView, didMoveCursorBy offset: Int) {}
     func keyboardView(_ keyboardView: KeyboardView, didSelectT9Punctuation symbol: String) {}
@@ -106,6 +110,7 @@ final class KeyboardView: UIView {
     private var repeatTimer: Timer?
     private var spaceTrackpadTimer: Timer?
     private(set) var isTrackpadActive = false
+    private var isLetterComing = false
 
     static let repeatDelay: TimeInterval = 0.45
     static let repeatInterval: TimeInterval = 0.08
@@ -517,6 +522,7 @@ final class KeyboardView: UIView {
                 delegate?.keyboardView(self, didTrigger: action)
             }
         }
+        notifyLetterComing(again: !outcome.triggered.isEmpty)
         syncPressedStates()
         if let p = outcome.preview {
             showPreview(for: p.keyIndex, action: p.action)
@@ -532,6 +538,13 @@ final class KeyboardView: UIView {
         }
     }
 
+    private func notifyLetterComing(again: Bool = false) {
+        let coming = touchTracker.isLetterComing
+        guard coming != isLetterComing || (coming && again) else { return }
+        isLetterComing = coming
+        delegate?.keyboardView(self, isLetterComing: coming)
+    }
+
     /// 供控制器在收起键盘时安全终止长按计时、触控板状态与高亮键帽
     func cancelActiveTouches() {
         cancelAllTouches()
@@ -541,6 +554,7 @@ final class KeyboardView: UIView {
         stopRepeating()
         stopSpaceTrackpadTimer()
         touchTracker.cancelAll()
+        notifyLetterComing()
         setTrackpadActive(false)
         for i in 0..<keyViews.count {
             keyViews[i].isPressed = false

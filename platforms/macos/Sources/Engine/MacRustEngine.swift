@@ -143,6 +143,7 @@ final class MacRustEngine {
         loraScale: Float = 1.0,
         fixedPrefix: String? = nil,
         prompt: String,
+        draft: String? = nil,
         contextSize: Int32 = 768,
         maxTokens: Int32 = 160,
         stop: String? = "<|im_end|>"
@@ -150,7 +151,7 @@ final class MacRustEngine {
         guard ime_llm_supported() else { return nil }
         var errorMessage: UnsafeMutablePointer<CChar>?
         let raw = ime_local_llm_generate(
-            modelURL.path, loraURL?.path, loraScale, fixedPrefix, prompt, contextSize, maxTokens, stop, &errorMessage
+            modelURL.path, loraURL?.path, loraScale, fixedPrefix, prompt, draft, contextSize, maxTokens, stop, &errorMessage
         )
         if let errorMessage {
             ime_string_free(errorMessage)

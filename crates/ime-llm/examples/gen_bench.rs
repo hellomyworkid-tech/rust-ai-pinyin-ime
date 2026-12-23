@@ -22,6 +22,9 @@ struct PromptRecord {
     #[serde(default)]
     prefix: Option<String>,
     prompt: String,
+    /// 预计输出会大段照抄的原文（可省略）：给了就和键盘一样拿它当草稿
+    #[serde(default)]
+    draft: Option<String>,
     #[serde(default = "default_max_tokens")]
     max_tokens: u32,
 }
@@ -155,6 +158,7 @@ fn main() {
             lora_path: lora_path.clone(),
             lora_scale: 1.0,
             fixed_prefix: first.prefix.clone(),
+            draft: first.draft.clone(),
         };
         let t_w = Instant::now();
         let warm_res = scorer.generate(&first.prompt, &warm_opts);
@@ -195,6 +199,7 @@ fn main() {
             lora_path: lora_path.clone(),
             lora_scale: 1.0,
             fixed_prefix: rec.prefix.clone(),
+            draft: rec.draft.clone(),
         };
         let t0 = Instant::now();
         let res = scorer.generate(&rec.prompt, &gen_opts);

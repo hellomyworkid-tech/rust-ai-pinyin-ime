@@ -1156,6 +1156,10 @@ extension KeyboardViewController: KeyboardViewDelegate {
         feedback.keyDown()
     }
 
+    func keyboardView(_ keyboardView: KeyboardView, isLetterComing: Bool) {
+        input.holdAI(isLetterComing)
+    }
+
     func keyboardView(_ keyboardView: KeyboardView, didChangeTrackpadActive active: Bool) {
         ensureSettingsLoaded()
         if active {

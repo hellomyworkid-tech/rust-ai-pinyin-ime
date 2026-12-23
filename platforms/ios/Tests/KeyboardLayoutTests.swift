@@ -194,6 +194,89 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(tracker.end(id: 10).triggered, [.letter("w")])
     }
 
+    /// 手指按在字母键上时让 AI 先停下：只有抬手会打出字母的触摸才算，改成上划、取消触摸、按别的键都不算
+    func testHoldsAIWhileALetterIsComing() {
+        final class Bridge: KeyboardViewDelegate {
+            let controller: InputController
+            init(_ controller: InputController) { self.controller = controller }
+            func keyboardView(_ keyboardView: KeyboardView, didTrigger action: KeyAction) {
+                if case .letter(let c) = action { controller.typeLetter(c) }
+            }
+            func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView) {}
+            func keyboardView(_ keyboardView: KeyboardView, isLetterComing: Bool) { controller.holdAI(isLetterComing) }
+        }
+        let engine = RecordingEngine()
+        let controller = InputController(makeEngine: { engine })
+        controller.output = RecordingTextOutput()
+        controller.apply(IMESettings())
+        controller.typeLetter("n")
+
+        let bounds = CGRect(x: 0, y: 0, width: 402, height: 216)
+        let keyboard = KeyboardView(frame: bounds)
+        let bridge = Bridge(controller)
+        keyboard.delegate = bridge
+        keyboard.apply(KeyboardView.Config())
+        keyboard.layoutIfNeeded()
+        let rows = KeyboardLayout.rows(for: .letters, chineseMode: true, showsGlobe: false)
+        var metrics = KeyboardGeometry.Metrics.portrait
+        metrics.rowGap = max(4, (bounds.height / CGFloat(rows.count) * 0.2).rounded())
+        let frames = KeyboardGeometry.layout(rows: rows, in: bounds, metrics: metrics)
+        func center(_ action: KeyAction) -> CGPoint {
+            let i = rows.flatMap { $0 }.firstIndex { $0.action == action }!
+            return CGPoint(x: frames[i].frame.midX, y: frames[i].frame.midY)
+        }
+        /// 从上次看过之后引擎收到了哪些按键和暂停
+        var seen = engine.calls.count
+        func calls() -> [RecordingEngine.Call] {
+            defer { seen = engine.calls.count }
+            return engine.calls[seen...].filter {
+                switch $0 {
+                case .handle, .holdAI: return true
+                default: return false
+                }
+            }
+        }
+        let q = center(.letter("q")), w = center(.letter("w"))
+
+        // 点按：按下就停，字母打出来以后不再停
+        keyboard.dispatchTouchBegin(id: 1, at: q)
+        XCTAssertEqual(calls(), [.holdAI(true)])
+        keyboard.dispatchTouchEnd(id: 1)
+        XCTAssertEqual(calls(), [.handle(.character("q")), .holdAI(false)])
+
+        // 第二指按下时第一指的字母先打出来，之后再停：反过来的话，处理字母会把暂停解除掉
+        keyboard.dispatchTouchBegin(id: 2, at: q)
+        _ = calls()
+        keyboard.dispatchTouchBegin(id: 3, at: w)
+        XCTAssertEqual(calls(), [.handle(.character("q")), .holdAI(true)])
+        keyboard.dispatchTouchEnd(id: 2)
+        XCTAssertEqual(calls(), [])
+        keyboard.dispatchTouchEnd(id: 3)
+        XCTAssertEqual(calls(), [.handle(.character("w")), .holdAI(false)])
+
+        // 上划改打数字：接着算；滑回来又变成字母：再停
+        keyboard.dispatchTouchBegin(id: 4, at: q)
+        _ = calls()
+        keyboard.dispatchTouchMove(id: 4, to: CGPoint(x: q.x, y: q.y - 24))
+        XCTAssertEqual(calls(), [.holdAI(false)])
+        keyboard.dispatchTouchMove(id: 4, to: q)
+        XCTAssertEqual(calls(), [.holdAI(true)])
+
+        // 触摸被系统取消，或者键盘把触摸全部作废：接着算
+        keyboard.dispatchTouchEnd(id: 4, trigger: false)
+        XCTAssertEqual(calls(), [.holdAI(false)])
+        keyboard.dispatchTouchBegin(id: 5, at: q)
+        keyboard.cancelActiveTouches()
+        XCTAssertEqual(calls(), [.holdAI(true), .holdAI(false)])
+
+        // 别的键要用到 AI 的结果（空格、标点上屏首选），不停
+        for action in [KeyAction.space, .symbol(","), .backspace, .shift] {
+            keyboard.dispatchTouchBegin(id: 6, at: center(action))
+            keyboard.dispatchTouchEnd(id: 6)
+            XCTAssertEqual(calls(), [], "\(action)")
+        }
+    }
+
     func testPostureDetectsIPhoneDuoFoldedVsUnfolded() {
         // 直板机竖屏（iPhone 18 Pro 402pt / Pro Max 440pt）
         XCTAssertFalse(KeyboardPosture.isUnfolded(horizontalIsRegular: false, verticalIsCompact: false, width: 402))

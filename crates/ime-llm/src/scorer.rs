@@ -151,6 +151,17 @@ impl LlmScorer {
         self.cancel.cancel();
     }
 
+    /// 暂停（`true`）/ 继续（`false`）候选分支的解码，见 [`CancelFlag::hold`]：正在执行的打分停下来不占处理器，
+    /// 之后发起的也停在候选分支之前，最多停 [`crate::backend::HOLD_MAX`]。公共前缀和文本生成不受影响。
+    /// 不获取内部锁，可在任意线程随时调用。
+    pub fn hold(&self, held: bool) {
+        if held {
+            self.cancel.hold();
+        } else {
+            self.cancel.resume();
+        }
+    }
+
     /// 丢弃跨调用保留的 KV 缓存（例如切换输入框之后）
     pub fn clear_cache(&self) {
         self.lock().invalidate();
@@ -237,6 +248,10 @@ impl CandidateScorer for LlmScorer {
 
     fn cancel(&self) {
         LlmScorer::cancel(self);
+    }
+
+    fn hold(&self, held: bool) {
+        LlmScorer::hold(self, held);
     }
 }
 

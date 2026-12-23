@@ -22,6 +22,8 @@
 //! - **同一个键再次重排**（候选窗刷新、光标移动）：在途的工作继续，不重复投递；
 //! - **键变了或不再需要结果**：在途的打分通过 [`CandidateScorer::cancel`] 中途退出；等待中的宿主请求作废，
 //!   宿主收到 [`ChooserEvent::Cancel`]，之后为该编号送达的答复返回 [`ChooserDelivery::Stale`]；
+//! - **下一个键已经按下、字母还没打出来**（[`crate::DualModeAiOrchestrator::hold_llm_work`]）：在途的打分多半马上作废，
+//!   先通过 [`CandidateScorer::hold`] 停下省电；字母打出来时它被取消，没打出来就接着算；
 //! - **任务不会堆积**：后台线程每次只取队列里最新的一个任务，较早的直接丢弃。即使打分器完全不响应取消，
 //!   同一时刻也至多一个任务在执行、一个在排队；宿主一侧同一时刻至多一个等待中的请求；
 //! - **取消来得太晚**（后台线程刚通过过期检查、还没进入 `score`，取消就已发出）：这次打分会跑完，
@@ -121,6 +123,11 @@ pub trait CandidateScorer: Send + Sync {
     /// 协作式取消：让所有在此之前发起、尚未完成的 [`CandidateScorer::score`] 尽快返回
     /// [`ScoreError::Cancelled`]，并且不影响之后发起的请求。在击键线程上调用，不得阻塞。
     fn cancel(&self);
+
+    /// `true`：结果多半用不上了，在途的和之后发起的打分先停下，不占处理器；`false`：接着算。
+    /// 停下时仍要响应 [`Self::cancel`]，并且过一小段时间要自己接着算，不能一直等 `false`。
+    /// 默认什么也不做（照常算完）。在击键线程上调用，不得阻塞。
+    fn hold(&self, _held: bool) {}
 }
 
 /// 发给宿主选词器的一次请求
@@ -1382,11 +1389,13 @@ impl InProcessShared {
                 (None, None) => true,
                 _ => false,
             };
+            if !unchanged && state.scoring.take().is_some() {
+                // 更新的击键让在途的打分失去意义：让它在推理中途退出，后台线程才能尽快处理最新请求
+                scorer.cancel();
+            }
+            // 按下按键时的暂停到这次击键为止。先取消再继续，作废的打分就不会又算一截
+            scorer.hold(false);
             if !unchanged {
-                if state.scoring.take().is_some() {
-                    // 更新的击键让在途的打分失去意义：让它在推理中途退出，后台线程才能尽快处理最新请求
-                    scorer.cancel();
-                }
                 if let Some(r) = request {
                     let job_id = Self::next_id(&mut state);
                     state.scoring = Some((job_id, r.cache_key.clone(), epoch));
@@ -1442,6 +1451,13 @@ impl InProcessShared {
             }
         }
         cached
+    }
+
+    /// 击键线程：暂停 / 继续在途的打分（没有打分器时什么也不做）。下一次 [`Self::lookup_or_request`] 自动继续
+    pub(crate) fn hold(&self, held: bool) {
+        if let Some(scorer) = &self.lock().scorer {
+            scorer.hold(held);
+        }
     }
 
     /// 后台线程：执行一次打分任务。打分器 panic 时只清理这一个任务，后台线程继续工作

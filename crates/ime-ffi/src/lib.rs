@@ -57,7 +57,9 @@ use std::time::{Duration, Instant, SystemTime};
 /// 5：新增 `ime_local_llm_generate`、`ime_local_llm_cancel_generate`（端侧文本生成与可选 LoRA 挂载）
 /// 6：新增九宫格（T9）输入模式（`t9_mode` 配置项、`t9_syllables` 视图字段、`ime_engine_select_t9_syllable`）与空闲上下文联想 `ime_engine_predict_next`
 /// 7：`ime_local_llm_generate` 新增 `fixed_prefix`（每次都一样的提示词开头，算好后留着复用）
-pub const IME_FFI_ABI_VERSION: i32 = 7;
+/// 8：`ime_local_llm_generate` 新增 `draft`（预计输出会大段照抄的原文，拿来加快生成）；
+/// 新增 `ime_engine_hold_ai`（手指按下字母键时先停下快要作废的 AI 计算）
+pub const IME_FFI_ABI_VERSION: i32 = 8;
 
 pub const IME_KEY_CHAR: i32 = 0;
 pub const IME_KEY_SPACE: i32 = 1;
@@ -676,6 +678,12 @@ impl ImeEngine {
             &[]
         };
         view::candidates_json(all, offset, count.min(MAX_CANDIDATES_PER_CALL))
+    }
+
+    /// 手指按到一个字母键上（`true`）：字母抬起才打出来，那时正在算的 AI 结果就作废了，先停下省电。
+    /// 这一下没有打出字母（改成上划、触摸被系统取消）时传 `false` 接着算。处理下一次按键时、或者过 0.3 秒自动继续
+    pub fn hold_ai(&self, held: bool) {
+        self.session().ai.hold_llm_work(held);
     }
 
     /// 异步 AI 结果到达后重排候选，返回新视图。引擎先回到第 0 页：状态机在「用户正在翻页」时
@@ -1799,6 +1807,16 @@ pub unsafe extern "C" fn ime_engine_ai_pending(engine: *const ime_engine) -> boo
 }
 
 /// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_hold_ai(engine: *mut ime_engine, held: bool) {
+    // SAFETY: 调用方保证指针有效
+    if let Some(engine) = unsafe { engine.as_ref() } {
+        let _ = catch_unwind(AssertUnwindSafe(|| engine.hold_ai(held)));
+    }
+}
+
+/// # Safety
 /// `engine` 必须是 NULL 或有效的引擎指针；`settings_json` 必须是 NULL 或以 NUL 结尾的字符串
 #[no_mangle]
 pub unsafe extern "C" fn ime_engine_configure(
@@ -2000,7 +2018,8 @@ pub unsafe extern "C" fn ime_is_local_model_cached(model_path: *const c_char) ->
 }
 
 /// # Safety
-/// `model_path` 与 `prompt` 必须是以 NUL 结尾的 UTF-8 字符串；`lora_path`、`fixed_prefix`、`stop_str`、`error_out` 可为 NULL
+/// `model_path` 与 `prompt` 必须是以 NUL 结尾的 UTF-8 字符串；`lora_path`、`fixed_prefix`、`draft`、`stop_str`、
+/// `error_out` 可为 NULL
 #[no_mangle]
 pub unsafe extern "C" fn ime_local_llm_generate(
     model_path: *const c_char,
@@ -2008,6 +2027,7 @@ pub unsafe extern "C" fn ime_local_llm_generate(
     lora_scale: f32,
     fixed_prefix: *const c_char,
     prompt: *const c_char,
+    draft: *const c_char,
     n_ctx: i32,
     max_tokens: i32,
     stop_str: *const c_char,
@@ -2022,18 +2042,15 @@ pub unsafe extern "C" fn ime_local_llm_generate(
             let lora = unsafe { borrow_str(lora_path) }
                 .filter(|s| !s.is_empty())
                 .map(PathBuf::from);
-            let stop = unsafe { borrow_str(stop_str) }
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
+            let owned = |s: Option<&str>| s.filter(|s| !s.is_empty()).map(str::to_string);
             let opts = GenerateOptions {
                 context_size: if n_ctx <= 0 { 768 } else { n_ctx as u32 },
                 max_tokens: if max_tokens <= 0 { 160 } else { max_tokens as u32 },
-                stop,
+                stop: owned(unsafe { borrow_str(stop_str) }),
                 lora_path: lora,
                 lora_scale: if lora_scale > 0.0 { lora_scale } else { 1.0 },
-                fixed_prefix: unsafe { borrow_str(fixed_prefix) }
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string),
+                fixed_prefix: owned(unsafe { borrow_str(fixed_prefix) }),
+                draft: owned(unsafe { borrow_str(draft) }),
             };
             catch_unwind(AssertUnwindSafe(|| {
                 local_llm_generate(Path::new(model), prompt_str, &opts)

@@ -13,8 +13,11 @@
 //!    取消在块与块之间生效，算完的块留在缓存里。前缀只取决于上文，同一上文下的下一次击键要的是同一段前缀，
 //!    所以正在算的那一块不扔掉；否则击键间隔短于一块的解码时间时，快速打字会让前缀永远算不完
 //!    （手机上 2 个性能核大约就是这个量级）。代价是取消最多晚一块（≤16 个 token）才生效
-//! 3. 每个候选占一个序列号，`kv_seq_cp` 共享前缀，所有候选的剩余 token 合成一批解码
-//!    （受并行序列数、KV 单元数、单批 logits 行数限制时自动分组 / 分块）
+//! 3. 各候选剩下的 token 合成一批解码，每条分支占一个序列号，`kv_seq_cp` 共享公共前缀。只有一部分候选相同的开头
+//!    也只解码一次：那个 token 同时属于这几条分支的序列，它那一行 logits 供这几个候选一起读（见 [`Group`]）。
+//!    受并行序列数、KV 单元数、单批 logits 行数限制时自动分组 / 分块。首选那条分支最先算，占序列 0，
+//!    算完就留着：后面的没算完就被取消，下一次击键照样能接着它算。
+//!    这一步可以暂停（[`CancelFlag::hold`]）：手指已经按在下一个键上时，正在算的多半用不上，先停下省电
 //! 4. 清掉其它序列，序列 0 留给下一次调用复用
 //!
 //! 任何一次 `decode` 都不超过 [`MAX_DECODE_TOKENS`] 个 token（参考实现 `score_naive` 也一样）。
@@ -24,6 +27,22 @@
 
 use crate::backend::{BackendLimits, BatchItem, CancelFlag, DecodeOutcome, GenerateOptions, LmBackend};
 use crate::text;
+
+/// 可暂停区段的守卫：创建时进入，析构时离开
+struct Pausable<'a>(&'a CancelFlag);
+
+impl<'a> Pausable<'a> {
+    fn new(flag: &'a CancelFlag) -> Self {
+        flag.set_pausable(true);
+        Self(flag)
+    }
+}
+
+impl Drop for Pausable<'_> {
+    fn drop(&mut self) {
+        self.0.set_pausable(false);
+    }
+}
 
 /// 不可中止区段的守卫：创建时进入，析构时离开
 struct Shield<'a>(&'a CancelFlag);
@@ -57,7 +76,7 @@ pub struct ScoreStats {
     pub reused_tokens: usize,
     /// 本次为公共前缀新解码的 token 数
     pub prefix_tokens_decoded: usize,
-    /// 本次为各候选分支解码的 token 数
+    /// 本次为各候选分支解码的 token 数（同一组里几个候选共同的 token 只算一次）
     pub branch_tokens_decoded: usize,
     /// 后端 `decode` 调用次数
     pub decode_calls: usize,
@@ -128,6 +147,44 @@ pub(crate) fn split_chunks(items: &[BatchItem], max_items: usize, max_outputs: u
     chunks
 }
 
+/// 从一行 logits 里读一个概率：`target` 的对数概率加到第 `unique` 个去重候选的得分上（`eos` 时加到句末增量上）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Read {
+    pub unique: usize,
+    pub target: i32,
+    pub eos: bool,
+}
+
+/// 合在一起解码的一组候选分支。
+///
+/// 分支按前缀树排列，几条分支共同的开头只解码一次：那个 token 属于连续几个序列（[`BatchItem::n_seq`]）。
+/// 例如公共前缀之后剩下「今天天」「今天添」「今日」三条，解码的是 今(0..3) 天(0..2) 天(0) 添(1) 日(2)。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct Group {
+    /// 用到的第一个序列号。第 0 组从 0 起；之后的各组从 1 起，不动序列 0 里算好的第一条分支
+    /// （只有一个序列、或者 KV 单元不够同时留着它时也从 0 起）
+    pub first_seq: usize,
+    /// 用到的序列数，序列号是 `first_seq..first_seq + n_seqs`
+    pub n_seqs: usize,
+    /// 要解码的 token；接在某个 token 后面的都排在它之后
+    pub items: Vec<BatchItem>,
+    /// 与 `items` 一一对应：这个 token 之后要读哪些概率
+    pub reads: Vec<Vec<Read>>,
+}
+
+/// 分支的先后：开头相同的挨在一起（最长共同开头相同的排在后面），其余保持原来的先后，第一条仍是第一条。
+/// 这就是前缀树的深度优先顺序，所以共用一个 token 的那几条分支总是连着的
+fn branch_order(paths: &[&[i32]]) -> Vec<usize> {
+    let mut order: Vec<usize> = Vec::with_capacity(paths.len());
+    for (i, path) in paths.iter().enumerate() {
+        let shared: Vec<usize> = order.iter().map(|&j| common_prefix_len(path, paths[j])).collect();
+        let longest = shared.iter().copied().max().unwrap_or(0);
+        let at = shared.iter().rposition(|&n| n == longest).map_or(0, |j| j + 1);
+        order.insert(at, i);
+    }
+    order
+}
+
 /// 一次打分调用的解码规划（纯计算，不触碰后端）
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Plan {
@@ -138,8 +195,9 @@ pub(crate) struct Plan {
     pub cand_to_unique: Vec<Option<usize>>,
     /// 去重后的序号 → 代表它的候选下标
     pub uniques: Vec<usize>,
-    /// 需要独立分支的去重序号分组；第 0 组最后执行，其首个成员留在序列 0 供下次调用复用
-    pub groups: Vec<Vec<usize>>,
+    /// 各候选在公共前缀之后还要解码的部分，分成几组。第 0 组最先执行，它的序列 0（第一条分支，
+    /// 也就是最可能上屏的首选）留给下次调用复用，后面的没算完就取消也不影响
+    pub groups: Vec<Group>,
 }
 
 impl Plan {
@@ -178,38 +236,66 @@ impl Plan {
             cand_to_unique.push(Some(u));
         }
 
-        // 分支长度 = 需要在该候选自己的序列上解码的 token 数（总序列的最后一个 token 只被预测，不需要解码）
-        let budget = limits.n_ctx.saturating_sub(common);
-        let max_members = limits.n_seq_max.max(1);
-        let mut groups: Vec<Vec<usize>> = Vec::new();
-        let mut current: Vec<usize> = Vec::new();
-        let mut current_cost = 0usize;
-        for (u, &cand) in uniques.iter().enumerate() {
-            let total_len = seqs[cand].len() + eos_tails[cand].len();
-            let branch = total_len - 1 - common;
-            if branch == 0 {
+        // 每个候选（连同句末后缀）的 token；最后一个只被预测，不需要解码
+        let full: Vec<Vec<i32>> = uniques.iter().map(|&c| [&seqs[c][..], &eos_tails[c][..]].concat()).collect();
+        let needed = full.iter().map(|f| f.len() - 1).fold(common, usize::max);
+        if needed > limits.n_ctx {
+            return Err(LlmError::ContextOverflow { needed, capacity: limits.n_ctx });
+        }
+        let base_lens: Vec<usize> = uniques.iter().map(|&c| seqs[c].len()).collect();
+        let groups = Self::group_branches(common, &full, &base_lens, limits);
+        Ok(Self { common, shared, cand_to_unique, uniques, groups })
+    }
+
+    /// 把各候选在公共前缀之后的部分合并、分组。`full[u]` 从下标 `base_lens[u]` 起是句末后缀
+    fn group_branches(common: usize, full: &[Vec<i32>], base_lens: &[usize], limits: &BackendLimits) -> Vec<Group> {
+        let paths: Vec<&[i32]> = full.iter().map(|f| &f[common..f.len() - 1]).collect();
+        let mut budget = limits.n_ctx - common;
+        let mut groups: Vec<Group> = Vec::new();
+        let mut group = Group::default();
+        let mut last: Vec<usize> = Vec::new(); // 上一条分支的各个 token 在 `group.items` 里的下标
+        for u in branch_order(&paths) {
+            let path = paths[u];
+            if path.is_empty() {
                 continue; // 只差最后一个 token 且无句末后缀：直接用公共前缀那一行的分布
             }
-            if branch > budget {
-                return Err(LlmError::ContextOverflow {
-                    needed: total_len - 1,
-                    capacity: limits.n_ctx,
-                });
+            let mut shared = path.iter().zip(&last).take_while(|(&t, &i)| t == group.items[i].token).count();
+            // 完全落在上一条里、或者正好接在它后面时沿用它的序列，否则要新开一个
+            let mut forks = shared < path.len() && shared < last.len();
+            let full_up = group.first_seq + group.n_seqs + usize::from(forks) > limits.n_seq_max.max(1)
+                || group.items.len() + path.len() - shared > budget;
+            if !last.is_empty() && full_up {
+                groups.push(std::mem::take(&mut group));
+                last.clear();
+                let first_len = groups[0].items.iter().filter(|item| item.seq == 0).count();
+                let keeps_first = limits.n_seq_max > 1 && common + first_len + path.len() <= limits.n_ctx;
+                group.first_seq = usize::from(keeps_first);
+                budget = limits.n_ctx - common - if keeps_first { first_len } else { 0 };
             }
-            if !current.is_empty() && (current.len() >= max_members || current_cost + branch > budget) {
-                groups.push(std::mem::take(&mut current));
-                current_cost = 0;
+            if last.is_empty() {
+                (shared, forks) = (0, true);
             }
-            current.push(u);
-            current_cost += branch;
+            if forks {
+                last.truncate(shared);
+                for &i in &last {
+                    group.items[i].n_seq += 1;
+                }
+                group.n_seqs += 1;
+            }
+            for (k, &token) in path.iter().enumerate().skip(shared) {
+                last.push(group.items.len());
+                let (pos, seq) = ((common + k) as i32, (group.first_seq + group.n_seqs) as i32 - 1);
+                group.items.push(BatchItem { token, pos, seq, n_seq: 1, want_logits: true });
+                group.reads.push(Vec::new());
+            }
+            for (next, &i) in (common + 1..full[u].len()).zip(&last) {
+                group.reads[i].push(Read { unique: u, target: full[u][next], eos: next >= base_lens[u] });
+            }
         }
-        if !current.is_empty() {
-            groups.push(current);
+        if !last.is_empty() {
+            groups.push(group);
         }
-        if common > limits.n_ctx {
-            return Err(LlmError::ContextOverflow { needed: common, capacity: limits.n_ctx });
-        }
-        Ok(Self { common, shared, cand_to_unique, uniques, groups })
+        groups
     }
 }
 
@@ -421,7 +507,7 @@ impl<B: LmBackend> ScoringEngine<B> {
         let mut retried = false;
         let (unique_scores, unique_eos) = loop {
             let had_state = !self.dirty && !self.cached.is_empty();
-            match self.run_plan_with_eos(seqs, eos_tails, &plan) {
+            match self.run_plan(seqs, &plan) {
                 Ok(pair) => break pair,
                 Err(RunError::NoSlot) if had_state && !retried => {
                     // 残留的缓存占着位置：清空后从头再来一次
@@ -481,7 +567,7 @@ impl<B: LmBackend> ScoringEngine<B> {
             }
             self.backend.kv_clear();
             let items: Vec<BatchItem> = (0..seq.len() - 1)
-                .map(|i| BatchItem { token: seq[i], pos: i as i32, seq: 0, want_logits: i + 1 >= shared })
+                .map(|i| BatchItem { token: seq[i], pos: i as i32, seq: 0, n_seq: 1, want_logits: i + 1 >= shared })
                 .collect();
             let mut total = 0.0f64;
             for range in split_chunks(&items, chunk_items, self.limits.n_outputs_max) {
@@ -546,12 +632,16 @@ impl<B: LmBackend> ScoringEngine<B> {
         }
     }
 
-    fn run_plan_with_eos(
-        &mut self,
-        seqs: &[Vec<i32>],
-        eos_tails: &[Vec<i32>],
-        plan: &Plan,
-    ) -> Result<(Vec<f64>, Vec<f64>), RunError> {
+    /// 把序列 0 里不在 `cached` 中的尾部去掉
+    fn drop_uncached_tail(&mut self) -> Result<(), LlmError> {
+        if self.backend.kv_seq_rm(0, self.cached.len() as i32, -1) {
+            return Ok(());
+        }
+        self.invalidate();
+        Err(LlmError::Backend("KV 缓存不支持部分移除".to_string()))
+    }
+
+    fn run_plan(&mut self, seqs: &[Vec<i32>], plan: &Plan) -> Result<(Vec<f64>, Vec<f64>), RunError> {
         let common = plan.common;
         let prefix = &seqs[plan.uniques[0]][..common];
         let mut scores = vec![0.0f64; plan.uniques.len()];
@@ -581,7 +671,7 @@ impl<B: LmBackend> ScoringEngine<B> {
         if common > 0 {
             let t_prefix = Instant::now();
             let mut items: Vec<BatchItem> = (keep..common)
-                .map(|i| BatchItem { token: prefix[i], pos: i as i32, seq: 0, want_logits: i + 1 == common })
+                .map(|i| BatchItem { token: prefix[i], pos: i as i32, seq: 0, n_seq: 1, want_logits: i + 1 == common })
                 .collect();
             // 分块解码：每一块都在不可中止区段里算完才记入 `cached`，取消在块与块之间（循环开头的检查）生效，
             // 算完的块都留着。放不下（`NoKvSlot`）或后端返回 `Aborted`（只会是测试注入的 `abort_on_decode`，
@@ -633,93 +723,69 @@ impl<B: LmBackend> ScoringEngine<B> {
             self.stats.prefix_us = t_prefix.elapsed().as_micros() as u64;
         }
 
-        // ---- 3. 各候选分支：每个候选一个序列号，同组合批解码
+        // ---- 3. 各候选分支：每条分支一个序列号，同组合批解码
         let t_branch = Instant::now();
         self.stats.groups = plan.groups.len();
         let chunk_items = self.limits.n_batch.min(MAX_DECODE_TOKENS);
         let chunk_outputs = self.limits.n_outputs_max;
-        let mut out = [0.0f64; 1];
-        for (gi, group) in plan.groups.iter().enumerate().rev() {
-            let is_last = gi == 0;
+        let (mut targets, mut out) = (Vec::new(), Vec::new());
+        let cancel = Arc::clone(&self.cancel);
+        for (gi, group) in plan.groups.iter().enumerate() {
+            let end_seq = group.first_seq + group.n_seqs;
+            // 第 0 组之后还要用序列 0 的组：先去掉里面的第一条分支，算完再去掉自己的
+            let borrows_first = gi > 0 && group.first_seq == 0;
+            if borrows_first {
+                self.cached.truncate(common);
+                self.drop_uncached_tail()?;
+            }
             if common > 0 {
-                for s in 1..group.len() {
-                    self.backend.kv_seq_cp(0, s as i32, -1, -1);
+                for s in group.first_seq.max(1)..end_seq {
+                    self.backend.kv_seq_cp(0, s as i32, 0, common as i32);
                 }
             }
-            // 按序列号排列：序列 0 的分支紧跟在公共前缀之后
-            let mut items: Vec<BatchItem> = Vec::new();
-            let mut owners: Vec<(usize, i32, bool)> = Vec::new(); // (去重序号, 该行要读取的目标 token, 是否计入 eos_deltas)
-            for (s, &u) in group.iter().enumerate() {
-                let cand = plan.uniques[u];
-                let seq = &seqs[cand];
-                let tail = &eos_tails[cand];
-                for i in common..seq.len() - 1 {
-                    items.push(BatchItem { token: seq[i], pos: i as i32, seq: s as i32, want_logits: true });
-                    owners.push((u, seq[i + 1], false));
-                }
-                if !tail.is_empty() {
-                    items.push(BatchItem {
-                        token: seq[seq.len() - 1],
-                        pos: (seq.len() - 1) as i32,
-                        seq: s as i32,
-                        want_logits: true,
-                    });
-                    owners.push((u, tail[0], true));
-                    for k in 0..tail.len() - 1 {
-                        items.push(BatchItem {
-                            token: tail[k],
-                            pos: (seq.len() + k) as i32,
-                            seq: s as i32,
-                            want_logits: true,
-                        });
-                        owners.push((u, tail[k + 1], true));
-                    }
-                }
-            }
-            for range in split_chunks(&items, chunk_items, chunk_outputs) {
-                if self.cancel.is_cancelled() {
-                    self.recover(group.len());
-                    return Err(LlmError::Cancelled.into());
-                }
-                let chunk = &items[range.clone()];
-                match self.decode(chunk)? {
-                    DecodeOutcome::Ok => {}
-                    DecodeOutcome::Aborted => {
-                        self.recover(group.len());
+            for range in split_chunks(&group.items, chunk_items, chunk_outputs) {
+                let chunk = &group.items[range.clone()];
+                loop {
+                    cancel.wait_while_held();
+                    if cancel.is_cancelled() {
+                        self.recover(end_seq);
                         return Err(LlmError::Cancelled.into());
                     }
-                    DecodeOutcome::NoKvSlot => {
-                        self.recover(group.len());
-                        return Err(RunError::NoSlot);
+                    let outcome = {
+                        let _pausable = Pausable::new(&cancel);
+                        self.decode(chunk)?
+                    };
+                    match outcome {
+                        DecodeOutcome::Ok => break,
+                        // 算到一半被取消或暂停，后端已经撤掉了这一批：回到循环开头，退出，或者等继续之后重算
+                        DecodeOutcome::Aborted => {}
+                        DecodeOutcome::NoKvSlot => {
+                            self.recover(end_seq);
+                            return Err(RunError::NoSlot);
+                        }
                     }
                 }
                 self.stats.branch_tokens_decoded += chunk.len();
-                for (row, &(u, target, is_eos)) in owners[range].iter().enumerate() {
-                    self.logprobs(row, &[target], &mut out)?;
-                    if is_eos {
-                        eos_deltas[u] += out[0];
-                    } else {
-                        scores[u] += out[0];
+                if gi == 0 {
+                    self.cached.extend(chunk.iter().filter(|item| item.seq == 0).map(|item| item.token));
+                }
+                for (row, reads) in group.reads[range].iter().enumerate() {
+                    targets.clear();
+                    targets.extend(reads.iter().map(|r| r.target));
+                    out.resize(targets.len(), 0.0);
+                    self.logprobs(row, &targets, &mut out)?;
+                    for (read, lp) in reads.iter().zip(&out) {
+                        let totals = if read.eos { &mut eos_deltas } else { &mut scores };
+                        totals[read.unique] += lp;
                     }
                 }
             }
             // ---- 4. 收尾：只留序列 0
-            for s in 1..group.len() {
+            for s in group.first_seq.max(1)..end_seq {
                 self.backend.kv_seq_rm(s as i32, -1, -1);
             }
-            if is_last {
-                let cand0 = plan.uniques[group[0]];
-                let seq = &seqs[cand0];
-                let tail = &eos_tails[cand0];
-                if tail.is_empty() {
-                    self.cached.extend_from_slice(&seq[common..seq.len() - 1]);
-                } else {
-                    self.cached.extend_from_slice(&seq[common..seq.len()]);
-                    self.cached.extend_from_slice(&tail[..tail.len() - 1]);
-                }
-            } else if !self.backend.kv_seq_rm(0, common as i32, -1) {
-                self.invalidate();
-                return Err(LlmError::Backend("KV 缓存不支持部分移除".to_string()).into());
+            if borrows_first {
+                self.drop_uncached_tail()?;
             }
         }
         self.stats.branch_us = t_branch.elapsed().as_micros() as u64;
@@ -798,7 +864,7 @@ mod tests {
 
     #[test]
     fn split_chunks_respects_both_caps() {
-        let item = |want| BatchItem { token: 1, pos: 0, seq: 0, want_logits: want };
+        let item = |want| BatchItem { token: 1, pos: 0, seq: 0, n_seq: 1, want_logits: want };
         // 只有最后一个需要 logits：只受 token 数限制
         let mut items = vec![item(false); 9];
         items.push(item(true));
@@ -826,7 +892,99 @@ mod tests {
         assert_eq!(plan.shared, 2);
         assert_eq!(plan.uniques, vec![0, 1, 4]);
         assert_eq!(plan.cand_to_unique, vec![Some(0), Some(1), Some(0), None, Some(2)]);
-        assert_eq!(plan.groups, vec![vec![0, 2]]);
+        assert_eq!(plan.groups.len(), 1);
+        assert_eq!(layout(&plan.groups[0]), [(3, 2, 0..1), (6, 2, 1..2), (7, 3, 1..2)]);
+        assert_eq!(reads(&plan.groups[0]), [vec![(0, 4)], vec![(2, 7)], vec![(2, 8)]]);
+    }
+
+    /// 一组里解码的内容：(token, 位置, 属于哪几个序列)
+    fn layout(group: &Group) -> Vec<(i32, i32, Range<i32>)> {
+        group.items.iter().map(|it| (it.token, it.pos, it.seq..it.seq + it.n_seq)).collect()
+    }
+
+    /// 每个 token 之后读哪些概率：(去重序号, 目标 token)
+    fn reads(group: &Group) -> Vec<Vec<(usize, i32)>> {
+        group.reads.iter().map(|r| r.iter().map(|r| (r.unique, r.target)).collect()).collect()
+    }
+
+    #[test]
+    fn plan_decodes_the_shared_beginning_of_some_candidates_once() {
+        // 0、2、3 都以「10 11」开头，其中 0 和 2 只差最后一个 token；4 是 0 的开头；1 与它们都不同
+        let seqs = vec![
+            vec![1, 10, 11, 12, 20],
+            vec![1, 30, 31],
+            vec![1, 10, 11, 12, 21],
+            vec![1, 10, 11, 13, 22],
+            vec![1, 10, 11],
+        ];
+        let plan = Plan::new(&seqs, &limits(64, 8, 8)).unwrap();
+        assert_eq!(plan.groups.len(), 1);
+        let group = &plan.groups[0];
+        // 首选的分支在序列 0；共用的 token 排在接在它后面的 token 之前，属于连续的几个序列
+        assert_eq!(layout(group), [(10, 1, 0..2), (11, 2, 0..2), (12, 3, 0..1), (13, 3, 1..2), (30, 1, 2..3)]);
+        assert_eq!(
+            reads(group),
+            [
+                vec![(0, 11), (2, 11), (3, 11), (4, 11)],
+                vec![(0, 12), (2, 12), (3, 13)],
+                vec![(0, 20), (2, 21)],
+                vec![(3, 22)],
+                vec![(1, 31)],
+            ]
+        );
+        assert_eq!(group.n_seqs, 3);
+
+        // 句末后缀接在各自的候选后面，也照样合并；读到的概率算进句末增量
+        let tails = vec![vec![99], vec![99], vec![99], vec![], vec![99, 98]];
+        let plan = Plan::new_with_eos(&seqs, &tails, &limits(64, 8, 8)).unwrap();
+        let group = &plan.groups[0];
+        assert_eq!(
+            layout(group),
+            [
+                (10, 1, 0..4),
+                (11, 2, 0..4),
+                (12, 3, 0..2),
+                (20, 4, 0..1),
+                (21, 4, 1..2),
+                (13, 3, 2..3),
+                (99, 3, 3..4),
+                (30, 1, 4..5),
+                (31, 2, 4..5),
+            ]
+        );
+        let eos: Vec<Vec<(usize, i32)>> = group
+            .reads
+            .iter()
+            .map(|r| r.iter().filter(|r| r.eos).map(|r| (r.unique, r.target)).collect())
+            .collect();
+        assert_eq!(
+            eos,
+            [
+                vec![],
+                vec![(4, 99)],
+                vec![],
+                vec![(0, 99)],
+                vec![(2, 99)],
+                vec![],
+                vec![(4, 98)],
+                vec![],
+                vec![(1, 99)],
+            ]
+        );
+    }
+
+    #[test]
+    fn plan_repeats_a_shared_beginning_only_when_a_group_is_full() {
+        // 三条分支共用「10 11」，但一组只放得下两条：第二组自己再解码一遍
+        let seqs: Vec<Vec<i32>> = (0..3).map(|k| vec![1, 10, 11, 20 + k, 9]).chain([vec![1, 5]]).collect();
+        let plan = Plan::new(&seqs, &limits(64, 2, 8)).unwrap();
+        assert_eq!(plan.groups.len(), 2);
+        assert_eq!(layout(&plan.groups[0]), [(10, 1, 0..2), (11, 2, 0..2), (20, 3, 0..1), (21, 3, 1..2)]);
+        assert_eq!(layout(&plan.groups[1]), [(10, 1, 1..2), (11, 2, 1..2), (22, 3, 1..2)]);
+        // 按实际占用的单元数分组：合并以后 5 个单元就放得下三条（不合并要 9 个）
+        let plan = Plan::new(&seqs, &limits(1 + 5, 8, 8)).unwrap();
+        assert_eq!(plan.groups.len(), 1);
+        assert_eq!(plan.groups[0].items.len(), 5);
     }
 
     #[test]
@@ -836,20 +994,39 @@ mod tests {
         let plan = Plan::new(&seqs, &limits(64, 8, 8)).unwrap();
         assert_eq!((plan.common, plan.shared), (0, 1));
         assert_eq!(plan.cand_to_unique, vec![Some(0), Some(1), None]);
-        assert_eq!(plan.groups, vec![vec![0, 1]]);
+        assert_eq!(plan.groups.len(), 1);
+        assert_eq!(layout(&plan.groups[0]), [(1, 0, 0..1), (2, 1, 0..1), (9, 0, 1..2), (2, 1, 1..2)]);
     }
 
     #[test]
     fn plan_groups_respect_sequence_and_cell_limits() {
-        let seqs: Vec<Vec<i32>> = (0..5).map(|k| vec![1, 2, 10 + k, 20 + k, 30 + k]).collect(); // 分支长度均为 2
-        let plan = Plan::new(&seqs, &limits(64, 2, 8)).unwrap();
-        assert_eq!(plan.groups, vec![vec![0, 1], vec![2, 3], vec![4]]);
-        // 公共前缀占 2 个单元，剩余 5 个：每组最多放两条长度 2 的分支
-        let plan = Plan::new(&seqs, &limits(7, 8, 8)).unwrap();
-        assert_eq!(plan.groups, vec![vec![0, 1], vec![2, 3], vec![4]]);
+        let seqs: Vec<Vec<i32>> = (0..5).map(|k| vec![1, 2, 10 + k, 20 + k, 30 + k]).collect(); // 分支长度均为 2，没有共同的开头
+        let first_tokens = |plan: &Plan| -> Vec<Vec<i32>> {
+            plan.groups.iter().map(|g| g.items.iter().filter(|it| it.pos == 2).map(|it| it.token).collect()).collect()
+        };
+        let first_seqs = |plan: &Plan| -> Vec<usize> { plan.groups.iter().map(|g| g.first_seq).collect() };
+        // 第一组之后不动序列 0，所以每组少放一条
+        let plan = Plan::new(&seqs, &limits(64, 3, 8)).unwrap();
+        assert_eq!(first_tokens(&plan), vec![vec![10, 11, 12], vec![13, 14]]);
+        assert_eq!(first_seqs(&plan), [0, 1]);
+        // 只有一个序列：每组一条，都用序列 0
+        let plan = Plan::new(&seqs, &limits(64, 1, 8)).unwrap();
+        assert_eq!(first_tokens(&plan), vec![vec![10], vec![11], vec![12], vec![13], vec![14]]);
+        assert_eq!(first_seqs(&plan), [0; 5]);
+        // 公共前缀占 2 个单元，剩余 7 个：第一组放三条长度 2 的分支，之后留着第一条，还能放两条
+        let plan = Plan::new(&seqs, &limits(9, 8, 8)).unwrap();
+        assert_eq!(first_tokens(&plan), vec![vec![10, 11, 12], vec![13, 14]]);
+        assert_eq!(first_seqs(&plan), [0, 1]);
+        // 剩余 3 个：留着第一条就放不下别的了，之后的组也用序列 0
+        let plan = Plan::new(&seqs, &limits(5, 8, 8)).unwrap();
+        assert_eq!(first_tokens(&plan), vec![vec![10], vec![11], vec![12], vec![13], vec![14]]);
+        assert_eq!(first_seqs(&plan), [0; 5]);
         // 单条分支都放不下
         let err = Plan::new(&seqs, &limits(3, 8, 8)).unwrap_err();
         assert_eq!(err, LlmError::ContextOverflow { needed: 4, capacity: 3 });
+        // 没有要比较的 token 时，公共前缀也得放得下
+        let err = Plan::new(&seqs[..1], &limits(3, 8, 8)).unwrap_err();
+        assert_eq!(err, LlmError::ContextOverflow { needed: 5, capacity: 3 });
         // 空序列
         assert!(matches!(Plan::new(&[vec![1], vec![]], &limits(8, 8, 8)), Err(LlmError::Tokenize(_))));
     }
@@ -948,8 +1125,8 @@ mod tests {
         assert_eq!(stats.common_prefix_tokens, common);
         assert_eq!(stats.reused_tokens, 0);
         assert_eq!(stats.prefix_tokens_decoded, common);
-        // 每个候选在「去公」之后还有两个 token，其中最后一个只被预测、不需要解码
-        assert_eq!(stats.branch_tokens_decoded, 1 + 1 + 1);
+        // 每个候选在「去公」之后还有两个 token，其中最后一个只被预测、不需要解码；前两个候选的「园」只算一次
+        assert_eq!(stats.branch_tokens_decoded, 2);
         assert_eq!(stats.groups, 1);
         assert_eq!(engine.backend().counters.kv_clears, 1);
         assert_clean_state(&engine);
@@ -1019,7 +1196,7 @@ mod tests {
         let actual = engine.score(context, &candidates).unwrap();
         assert_scores_eq(&actual, &expected);
         let stats = engine.stats();
-        assert!(stats.groups >= 3, "应当分成多组: {stats:?}");
+        assert!(stats.groups >= 2, "应当分成多组: {stats:?}");
         assert!(stats.decode_calls > stats.groups, "每组还应按 logits 行数分块: {stats:?}");
         assert_clean_state(&engine);
         // 序列 0 留下的是第一个需要分支的候选（最可能上屏的首选）
@@ -1085,7 +1262,7 @@ mod tests {
     }
 
     #[test]
-    fn cancel_during_branches_keeps_the_shared_prefix() {
+    fn cancel_during_branches_keeps_the_shared_prefix_and_the_top_branch() {
         let cancel = Arc::new(CancelFlag::new());
         let mut engine =
             ScoringEngine::new(FakeBackend::new(limits(256, 8, 2)), Arc::clone(&cancel));
@@ -1098,7 +1275,8 @@ mod tests {
         // 第 4 次 decode（分支的第二块）执行期间，另一线程调用了 cancel
         engine.backend_mut().cancel_on_decode(4);
         assert_eq!(engine.score(context, &cands).unwrap_err(), LlmError::Cancelled);
-        assert_eq!(engine.cached_tokens().len(), common);
+        // 分支的第一块是首选的「园完」，已经算完，和公共前缀一起留着
+        assert_eq!(engine.cached_tokens().len(), common + 2);
         assert_clean_state(&engine);
 
         // 票据未更新之前，后续请求在入口处就被拒绝，不触碰后端
@@ -1111,6 +1289,46 @@ mod tests {
         assert_scores_eq(&engine.score(context, &cands).unwrap(), &reference(&engine, context, &cands));
         assert_eq!(engine.stats().reused_tokens, common - 1);
         assert_clean_state(&engine);
+
+        // 分支算到一半时用户又打了一个字，候选都接着首选：首选那条分支已经算好，不用再算
+        engine.backend_mut().cancel_on_decode(3);
+        assert_eq!(engine.score(context, &cands).unwrap_err(), LlmError::Cancelled);
+        cancel.begin(cancel.ticket());
+        let next = ["去公园完了吗", "去公园完了嘛"];
+        assert_scores_eq(&engine.score(context, &next).unwrap(), &reference(&engine, context, &next));
+        assert_eq!(engine.stats().reused_tokens, common + 2);
+    }
+
+    #[test]
+    fn holding_pauses_the_branches_and_continues_where_it_stopped() {
+        let context = "周末天气不错，我们";
+        let cands = ["去公园完了", "去公园玩了", "去公元万了"];
+        let common = PROMPT_TOKENS + context.chars().count() + 2;
+        let run = |nth: Option<usize>, then: fn(&CancelFlag)| {
+            let cancel = Arc::new(CancelFlag::new());
+            let mut engine = ScoringEngine::new(FakeBackend::new(limits(256, 8, 2)), Arc::clone(&cancel));
+            cancel.begin(cancel.ticket());
+            if let Some(nth) = nth {
+                engine.backend_mut().hold_on_decode(nth, then);
+            }
+            let scores = engine.score(context, &cands);
+            assert_clean_state(&engine);
+            (scores, engine.backend().counters.decode_calls, engine.cached_tokens().len())
+        };
+        let (scores, calls, cached) = run(None, CancelFlag::resume);
+        let scores = scores.unwrap();
+        // 前 2 次 decode 是公共前缀：照常算完，在分支之前停下，继续之后没有一批要重算
+        for nth in [1, 2] {
+            assert_eq!(run(Some(nth), CancelFlag::resume), (Ok(scores.clone()), calls, cached));
+        }
+        // 分支的每一块：算到一半停下，继续之后只重算这一块
+        for nth in 3..=calls {
+            assert_eq!(run(Some(nth), CancelFlag::resume), (Ok(scores.clone()), calls + 1, cached), "第 {nth} 批");
+        }
+        // 停下以后字母打出来了：这次请求作废，算完的留着。公共前缀不暂停，两块都算完
+        assert_eq!(run(Some(1), CancelFlag::cancel), (Err(LlmError::Cancelled), 2, common));
+        assert_eq!(run(Some(3), CancelFlag::cancel), (Err(LlmError::Cancelled), 3, common));
+        assert_eq!(run(Some(4), CancelFlag::cancel), (Err(LlmError::Cancelled), 4, common + 2));
     }
 
     #[test]
@@ -1124,6 +1342,58 @@ mod tests {
         assert_scores_eq(&engine.score("赶紧把", &b).unwrap(), &reference(&engine, "赶紧把", &b));
         assert_eq!(engine.stats().reused_tokens, 0);
         assert_clean_state(&engine);
+    }
+
+    /// 随机的候选（字母表很小，共同的开头很多）和随机的容量上限：得分、句末增量都和逐个从头算的一样，
+    /// 一组放得下时每个不同的开头只解码一次。假后端会拒绝内容不同的序列共用 token
+    #[test]
+    fn random_candidates_with_shared_beginnings_match_reference() {
+        let mut state = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let (mut merged, mut single_group) = (0usize, 0usize);
+        for round in 0..400 {
+            let prefix: Vec<i32> = (0..next(4)).map(|i| 50 + i as i32).collect();
+            let mut word = |min: usize, max: usize, letters: usize| -> Vec<i32> {
+                (0..min + next(max - min + 1)).map(|_| 1 + next(letters) as i32).collect()
+            };
+            let seqs: Vec<Vec<i32>> = (0..12).map(|_| [prefix.clone(), word(1, 6, 3)].concat()).collect();
+            let tails: Vec<Vec<i32>> = (0..12).map(|_| word(0, 2, 1).iter().map(|t| t + 90).collect()).collect();
+            let limits = limits(12 + next(60), 1 + next(14), 1 + next(14));
+            let mut engine = engine_with(FakeBackend::new(BackendLimits { n_outputs_max: limits.n_outputs_max.max(limits.n_seq_max), ..limits }));
+            let (scores, eos) = engine.score_tokens_with_eos(&seqs, &tails).unwrap();
+            assert_clean_state(&engine);
+
+            let shared = common_prefix_len_all(&seqs).max(1);
+            let comparable = seqs.iter().any(|s| s.len() > shared);
+            let mut paths = std::collections::HashSet::new();
+            let mut unmerged = 0usize;
+            for (i, seq) in seqs.iter().enumerate() {
+                if seq.len() <= shared {
+                    assert_eq!(scores[i], if comparable { f64::NEG_INFINITY } else { 0.0 }, "第 {round} 轮候选 {i}");
+                    continue;
+                }
+                let full = [&seq[..], &tails[i][..]].concat();
+                let (score, delta) =
+                    (FakeBackend::reference_score(seq, shared), FakeBackend::reference_score(&full, seq.len()));
+                assert!((scores[i] - score).abs() < 1e-9 && (eos[i] - delta).abs() < 1e-9, "第 {round} 轮候选 {i}");
+                let common = common_prefix_len_all(&seqs);
+                if (common + 1..full.len()).filter(|&n| paths.insert(full[..n].to_vec())).count() > 0 {
+                    unmerged += full.len() - 1 - common;
+                }
+            }
+            let stats = engine.stats();
+            if stats.groups <= 1 {
+                assert_eq!(stats.branch_tokens_decoded, paths.len(), "第 {round} 轮: {stats:?}");
+                single_group += 1;
+                merged += usize::from(paths.len() < unmerged);
+            }
+        }
+        assert!(single_group > 50 && merged > 50, "用例应大多有共同的开头: {merged}/{single_group}");
     }
 
     #[test]
@@ -1249,11 +1519,11 @@ mod tests {
 
     #[test]
     fn keystrokes_faster_than_one_prefix_chunk_still_make_progress() {
-        // 击键间隔短于一块前缀的解码时间（这里折算成 10 个 token，一块是 16 个）。
+        // 击键间隔短于一块前缀的解码时间（这里折算成 8 个 token，一块是 16 个）。
         // 前缀块可以中止时，每次请求的第一块都被打断，缓存一点也不增长，停手之后还得把整段前缀从头算一遍
         let cancel = Arc::new(CancelFlag::new());
         let mut engine = ScoringEngine::new(FakeBackend::new(limits(256, 8, 8)), Arc::clone(&cancel));
-        let budget = 10;
+        let budget = 8;
         assert!(budget < PREFIX_CHUNK_TOKENS);
         let pool: &[&str] = &["再考虑新的", "在考虑新的", "再考虑心的"];
         let full_prefix = PROMPT_TOKENS + LONG_CONTEXT.chars().count();
@@ -1300,7 +1570,7 @@ mod tests {
         cancel.begin(cancel.ticket());
         let result = engine.score(LONG_CONTEXT, &["再考虑新的", "在考虑新的", "再考虑心的"]);
         assert!(matches!(result, Err(LlmError::Cancelled)), "{result:?}");
-        // 分支有两批（12 个 token、每批最多 8 行 logits）：第一批必须在计算中途中止，
+        // 分支有两批（9 个 token、每批最多 8 行 logits）：第一批必须在计算中途中止，
         // 而不是算完之后才由引擎在两批之间发现取消
         let stats = engine.stats();
         assert_eq!(stats.prefix_tokens_decoded, 1, "{stats:?}");

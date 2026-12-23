@@ -114,6 +114,8 @@ struct FakeScorer {
     calls: AtomicUsize,
     cancels: AtomicUsize,
     cancelled_calls: AtomicUsize,
+    /// 依次收到的取消、暂停和继续
+    events: Mutex<Vec<&'static str>>,
     fail: bool,
 }
 
@@ -130,6 +132,7 @@ impl FakeScorer {
             calls: AtomicUsize::new(0),
             cancels: AtomicUsize::new(0),
             cancelled_calls: AtomicUsize::new(0),
+            events: Mutex::default(),
             fail: false,
         });
         (scorer, rx)
@@ -177,8 +180,13 @@ impl CandidateScorer for FakeScorer {
 
     fn cancel(&self) {
         self.cancels.fetch_add(1, Ordering::SeqCst);
+        self.events.lock().unwrap().push("取消");
         self.gate.lock().unwrap().epoch += 1;
         self.gate_cv.notify_all();
+    }
+
+    fn hold(&self, held: bool) {
+        self.events.lock().unwrap().push(if held { "暂停" } else { "继续" });
     }
 }
 
@@ -585,6 +593,35 @@ fn cancel_pending_llm_work_stops_the_scorer() {
     assert_eq!(scorer.cancelled_calls.load(Ordering::SeqCst), 1);
 }
 
+/// 按下下一个键时的暂停传给打分器，并且到下一次击键为止：先取消作废的打分再继续，免得它又算一截
+#[test]
+fn hold_reaches_the_scorer_and_ends_with_the_next_keystroke() {
+    let (mut ai, notified) = enabled_orchestrator();
+    ai.hold_llm_work(true); // 没有打分器时什么也不做
+    let (scorer, started) = FakeScorer::new("誓言", true, true);
+    ai.set_candidate_scorer(Some(scorer.clone()));
+    let events = || std::mem::take(&mut *scorer.events.lock().unwrap());
+
+    rerank(&mut ai, "shiyan", "上文甲");
+    started.recv_timeout(WAIT).unwrap();
+    events();
+    ai.hold_llm_work(true);
+    ai.hold_llm_work(false);
+    ai.hold_llm_work(true);
+    assert_eq!(events(), ["暂停", "继续", "暂停"]);
+
+    rerank(&mut ai, "shiyan", "上文乙");
+    assert_eq!(events(), ["取消", "继续"]);
+    assert_eq!(started.recv_timeout(WAIT).unwrap().0, "上文乙");
+    scorer.release(1);
+    notified.recv_timeout(WAIT).unwrap();
+
+    // 结果已经在缓存里，不用再算，同样解除暂停
+    ai.hold_llm_work(true);
+    assert_eq!(rerank(&mut ai, "shiyan", "上文乙")[0].text, "誓言");
+    assert_eq!(events(), ["暂停", "继续"]);
+}
+
 #[test]
 fn failing_scorer_leaves_rule_result_in_place() {
     let (mut ai, notified) = enabled_orchestrator();
@@ -599,6 +636,7 @@ fn failing_scorer_leaves_rule_result_in_place() {
         calls: AtomicUsize::new(0),
         cancels: AtomicUsize::new(0),
         cancelled_calls: AtomicUsize::new(0),
+        events: Mutex::default(),
         fail: true,
     });
     ai.set_candidate_scorer(Some(scorer.clone()));

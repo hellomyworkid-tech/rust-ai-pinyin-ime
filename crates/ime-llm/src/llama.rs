@@ -9,7 +9,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 /// 必须与 `ime_llm_shim.h` 中的 `IME_LLM_ABI_VERSION` 一致
-const SHIM_ABI_VERSION: i32 = 4;
+const SHIM_ABI_VERSION: i32 = 5;
 
 const FLAG_VERBOSE: u32 = 1;
 const FLAG_NO_MMAP: u32 = 2;
@@ -55,6 +55,14 @@ mod sys {
         ) -> *mut RawHandle;
         #[cfg(test)]
         pub(super) fn ime_llm_resolve_limits(n_ctx: i32, n_seq_max: *mut i32, n_outputs_max: *mut i32) -> i32;
+        #[cfg(test)]
+        pub(super) fn ime_llm_draft_advance(
+            draft: *const i32,
+            n_draft: i32,
+            at: i32,
+            token: i32,
+            is_punct: i32,
+        ) -> i32;
         fn ime_llm_free(h: *mut RawHandle);
         fn ime_llm_release_context(h: *mut RawHandle);
         fn ime_llm_restore_context(h: *mut RawHandle, err: *mut c_char, err_cap: i32) -> i32;
@@ -74,6 +82,7 @@ mod sys {
             tokens: *const i32,
             pos: *const i32,
             seq: *const i32,
+            n_seq: *const i32,
             want: *const u8,
             n: i32,
         ) -> i32;
@@ -85,6 +94,8 @@ mod sys {
             fixed_prefix_len: i32,
             prompt: *const c_char,
             prompt_len: i32,
+            draft: *const c_char,
+            draft_len: i32,
             n_ctx: i32,
             max_tokens: i32,
             stop_str: *const c_char,
@@ -200,10 +211,11 @@ mod sys {
             tokens: *const i32,
             pos: *const i32,
             seq: *const i32,
+            n_seq: *const i32,
             want: *const u8,
             n: i32,
         ) -> i32 {
-            unsafe { ime_llm_decode(h, tokens, pos, seq, want, n) }
+            unsafe { ime_llm_decode(h, tokens, pos, seq, n_seq, want, n) }
         }
 
         pub(super) unsafe fn logprobs(
@@ -225,6 +237,8 @@ mod sys {
             fixed_prefix_len: i32,
             prompt: *const c_char,
             prompt_len: i32,
+            draft: *const c_char,
+            draft_len: i32,
             n_ctx: i32,
             max_tokens: i32,
             stop_str: *const c_char,
@@ -237,8 +251,8 @@ mod sys {
         ) -> i32 {
             unsafe {
                 ime_llm_generate(
-                    h, fixed_prefix, fixed_prefix_len, prompt, prompt_len, n_ctx, max_tokens, stop_str, lora_path,
-                    lora_scale, out_utf8, out_cap, err, err_cap,
+                    h, fixed_prefix, fixed_prefix_len, prompt, prompt_len, draft, draft_len, n_ctx, max_tokens, stop_str,
+                    lora_path, lora_scale, out_utf8, out_cap, err, err_cap,
                 )
             }
         }
@@ -291,10 +305,20 @@ mod sys {
         kv_clear_fn: unsafe extern "C" fn(*mut RawHandle),
         kv_seq_rm_fn: unsafe extern "C" fn(*mut RawHandle, i32, i32, i32) -> i32,
         kv_seq_cp_fn: unsafe extern "C" fn(*mut RawHandle, i32, i32, i32, i32),
-        decode_fn: unsafe extern "C" fn(*mut RawHandle, *const i32, *const i32, *const i32, *const u8, i32) -> i32,
+        decode_fn: unsafe extern "C" fn(
+            *mut RawHandle,
+            *const i32,
+            *const i32,
+            *const i32,
+            *const i32,
+            *const u8,
+            i32,
+        ) -> i32,
         logprobs_fn: unsafe extern "C" fn(*mut RawHandle, i32, *const i32, i32, *mut f64) -> i32,
         generate_fn: unsafe extern "C" fn(
             *mut RawHandle,
+            *const c_char,
+            i32,
             *const c_char,
             i32,
             *const c_char,
@@ -478,10 +502,11 @@ mod sys {
             tokens: *const i32,
             pos: *const i32,
             seq: *const i32,
+            n_seq: *const i32,
             want: *const u8,
             n: i32,
         ) -> i32 {
-            unsafe { (self.decode_fn)(h, tokens, pos, seq, want, n) }
+            unsafe { (self.decode_fn)(h, tokens, pos, seq, n_seq, want, n) }
         }
 
         pub(super) unsafe fn logprobs(
@@ -503,6 +528,8 @@ mod sys {
             fixed_prefix_len: i32,
             prompt: *const c_char,
             prompt_len: i32,
+            draft: *const c_char,
+            draft_len: i32,
             n_ctx: i32,
             max_tokens: i32,
             stop_str: *const c_char,
@@ -515,8 +542,8 @@ mod sys {
         ) -> i32 {
             unsafe {
                 (self.generate_fn)(
-                    h, fixed_prefix, fixed_prefix_len, prompt, prompt_len, n_ctx, max_tokens, stop_str, lora_path,
-                    lora_scale, out_utf8, out_cap, err, err_cap,
+                    h, fixed_prefix, fixed_prefix_len, prompt, prompt_len, draft, draft_len, n_ctx, max_tokens, stop_str,
+                    lora_path, lora_scale, out_utf8, out_cap, err, err_cap,
                 )
             }
         }
@@ -581,6 +608,7 @@ pub(crate) struct LlamaBackend {
     buf_tokens: Vec<i32>,
     buf_pos: Vec<i32>,
     buf_seq: Vec<i32>,
+    buf_n_seq: Vec<i32>,
     buf_want: Vec<u8>,
 }
 
@@ -652,6 +680,7 @@ impl LlamaBackend {
             buf_tokens: Vec::new(),
             buf_pos: Vec::new(),
             buf_seq: Vec::new(),
+            buf_n_seq: Vec::new(),
             buf_want: Vec::new(),
         })
     }
@@ -720,20 +749,23 @@ impl LmBackend for LlamaBackend {
         self.buf_tokens.clear();
         self.buf_pos.clear();
         self.buf_seq.clear();
+        self.buf_n_seq.clear();
         self.buf_want.clear();
         for item in batch {
             self.buf_tokens.push(item.token);
             self.buf_pos.push(item.pos);
             self.buf_seq.push(item.seq);
+            self.buf_n_seq.push(item.n_seq);
             self.buf_want.push(item.want_logits as u8);
         }
-        // SAFETY: 四个数组长度都等于 `batch.len()`；垫片先做范围检查再交给 llama.cpp
+        // SAFETY: 五个数组长度都等于 `batch.len()`；垫片先做范围检查再交给 llama.cpp
         let r = unsafe {
             self.shim.decode(
                 self.handle.as_ptr(),
                 self.buf_tokens.as_ptr(),
                 self.buf_pos.as_ptr(),
                 self.buf_seq.as_ptr(),
+                self.buf_n_seq.as_ptr(),
                 self.buf_want.as_ptr(),
                 batch.len().min(i32::MAX as usize) as i32,
             )
@@ -784,6 +816,7 @@ impl LmBackend for LlamaBackend {
         self.buf_tokens = Vec::new();
         self.buf_pos = Vec::new();
         self.buf_seq = Vec::new();
+        self.buf_n_seq = Vec::new();
         self.buf_want = Vec::new();
     }
 
@@ -801,8 +834,9 @@ impl LmBackend for LlamaBackend {
 
     fn generate(&mut self, prompt: &str, options: &GenerateOptions) -> Result<String, LlmError> {
         let fixed_prefix = options.fixed_prefix.as_deref().unwrap_or("");
+        let draft = options.draft.as_deref().unwrap_or("");
         let total_len = fixed_prefix.len() + prompt.len();
-        if total_len == 0 || total_len > i32::MAX as usize / 2 {
+        if total_len == 0 || total_len.max(draft.len()) > i32::MAX as usize / 2 {
             return Err(LlmError::Backend("生成提示词为空或过长".to_string()));
         }
         let max_tokens = options.max_tokens.clamp(1, 1024) as i32;
@@ -836,6 +870,7 @@ impl LmBackend for LlamaBackend {
         self.buf_tokens = Vec::new();
         self.buf_pos = Vec::new();
         self.buf_seq = Vec::new();
+        self.buf_n_seq = Vec::new();
         self.buf_want = Vec::new();
 
         // SAFETY: 所有指针与容量均在本次调用期间有效，垫片保证写入 NUL 结尾与合法 UTF-8 前缀
@@ -846,6 +881,8 @@ impl LmBackend for LlamaBackend {
                 fixed_prefix.len() as i32,
                 prompt.as_ptr() as *const c_char,
                 prompt.len() as i32,
+                draft.as_ptr() as *const c_char,
+                draft.len() as i32,
                 n_ctx,
                 max_tokens,
                 c_stop.as_ref().map_or(std::ptr::null(), |s| s.as_ptr()),
@@ -936,6 +973,48 @@ mod tests {
         assert_eq!(resolve(256, 8, -1), None);
     }
 
+    /// 草稿指针：模型依次写出 `written`（`true` 表示标点），返回每一步之后该猜草稿里的第几个
+    fn follow_draft(draft: &[i32], written: &[(i32, bool)]) -> Vec<i32> {
+        let mut at = 0;
+        written
+            .iter()
+            .map(|&(token, punct)| {
+                // SAFETY: 指针与长度来自同一个切片；函数不读别的内存
+                at = unsafe { sys::ime_llm_draft_advance(draft.as_ptr(), draft.len() as i32, at, token, punct as i32) };
+                at
+            })
+            .collect()
+    }
+
+    /// 语音整理的输出大多照抄原话，但会删口头禅、改标点、换错字：指针要跟得上，跟丢了也要能回来
+    #[test]
+    fn draft_pointer_follows_what_the_model_keeps_from_the_source() {
+        const COMMA: i32 = 900;
+        const PERIOD: i32 = 901;
+        let word = |t: i32| (t, false);
+        let mark = |t: i32| (t, true);
+        // 逐字照抄：一直前进，抄完停在末尾
+        assert_eq!(follow_draft(&[1, 2, COMMA, 3], &[word(1), word(2), mark(COMMA), word(3), word(4)]), [1, 2, 3, 4, 4]);
+        // 删掉中间的「2 3」：从模型接着写的那个词后面继续
+        assert_eq!(follow_draft(&[1, 2, 3, 4, 5], &[word(1), word(4), word(5)]), [1, 4, 5]);
+        // 模型加了一个标点：原地不动。后面 3 个词以外正好有逗号，也不能跳过去
+        assert_eq!(follow_draft(&[1, 2, 3, COMMA, 4], &[word(1), mark(COMMA), word(2)]), [1, 1, 2]);
+        // 逗号换成句号：下一个词对上以后接着走
+        assert_eq!(follow_draft(&[1, COMMA, 2, 3], &[word(1), mark(PERIOD), word(2), word(3)]), [1, 1, 3, 4]);
+        // 换了一个字（草稿里没有）：同样是下一个字对上
+        assert_eq!(follow_draft(&[1, 2, 3, 4], &[word(1), word(77), word(3), word(4)]), [1, 1, 3, 4]);
+        // 只往后找 12 个：更远的同一个词多半是巧合
+        let mut far: Vec<i32> = (0..20).collect();
+        assert_eq!(follow_draft(&far, &[word(12)]), [13]);
+        assert_eq!(follow_draft(&far, &[word(13)]), [0]);
+        far.clear();
+        // 没有草稿、位置越界：不再猜
+        assert_eq!(follow_draft(&far, &[word(1)]), [0]);
+        // SAFETY: 长度与切片一致
+        assert_eq!(unsafe { sys::ime_llm_draft_advance([1, 2].as_ptr(), 2, -1, 1, 0) }, 2);
+        assert_eq!(unsafe { sys::ime_llm_draft_advance(std::ptr::null(), 2, 0, 1, 0) }, 2);
+    }
+
     /// 像 llama.cpp 那样问一次中止回调；传的地址与 `install_cancel` 注册回调时相同
     fn ask_abort(flag: &Arc<CancelFlag>) -> bool {
         // SAFETY: 指针指向 `flag` 持有的 `CancelFlag`，调用期间一直有效
@@ -992,10 +1071,65 @@ mod tests {
         let batch: Vec<BatchItem> = tokens
             .iter()
             .enumerate()
-            .map(|(i, &t)| BatchItem { token: t, pos: i as i32, seq: 0, want_logits: i + 1 == tokens.len() })
+            .map(|(i, &t)| BatchItem { token: t, pos: i as i32, seq: 0, n_seq: 1, want_logits: i + 1 == tokens.len() })
             .collect();
         assert_eq!(backend.decode(&batch).unwrap(), DecodeOutcome::Ok);
         assert!(!backend.context_released());
+    }
+
+    /// 几个序列共用的 token：只算一次，和各算各的分数相同；这一批被中止时，每个序列都要退回原来的位置
+    /// （llama.cpp 只替其中一个序列撤，其余由垫片撤；没撤干净的话，再算同一批会因为位置不连续被拒绝）
+    #[test]
+    fn shared_tokens_score_the_same_and_roll_back_with_real_model() {
+        let Some(path) = std::env::var_os("IME_LLM_TEST_MODEL").filter(|p| !p.is_empty()) else {
+            eprintln!("跳过模型测试：未设置 IME_LLM_TEST_MODEL");
+            return;
+        };
+        let mut backend = LlamaBackend::load(Path::new(&path), &LlmOptions::default()).expect("加载模型");
+        let flag = Arc::new(CancelFlag::new());
+        backend.install_cancel(Arc::clone(&flag));
+        flag.begin(flag.ticket());
+
+        let text = backend.tokenize("今天天气不错").unwrap();
+        let next = backend.tokenize("，我们一起去公园").unwrap();
+        assert!(text.len() >= 2 && next.len() >= 3, "{text:?} {next:?}");
+        let item = |token, pos: usize, seq, n_seq| BatchItem { token, pos: pos as i32, seq, n_seq, want_logits: true };
+        let last = text.len() - 1;
+        let prefix: Vec<BatchItem> = (0..last).map(|i| item(text[i], i, 0, 1)).collect();
+        // 三个序列共用一个 token，再分成 0 和 1、2 两支
+        let shared = [item(text[last], last, 0, 3), item(next[0], last + 1, 0, 1), item(next[1], last + 1, 1, 2)];
+        // 同样的内容，每个序列各算各的
+        let separate: Vec<BatchItem> = (0..3)
+            .flat_map(|s| [item(text[last], last, s, 1), item(next[usize::from(s > 0)], last + 1, s, 1)])
+            .collect();
+        let start = |backend: &mut LlamaBackend| {
+            backend.kv_clear();
+            assert_eq!(backend.decode(&prefix).unwrap(), DecodeOutcome::Ok);
+            backend.kv_seq_cp(0, 1, -1, -1);
+            backend.kv_seq_cp(0, 2, -1, -1);
+        };
+
+        start(&mut backend);
+        flag.cancel();
+        assert_eq!(backend.decode(&shared).unwrap(), DecodeOutcome::Aborted);
+        flag.begin(flag.ticket());
+        assert_eq!(backend.decode(&shared).unwrap(), DecodeOutcome::Ok, "中止的那一批没有撤干净");
+        let (mut merged, mut alone) = ([0.0], [0.0]);
+        let mut lines = Vec::new();
+        for (row, separate_row) in [(0, 0), (1, 1), (2, 3)] {
+            backend.logprobs(row, &[next[2]], &mut merged).unwrap();
+            lines.push((separate_row, merged[0]));
+        }
+        start(&mut backend);
+        assert_eq!(backend.decode(&separate).unwrap(), DecodeOutcome::Ok);
+        for (row, merged) in lines {
+            backend.logprobs(row, &[next[2]], &mut alone).unwrap();
+            assert!((alone[0] - merged).abs() < 1.0, "第 {row} 行：各算各的 {}，共用 {merged}", alone[0]);
+        }
+        // 至少属于一个序列，也不能超出序列数上限
+        let limit = backend.limits().n_seq_max as i32;
+        assert!(backend.decode(&[item(next[0], last + 2, 0, 0)]).is_err());
+        assert!(backend.decode(&[item(next[0], last + 2, 1, limit)]).is_err());
     }
 
     /// 真实模型生成 + 打分上下文自动恢复验证（需设置 IME_LLM_TEST_MODEL）
@@ -1050,5 +1184,51 @@ mod tests {
             ime_ai::choose_by_exact_scores(&scores_before, true),
             ime_ai::choose_by_exact_scores(&scores_after, true)
         );
+    }
+
+    /// 写什么由模型决定，草稿只让它更快：这句话模型每一步都很有把握，照抄的、半对半错的、毫不相干的草稿，
+    /// 写出来都和不给草稿时一样（拿不准的地方可能不同，见 ime_llm_shim.h）
+    /// （需设置 IME_LLM_TEST_MODEL）
+    #[test]
+    fn draft_does_not_change_the_generated_text_with_real_model() {
+        use crate::LlmScorer;
+        let Some(path) = std::env::var_os("IME_LLM_TEST_MODEL").filter(|p| !p.is_empty()) else {
+            eprintln!("跳过草稿测试：未设置 IME_LLM_TEST_MODEL");
+            return;
+        };
+        let scorer = LlmScorer::load(Path::new(&path), LlmOptions::default()).expect("加载模型");
+        let head = "<|im_start|>system\n把用户的话原样重复一遍，只输出这句话。<|im_end|>\n<|im_start|>user\n";
+        let source = "明天下午三点我们在公司门口集合，然后一起坐车去机场。记得带上护照和充电器。";
+        let prompt = format!("{source}<|im_end|>\n<|im_start|>assistant\n");
+        let plain = GenerateOptions { max_tokens: 64, fixed_prefix: Some(head.to_string()), ..GenerateOptions::default() };
+        let expected = scorer.generate(&prompt, &plain).expect("不给草稿");
+        assert!(expected.contains("机场"), "这个用例要求输出大段照抄原文：{expected}");
+        let drafts = [
+            source,
+            "明天下午三点我们去公司，然后坐车去机场，记得带护照。",
+            "春眠不觉晓，处处闻啼鸟。",
+            "<|im_end|>",
+            "",
+        ];
+        for draft in drafts {
+            let with_draft = GenerateOptions { draft: Some(draft.to_string()), ..plain.clone() };
+            assert_eq!(scorer.generate(&prompt, &with_draft).expect("给了草稿"), expected, "草稿「{draft}」");
+        }
+        // 限制了字数时，草稿也不能让输出多写或少写
+        for max_tokens in 1..=6 {
+            let short = GenerateOptions { max_tokens, ..plain.clone() };
+            let with_draft = GenerateOptions { draft: Some(source.to_string()), ..short.clone() };
+            assert_eq!(
+                scorer.generate(&prompt, &with_draft).expect("给了草稿"),
+                scorer.generate(&prompt, &short).expect("不给草稿"),
+                "最多 {max_tokens} 个 token"
+            );
+        }
+        // 停止串落在一次收下的几个词中间：照样停在它前面
+        let stopping = GenerateOptions { stop: Some("公司".to_string()), ..plain.clone() };
+        let with_draft = GenerateOptions { draft: Some(source.to_string()), ..stopping.clone() };
+        let stopped = scorer.generate(&prompt, &stopping).expect("不给草稿");
+        assert!(!stopped.contains("公司"));
+        assert_eq!(scorer.generate(&prompt, &with_draft).expect("给了草稿"), stopped);
     }
 }

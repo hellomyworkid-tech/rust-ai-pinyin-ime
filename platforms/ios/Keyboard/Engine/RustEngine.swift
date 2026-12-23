@@ -272,6 +272,10 @@ final class RustEngine: IMEEngine {
     /// 界面用不着它（等 onAsyncUpdate 即可）；评测和测试用它判断什么时候读结果
     var aiPending: Bool { ime_engine_ai_pending(handle) }
 
+    func holdAI(_ held: Bool) {
+        ime_engine_hold_ai(handle, held)
+    }
+
     /// 把一段设置 JSON 直接交给引擎（格式见 ime_ffi.h 的 ime_engine_configure）。
     /// apply(_:) 覆盖不到的开关用它，例如评测时切换个人记忆的处理策略。引擎不接受时返回 false
     @discardableResult
@@ -316,12 +320,14 @@ final class RustEngine: IMEEngine {
     /// 完整提示词是 `fixedPrefix` 接 `prompt`。给了 `fixedPrefix`（每次都一样的开头），模型、生成上下文和算好的开头
     /// 都留到下次接着用，用完要调用 `trimLocalModelContext()` 和 `releaseMemoryCaches()`；`prompt` 为空时只做准备，返回空串。
     /// 不给则结束后立刻释放。进程里已经有同一个模型时直接复用。
+    /// `draft` 是预计输出会大段照抄的原文，给了它生成更快，写什么仍由模型决定。
     nonisolated static func generateWithLocalModel(
         modelURL: URL,
         loraURL: URL? = nil,
         loraScale: Float = 1.0,
         fixedPrefix: String? = nil,
         prompt: String,
+        draft: String? = nil,
         contextSize: Int32 = 768,
         maxTokens: Int32 = 160,
         stop: String? = "<|im_end|>"
@@ -329,7 +335,7 @@ final class RustEngine: IMEEngine {
         guard ime_llm_supported() else { return nil }
         var errorMessage: UnsafeMutablePointer<CChar>?
         let raw = ime_local_llm_generate(
-            modelURL.path, loraURL?.path, loraScale, fixedPrefix, prompt, contextSize, maxTokens, stop, &errorMessage
+            modelURL.path, loraURL?.path, loraScale, fixedPrefix, prompt, draft, contextSize, maxTokens, stop, &errorMessage
         )
         if let errorMessage {
             ime_string_free(errorMessage)

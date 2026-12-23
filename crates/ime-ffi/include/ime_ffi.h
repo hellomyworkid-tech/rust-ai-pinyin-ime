@@ -36,7 +36,9 @@ extern "C" {
 // 5：新增 ime_local_llm_generate、ime_local_llm_cancel_generate（端侧本地模型文本生成与可选 LoRA 挂载）
 // 6：新增九宫格（T9）输入模式（t9_mode 配置项、t9_syllables 视图字段、ime_engine_select_t9_syllable）与空闲上下文联想 ime_engine_predict_next
 // 7：ime_local_llm_generate 新增 fixed_prefix（每次都一样的提示词开头，算好后留着复用）
-#define IME_FFI_ABI_VERSION 7
+// 8：ime_local_llm_generate 新增 draft（预计输出会大段照抄的原文，拿来加快生成）；
+//    新增 ime_engine_hold_ai（手指按下字母键时先停下快要作废的 AI 计算）
+#define IME_FFI_ABI_VERSION 8
 
 typedef struct ime_engine ime_engine;
 
@@ -136,6 +138,10 @@ bool ime_engine_is_english(const ime_engine *engine);
 // 此后再送达的答复得到 IME_CHOICE_STALE。engine 为 NULL 返回 false。
 // 界面用不着它（等 ai_notify 回调即可）；评测和测试用它判断什么时候读结果
 bool ime_engine_ai_pending(const ime_engine *engine);
+// 手指按到一个字母键上（held 为 true）：字母抬起才打出来，那时正在算的 AI 结果就作废了，本地模型先停下省电。
+// 这一下没有打出字母（改成上划、触摸被系统取消）时传 false 接着算。处理下一次按键时、或者过 0.3 秒自动继续，
+// 所以要在处理完同时触发的按键之后再传 true。不影响文字生成（ime_local_llm_generate）和宿主选词
+void ime_engine_hold_ai(ime_engine *engine, bool held);
 
 // 应用设置。JSON 里的字段都可省略：
 //   {"fuzzy":{"z_zh":true,"c_ch":true,"s_sh":true,"n_l":false,"f_h":false,
@@ -248,6 +254,8 @@ bool ime_is_local_model_cached(const char *model_path);
 //     此时 prompt 可以是空串，表示只做准备，返回空串。用完后调用 ime_trim_local_model_context 和
 //     ime_release_memory_caches 放掉；期间如有候选打分，生成上下文会自动释放，下次生成时重建；
 //   · 不给：结束后立即释放生成上下文与 LoRA 并归还空闲堆页，临时加载的模型也一并释放。
+// - draft 是预计输出会大段照抄的文字（语音整理时就是还没整理的原话），可为 NULL。给了它，每一步顺带检查它接下来的
+//   两个词，和模型自己选的相同就直接收下，不用一个一个地算；输出仍由模型决定。
 // - 若进程共享缓存 SHARED_LLM 已驻留同一份 model_path，直接复用已 mmap 的模型权重不重复加载；
 //   生成期间先释放原打分上下文以压低峰值内存。未命中时以最小单序列参数加载。
 // - lora_path / stop_str 均可为 NULL（不挂载 LoRA / 仅遇 EOG 停止）；lora_scale <= 0 默认 1.0；
@@ -260,6 +268,7 @@ char *ime_local_llm_generate(
     float lora_scale,
     const char *fixed_prefix,
     const char *prompt,
+    const char *draft,
     int32_t n_ctx,
     int32_t max_tokens,
     const char *stop_str,

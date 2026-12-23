@@ -546,6 +546,11 @@ final class InputController {
         setView(engine.refreshAfterAI())
     }
 
+    /// 手指按在字母键上（true）时，正在算的 AI 结果等字母打出来就作废了，先停下省电；没打出字母（false）就接着算
+    func holdAI(_ held: Bool) {
+        engine?.holdAI(held)
+    }
+
     /// 宿主那边（如本地模型刚加载好）要求按 AI 重排：用户正在看候选列表时先压着，松手或收起后再刷新，
     /// 不在手指底下换掉候选；空闲态且下一词条可见时也借机触发一次端侧模型异步下一词重排
     func requestAIRefresh() {

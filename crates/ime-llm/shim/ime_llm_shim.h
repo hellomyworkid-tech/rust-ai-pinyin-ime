@@ -22,7 +22,7 @@ extern "C" {
 #define IME_LLM_API
 #endif
 
-#define IME_LLM_ABI_VERSION 4
+#define IME_LLM_ABI_VERSION 5
 
 // ime_llm_load 的 flags 位
 #define IME_LLM_FLAG_VERBOSE 1u // 输出 llama.cpp 日志到 stderr（默认静默）
@@ -105,10 +105,11 @@ IME_LLM_API void ime_llm_kv_clear(ime_llm *h);
 IME_LLM_API int32_t ime_llm_kv_seq_rm(ime_llm *h, int32_t seq, int32_t p0, int32_t p1);
 IME_LLM_API void ime_llm_kv_seq_cp(ime_llm *h, int32_t src, int32_t dst, int32_t p0, int32_t p1);
 
-// 解码一批 token：第 i 个 token 为 tokens[i]，位置 pos[i]，属于序列 seq[i]，want[i] != 0 表示需要它的 logits。
+// 解码一批 token：第 i 个 token 为 tokens[i]，位置 pos[i]，由序列 seq[i] 起的 n_seq[i] 个序列共用（至少 1 个；
+// 只算一次、只占一个 KV 单元，这几个序列在它之前的内容必须完全相同），want[i] != 0 表示需要它的 logits。
 // 返回值见 IME_LLM_DECODE_*。
 IME_LLM_API int32_t ime_llm_decode(ime_llm *h, const int32_t *tokens, const int32_t *pos, const int32_t *seq,
-                                   const uint8_t *want, int32_t n);
+                                   const int32_t *n_seq, const uint8_t *want, int32_t n);
 
 // 读取最近一次 decode 中第 batch_index 个 token（必须 want != 0）之后的下一 token 对数概率：
 // 对整个词表做精确 log-softmax，out[k] = log P(targets[k])。成功返回 0。
@@ -116,12 +117,16 @@ IME_LLM_API int32_t ime_llm_logprobs(ime_llm *h, int32_t batch_index, const int3
 
 // 用已加载的同一个模型执行单序列贪心文本生成（可选挂载 LoRA 适配器）。
 // 为控制 iOS 键盘扩展（177 MiB 上限）峰值内存：进入前先释放原打分上下文，使用独立的轻量单序列上下文
-// （n_seq_max = 1, n_outputs_max = 1, n_batch <= 63）推理，原打分上下文留待下次打分按需重建。
+// （n_seq_max = 1, n_outputs_max = 3, n_batch <= 63）推理，原打分上下文留待下次打分按需重建。
 // 完整提示词是 fixed_prefix 接 prompt（parse_special = true，支持 <|im_start|>/<|im_end|> 等控制符）：
 //   fixed_prefix         每次都一样的开头（系统提示词），可为 NULL。给了它，生成上下文、LoRA 和这段开头的 KV
 //                        会留到下次调用直接接着用，直到打分、ime_llm_release_context 或 ime_llm_free 时释放；
 //                        不给则结束后立即释放并归还空闲堆页。两段分开分词，应在控制符或换行处断开
 //   prompt               每次不同的部分；为空时只把 fixed_prefix 准备好，返回 0
+//   draft                预计输出会大段照抄的文字（语音整理时就是还没整理的原话），可为 NULL。每一步顺带检查它接下来的
+//                        2 个 token，和模型自己选的相同就直接收下，不同就丢掉，所以输出仍由模型决定。一次算几个
+//                        token 会让 logits 有零点几 nat 的出入，所以两种写法分数接近时（实测相差 0.31 nat 以内）
+//                        可能和不给草稿时选得不一样
 //   n_ctx                生成上下文长度（<= 0 默认 768，夹紧到 [256, 2048]）
 //   max_tokens           最多生成 token 数（必须 > 0）
 //   stop_str             可选停止串（NULL 或空串表示仅遇 EOG token 停止）
@@ -131,9 +136,17 @@ IME_LLM_API int32_t ime_llm_logprobs(ime_llm *h, int32_t batch_index, const int3
 //   err / err_cap        可选错误说明缓冲
 // 返回 >= 0 表示写入 out_utf8 的有效字节数（不含 NUL）；负值见 IME_LLM_GEN_ERR_*。
 IME_LLM_API int32_t ime_llm_generate(ime_llm *h, const char *fixed_prefix, int32_t fixed_prefix_len, const char *prompt,
-                                     int32_t prompt_len, int32_t n_ctx, int32_t max_tokens, const char *stop_str,
-                                     const char *lora_path, float lora_scale, char *out_utf8, int32_t out_cap,
-                                     char *err, int32_t err_cap);
+                                     int32_t prompt_len, const char *draft, int32_t draft_len, int32_t n_ctx,
+                                     int32_t max_tokens, const char *stop_str, const char *lora_path, float lora_scale,
+                                     char *out_utf8, int32_t out_cap, char *err, int32_t err_cap);
+
+// ime_llm_generate 怎样跟着草稿走（不需要模型，可单独调用）：草稿里接下来该猜第 at 个 token，模型刚写了 token，返回新的位置。
+//   - 正是草稿的下一个：前进一个
+//   - 不是，而且只由标点组成（is_punct != 0）：算模型自己加的或换的，不动
+//   - 其余：到后面 12 个里找相同的，找到就从它后面接着猜（模型删掉了中间的口头禅）；找不到就不动（模型换了个字）
+// 返回值在 0..n_draft 之间，n_draft 表示草稿用完了；参数不合法时返回 n_draft（不再猜）。
+IME_LLM_API int32_t ime_llm_draft_advance(const int32_t *draft, int32_t n_draft, int32_t at, int32_t token,
+                                          int32_t is_punct);
 
 // 当前进程的 phys_footprint（字节）；非 Apple 平台返回 0。
 IME_LLM_API uint64_t ime_llm_phys_footprint(void);

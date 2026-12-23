@@ -4,7 +4,8 @@
 //!   因此只要引擎把 KV 操作（复用、复制、移除）做错一步，得分就会与 [`FakeBackend::reference_score`] 不一致
 //! - 违反容量上限（单批 token 数、logits 行数、序列号范围、位置不连续）会直接返回错误，
 //!   这些情况在真实的 llama.cpp 里是断言失败
-//! - KV 单元按「统一缓存」计数：`kv_seq_cp` 共享单元，不额外占用
+//! - KV 单元按「统一缓存」计数：`kv_seq_cp` 共享单元，不额外占用；几个序列共用的 token 也只占一个单元，
+//!   并且要求它们在这个 token 之前的内容完全相同（llama.cpp 只按其中一个序列算注意力，内容不同时其余序列会算错）
 //! - 取消与 llama.cpp 的中止回调一致：一批是否中止只看 [`CancelFlag::should_abort`]
 //!   （不可中止区段里为 `false`，这一批照常算完），被中止的批不进缓存
 
@@ -33,6 +34,11 @@ fn logprob_from(history: u64, target: i32) -> f64 {
     x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^= x >> 31;
     -((x >> 11) as f64 / (1u64 << 53) as f64) * 12.0
+}
+
+/// 这个 token 属于哪几个序列
+fn seqs_of(item: &BatchItem) -> std::ops::Range<usize> {
+    item.seq as usize..(item.seq + item.n_seq) as usize
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -75,6 +81,8 @@ pub struct FakeBackend {
     abort_on_decode: Option<usize>,
     /// 第 N 次（从 1 起）decode 调用时触发取消标记（见 [`FakeBackend::cancel_on_decode()`]）
     cancel_on_decode: Option<usize>,
+    /// 第 N 次（从 1 起）decode 调用时暂停，过一会儿由另一线程继续或取消（见 [`FakeBackend::hold_on_decode()`]）
+    hold_on_decode: Option<(usize, fn(&CancelFlag))>,
     /// 累计成功解码的 token 数会超过这个值的 decode 在取消标记上记一次取消（见 [`FakeBackend::abort_after_tokens`]）
     abort_token_limit: Option<usize>,
     /// 为 `true` 时部分移除（`p0 > 0`）失败，模拟不支持部分移除的缓存类型
@@ -97,6 +105,7 @@ impl FakeBackend {
             cancel: None,
             abort_on_decode: None,
             cancel_on_decode: None,
+            hold_on_decode: None,
             abort_token_limit: None,
             refuse_partial_rm: false,
             generate_reply: None,
@@ -129,6 +138,12 @@ impl FakeBackend {
     /// 这一批是否中止只看 [`CancelFlag::should_abort`]：不可中止区段里照常算完
     pub fn cancel_on_decode(&mut self, nth: usize) {
         self.cancel_on_decode = Some(self.counters.decode_calls + nth);
+    }
+
+    /// 从现在起第 `nth` 次 decode 算到一半时，另一线程按下了下一个键（[`CancelFlag::hold`]），
+    /// 几毫秒之后再做 `then`（[`CancelFlag::resume`] 或 [`CancelFlag::cancel`]）
+    pub fn hold_on_decode(&mut self, nth: usize, then: fn(&CancelFlag)) {
+        self.hold_on_decode = Some((self.counters.decode_calls + nth, then));
     }
 
     /// 模拟「下一次击键在固定时间后到来」：解码耗时大致与 token 数成正比，所以从现在起再成功解码 `budget` 个
@@ -253,17 +268,18 @@ impl LmBackend for FakeBackend {
         // 位置连续性检查（llama.cpp 要求每条序列的起始位置紧接缓存中的最后位置）
         let mut next_pos: Vec<usize> = self.seqs.iter().map(|s| s.len()).collect();
         for item in batch {
-            if item.seq < 0 || item.seq as usize >= self.limits.n_seq_max {
-                return Err(LlmError::Backend(format!("序列号 {} 越界", item.seq)));
+            if item.seq < 0 || item.n_seq < 1 || (item.seq + item.n_seq) as usize > self.limits.n_seq_max {
+                return Err(LlmError::Backend(format!("序列号 {} 起的 {} 个越界", item.seq, item.n_seq)));
             }
-            let s = item.seq as usize;
-            if item.pos < 0 || item.pos as usize != next_pos[s] {
-                return Err(LlmError::Backend(format!(
-                    "序列 {s} 位置不连续：缓存到 {}，本批给出 {}",
-                    next_pos[s], item.pos
-                )));
+            for s in seqs_of(item) {
+                if item.pos < 0 || item.pos as usize != next_pos[s] {
+                    return Err(LlmError::Backend(format!(
+                        "序列 {s} 位置不连续：缓存到 {}，本批给出 {}",
+                        next_pos[s], item.pos
+                    )));
+                }
+                next_pos[s] += 1;
             }
-            next_pos[s] += 1;
         }
         if self.cells_used() + batch.len() > self.limits.n_ctx {
             return Ok(DecodeOutcome::NoKvSlot);
@@ -272,6 +288,16 @@ impl LmBackend for FakeBackend {
         if self.cancel_on_decode == Some(call) {
             if let Some(flag) = &self.cancel {
                 flag.cancel();
+            }
+        }
+        if let (Some((nth, then)), Some(flag)) = (self.hold_on_decode, &self.cancel) {
+            if nth == call {
+                flag.hold();
+                let flag = Arc::clone(flag);
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                    then(&flag);
+                });
             }
         }
         let over_budget = self.abort_token_limit.is_some_and(|limit| self.counters.tokens_decoded + batch.len() > limit);
@@ -294,10 +320,16 @@ impl LmBackend for FakeBackend {
         }
         self.rows.clear();
         for item in batch {
-            let cells = &mut self.seqs[item.seq as usize];
-            let prev = cells.last().map_or(FNV_OFFSET, |c| c.history);
+            let first = item.seq as usize;
+            let same_cells = |a: &[Cell], b: &[Cell]| a.iter().map(|c| c.id).eq(b.iter().map(|c| c.id));
+            if let Some(s) = seqs_of(item).find(|&s| !same_cells(&self.seqs[s], &self.seqs[first])) {
+                return Err(LlmError::Backend(format!("序列 {first} 和 {s} 的内容不同，不能共用一个 token")));
+            }
+            let prev = self.seqs[first].last().map_or(FNV_OFFSET, |c| c.history);
             let history = mix(prev, item.token);
-            cells.push(Cell { token: item.token, id: self.next_cell_id, history });
+            for s in seqs_of(item) {
+                self.seqs[s].push(Cell { token: item.token, id: self.next_cell_id, history });
+            }
             self.next_cell_id += 1;
             self.rows.push(item.want_logits.then_some(history));
         }
@@ -372,7 +404,35 @@ mod tests {
 
     /// 序列 0 上位置 `pos` 的一个 token
     fn one_token(pos: i32) -> [BatchItem; 1] {
-        [BatchItem { token: 1, pos, seq: 0, want_logits: true }]
+        [BatchItem { token: 1, pos, seq: 0, n_seq: 1, want_logits: true }]
+    }
+
+    /// 几个序列共用的 token 只占一个单元，撤掉其中一个序列不影响其余的；内容已经分开的序列不能再共用
+    #[test]
+    fn a_shared_token_takes_one_cell_and_needs_identical_history() {
+        let item = |token, pos, seq, n_seq| BatchItem { token, pos, seq, n_seq, want_logits: true };
+        let mut backend = FakeBackend::with_default_limits();
+        // 0、1、2 共用「7」，1、2 再共用「8」，0 接「9」
+        let batch = [item(7, 0, 0, 3), item(9, 1, 0, 1), item(8, 1, 1, 2)];
+        assert_eq!(backend.decode(&batch).unwrap(), DecodeOutcome::Ok);
+        assert_eq!(backend.cells_used(), 3);
+        assert_eq!((backend.seq_tokens(0), backend.seq_tokens(1), backend.seq_tokens(2)), (vec![7, 9], vec![7, 8], vec![7, 8]));
+        // 每一行的分布只取决于这个 token 之前的内容
+        let mut out = [0.0];
+        backend.logprobs(2, &[5], &mut out).unwrap();
+        assert!((out[0] - (FakeBackend::reference_score(&[7, 8, 5], 2))).abs() < 1e-12);
+        assert!(backend.kv_seq_rm(1, -1, -1));
+        assert_eq!(backend.seq_tokens(2), [7, 8]);
+        assert_eq!(backend.cells_used(), 3);
+        // 序列 0 和 2 在位置 1 已经不同
+        assert!(backend.kv_seq_rm(2, 1, -1));
+        backend.decode(&[item(6, 1, 2, 1)]).unwrap();
+        backend.kv_seq_rm(1, -1, -1);
+        backend.kv_seq_cp(0, 1, -1, -1);
+        assert!(backend.decode(&[item(5, 2, 1, 2)]).is_err());
+        // 序列号越界、至少要属于一个序列
+        assert!(backend.decode(&[item(5, 2, 7, 2)]).is_err());
+        assert!(backend.decode(&[item(5, 2, 0, 0)]).is_err());
     }
 
     /// 与 llama.cpp 的中止回调一样，一批是否中止只看 `should_abort`：已取消的请求在不可中止区段里照常算完，
