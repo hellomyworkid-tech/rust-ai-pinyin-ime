@@ -67,6 +67,8 @@ final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSession
     /// 每个 id 最近一次开始（或重新接上）的任务编号。任务结束后也留着：更早的任务迟到的回调据此认出来、丢掉
     private var latestTaskIDs: [String: Int] = [:]
     private var intents: [String: Intent] = [:]
+    /// 这次 start 之后已经自动从头重下过一次的 id
+    private var restarted: Set<String> = []
     private var lastProgress: [String: Date] = [:]
     private var pendingEvents: [DownloadEvent] = []
     private var backgroundCompletion: (() -> Void)?
@@ -85,6 +87,12 @@ final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSession
     // MARK: - DownloadTransport
 
     func start(id: String, url: URL, resumeData: Data?) {
+        locked { _ = restarted.remove(id) }
+        begin(id: id, url: url, resumeData: resumeData.map { ResumeInfo.startingFromOriginalURL($0) ?? $0 })
+    }
+
+    @discardableResult
+    private func begin(id: String, url: URL, resumeData: Data?) -> URLSessionDownloadTask {
         let task = resumeData.map { session.downloadTask(withResumeData: $0) }
             ?? session.downloadTask(with: url)
         task.taskDescription = id
@@ -95,6 +103,18 @@ final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSession
             lastProgress[id] = nil
         }
         task.resume()
+        return task
+    }
+
+    /// 服务器拒绝的如果是跳转后的临时链接（系统在后台自己重连时链接已经过期），固定地址还是好的：从头重下，不报失败。
+    /// 每次 start 只自动重来一次，免得服务器一直拒绝时反复下载；用户正好点了暂停或取消就不重来
+    private func restartFromOriginalURL(_ task: URLSessionDownloadTask, id: String, response: HTTPURLResponse) -> Bool {
+        guard let original = task.originalRequest?.url, response.url != original,
+              locked({ intents[id] == nil && restarted.insert(id).inserted }) else { return false }
+        let fresh = begin(id: id, url: original, resumeData: nil)
+        // App 刚被系统唤起时管理器还不知道有这个任务，告诉它正在下，免得它再开始一个
+        emit(.active(id: id, received: 0, total: 0), from: fresh)
+        return true
     }
 
     func pause(id: String) {
@@ -167,6 +187,7 @@ final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSession
         }
         if superseded { return }
         if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            if restartFromOriginalURL(downloadTask, id: id, response: http) { return }
             emit(.failed(id: id, failure: .http(http.statusCode), resumeData: nil), from: downloadTask)
             return
         }

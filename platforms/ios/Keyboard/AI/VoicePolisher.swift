@@ -367,6 +367,8 @@ final class LocalLLMVoicePolisher: VoicePolishing {
 @MainActor
 final class FallbackVoicePolisher: VoicePolishing {
     private static let logger = Logger(subsystem: "com.zengji.aipinyin", category: "voice")
+    /// 再长模型就来不及在 3 秒内写完（iPhone 16 Pro Max 上本地模型 100 字 2.1 秒、150 字 2.8 秒），等满 3 秒也是白等，直接用规则
+    static let modelMaxLength = 160
     private let apple: VoicePolishing
     private let local: VoicePolishing
     private let rule: VoicePolishing
@@ -400,6 +402,9 @@ final class FallbackVoicePolisher: VoicePolishing {
     }
 
     func polish(_ text: String) async -> String? {
+        guard VoicePolishGuard.contentCount(text) <= Self.modelMaxLength else {
+            return await polishWithRules(text)
+        }
         let appleReady: Bool
         if let known = apple.knownAvailability {
             appleReady = known
@@ -433,6 +438,10 @@ final class FallbackVoicePolisher: VoicePolishing {
             Self.logger.info("voice_polish_chain backend=local outcome=guard_reject inChars=\(text.count)")
         }
 
+        return await polishWithRules(text)
+    }
+
+    private func polishWithRules(_ text: String) async -> String? {
         if let ruleResult = await rule.polish(text),
            let accepted = VoicePolishGuard.accept(original: text, polished: ruleResult),
            VoicePolishEditGuard.accept(source: text, polished: accepted) {

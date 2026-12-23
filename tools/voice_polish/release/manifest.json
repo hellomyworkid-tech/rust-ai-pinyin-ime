@@ -66,10 +66,10 @@
       "rules": [
         "Reject pure insertions",
         "Allow replacements only when equal-length and char-by-char phonetically equivalent (exact or Mandarin fuzzy pinyin: zh/z, ch/c, sh/s, n/l, h/f, ang/an, eng/en, ing/in); non-Han chars must match identically",
-        "Allow deletions only if containing a repair marker (不对/不是/错了/说错/讲错), emptying after longest-first filler stripping, or matching an adjacent 1-4 char stutter unit excluding digit strings and polite reduplications (谢谢/好的/对/行/好/是/没问题/可以)",
+        "Allow deletions only if they form a genuine self-repair (a repair marker 不对/不是/错了/说错/讲错 whose preceding clause content is replaced by parallel new content; repeating the same value, reported speech and predicate uses are kept), emptying after longest-first filler stripping (except 就是说 used as a verb phrase and 那个/这个 used as a subject), or matching an adjacent 1-4 char stutter unit excluding digit strings and polite reduplications (谢谢/好的/对/行/好/是/没问题/可以)",
         "Fallback to VoiceRulePolisher when rejected"
       ],
-      "post_hoc_disclosure": "VoicePolishEditGuard was added after the 1st evaluation on the frozen held-out test set to enforce specification-level edit safety without running a 3rd training round on test errors."
+      "post_hoc_disclosure": "VoicePolishEditGuard was added after the 1st evaluation on the frozen held-out test set to enforce specification-level edit safety without running a 3rd training round on test errors. The self-repair rule was tightened on 2026-12-22 (previously any deletion containing a repair marker passed); dev 53/56 and test 108/120 are unchanged, val was not re-run."
     }
   },
   "evaluation": {

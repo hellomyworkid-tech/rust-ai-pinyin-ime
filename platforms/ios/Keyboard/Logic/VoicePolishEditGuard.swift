@@ -23,6 +23,44 @@ enum VoicePolishEditGuard {
         "谢谢", "好的", "对", "行", "好", "是", "没问题", "可以",
     ]
 
+    /// 能直接跟在动词「说」后面的字：助词和补语（说了、说得、说不清、说到、说好、说错、说给）、宾语（说什么、说谁），以及和「说」成词的字（说明、说服、说话）
+    private static let shuoFollowers = Set("了着过的得不到给好错完清准明白透破漏穿通出起道来太什啥谁哪说服话法书唱笑谎媒情辞词教")
+
+    /// 「就是说」有两种：口头禅，或者「就是」加动词「说」（「就是说不清楚」「就是说到做到」「就是说给你听」），后一种删了意思就变了。
+    /// 后面有停顿的一定是口头禅；没有停顿时用这个函数看 `rest` 是不是「说」的补语或宾语。规则整理和模型护栏用同一个判断
+    static func isVerbShuo(followedBy rest: some StringProtocol) -> Bool {
+        guard let first = rest.first else { return false }
+        if shuoFollowers.contains(first) { return true }
+        guard let second = rest.dropFirst().first else { return false }
+        // 说多了、说快点、说对了；说一声、说两句
+        return ("多少快慢早晚大小高低轻重细对中开成反".contains(first) && "了点些".contains(second))
+            || ("一两三几半".contains(first) && "声句遍下嘴番通".contains(second))
+    }
+
+    static let numerals = Set("0123456789零〇一二两三四五六七八九十百千万亿半")
+    private static let numeralJoiners = Set("点度块毛米分年月.:：")
+    /// 「一」后面是这些字才算数量（「一张」「一小时」），「一起」「一直」「一下」里的不算
+    private static let classifiers = Set("个只箱件份次天周月年块元角分斤两克米秒台张本条瓶杯碗套组页行遍趟人位家栋层号楼点小公厘")
+
+    /// 从 start 开始的完整数值，中间可以带单位（「三十七度五」「十一点半」「138」）；不是数值返回空。
+    /// 改口前后数值没变就是在补充说明，不是改口：规则整理和模型护栏用同一个判断
+    static func numericValue(in chars: [Character], at start: Int) -> [Character] {
+        var end = start
+        while end < chars.count {
+            if numerals.contains(chars[end]) {
+                end += 1
+            } else if end > start, end + 1 < chars.count,
+                      numeralJoiners.contains(chars[end]), numerals.contains(chars[end + 1]) {
+                end += 2
+            } else {
+                break
+            }
+        }
+        let value = Array(chars[start..<end])
+        if value == ["一"], end == chars.count || !classifiers.contains(chars[end]) { return [] }
+        return value
+    }
+
     private enum EditRun {
         case equal
         case delete(scalars: [UnicodeScalar], srcStart: Int, srcEnd: Int)
@@ -32,8 +70,8 @@ enum VoicePolishEditGuard {
 
     /// 校验 `polished` 相对实际送入模型的 `source` 是否仅包含任务规格允许的编辑。
     static func accept(source: String, polished: String) -> Bool {
-        let src = contentScalars(source)
-        let pol = contentScalars(polished)
+        let (src, pauseAfter) = contentScalarsAndPauses(source)
+        let pol = contentScalarsAndPauses(polished).scalars
         guard !src.isEmpty, !pol.isEmpty else {
             return false
         }
@@ -50,7 +88,9 @@ enum VoicePolishEditGuard {
         }
 
         let runs = alignToRuns(src: src, pol: pol)
+        var equalBefore = 0
         for run in runs {
+            defer { if case .equal = run { equalBefore += 1 } else { equalBefore = 0 } }
             switch run {
             case .equal:
                 continue
@@ -61,7 +101,8 @@ enum VoicePolishEditGuard {
                     return false
                 }
             case .delete(let scalars, let srcStart, let srcEnd):
-                guard isAllowedDelete(scalars: scalars, src: src, srcStart: srcStart, srcEnd: srcEnd) else {
+                guard isAllowedRepair(src: src, pauseAfter: pauseAfter, srcStart: srcStart, srcEnd: srcEnd, equalBefore: equalBefore)
+                    || isAllowedDelete(scalars: scalars, src: src, pauseAfter: pauseAfter, srcStart: srcStart, srcEnd: srcEnd) else {
                     return false
                 }
             }
@@ -270,27 +311,40 @@ enum VoicePolishEditGuard {
 
     // MARK: - Normalization
 
-    private static func contentScalars(_ text: String) -> [UnicodeScalar] {
+    private static let pauseMarks = Set("，。！？；：、…—,.!?;:\n".unicodeScalars)
+
+    /// 去掉标点和空白后的内容字；pauseAfter 记着每个字后面在原文里有没有停顿
+    private static func contentScalarsAndPauses(_ text: String) -> (scalars: [UnicodeScalar], pauseAfter: [Bool]) {
         let excluded = CharacterSet.whitespacesAndNewlines
             .union(.punctuationCharacters)
             .union(.symbols)
         var out: [UnicodeScalar] = []
+        var pauseAfter: [Bool] = []
+        var gap: [UnicodeScalar] = []
         out.reserveCapacity(text.unicodeScalars.count)
+        pauseAfter.reserveCapacity(text.unicodeScalars.count)
         for scalar in text.unicodeScalars {
             let v = scalar.value
-            if (0x3000...0x303F).contains(v) || (0xFF00...0xFFEF).contains(v) {
+            if (0x3000...0x303F).contains(v) || (0xFF00...0xFFEF).contains(v) || excluded.contains(scalar) {
+                gap.append(scalar)
                 continue
             }
-            if excluded.contains(scalar) {
-                continue
+            if let previous = out.last, !gap.isEmpty {
+                // 「3.5」「10:30」里的点和冒号、「这个 bug」里的空格不是停顿
+                pauseAfter[pauseAfter.count - 1] = gap.contains(where: pauseMarks.contains)
+                    ? !(gap.count == 1 && previous.isASCII && scalar.isASCII)
+                    : gap.contains(where: \.properties.isWhitespace) && !previous.isASCII && !scalar.isASCII
             }
+            gap.removeAll(keepingCapacity: true)
+            pauseAfter.append(false)
             if v >= 0x41 && v <= 0x5A, let lower = UnicodeScalar(v + 32) {
                 out.append(lower)
             } else {
                 out.append(scalar)
             }
         }
-        return out
+        if !pauseAfter.isEmpty { pauseAfter[pauseAfter.count - 1] = true }
+        return (out, pauseAfter)
     }
 
     // MARK: - LCS Alignment
@@ -432,27 +486,113 @@ enum VoicePolishEditGuard {
         return py
     }
 
+    // MARK: - Repair Rule
+
+    private static let interjections = Set("嗯呃啊额哦噢哎诶唉".unicodeScalars)
+    /// 改口标记后面、新说法前面的连接语
+    private static let repairLeadIns = ["应该是", "我是说", "应该", "是"].map { Array($0.unicodeScalars) }
+
+    /// 「X，不对，Y」只留 Y。删掉的一段里有「不对」还不够，要看是不是真的在改口：
+    /// 「妈妈说不是，爸爸说是」「密码不对，你再核对一下」是正常的话；「在十二楼，不对，十二楼在装修」是补充说明，删成「在十二楼，装修」意思就反了
+    private static func isAllowedRepair(src: [UnicodeScalar], pauseAfter: [Bool], srcStart: Int, srcEnd: Int, equalBefore: Int) -> Bool {
+        // 同一处删除有几种等价的对齐，统一往左移，让它从被换掉的内容开始：「五点[到，不对，五点]是」就是「[五点到，不对]，五点是」
+        var start = srcStart
+        var end = srcEnd
+        while srcStart - start < equalBefore, src[start - 1] == src[end - 1] {
+            start -= 1
+            end -= 1
+        }
+
+        // 标记：最后一处「不对／不是／错了／说错了」，连同重复的标记和前面的语气词（哦不对、不是不是）
+        var isMarker = [Bool](repeating: false, count: end)
+        for marker in repairMarkers.map({ Array($0.unicodeScalars) }) {
+            for i in stride(from: start, through: end - marker.count, by: 1) where src[i..<(i + marker.count)].elementsEqual(marker) {
+                for k in i..<(i + marker.count) { isMarker[k] = true }
+            }
+        }
+        guard let last = isMarker.lastIndex(of: true) else { return false }
+        let markerEnd = last + 1
+        var markerStart = last
+        while markerStart > start, isMarker[markerStart - 1] || interjections.contains(src[markerStart - 1]) { markerStart -= 1 }
+
+        // 只能换掉标记前的这一小句，而且要有内容被换掉
+        guard src[start..<markerStart].contains(where: { !interjections.contains($0) }),
+              !pauseAfter[start..<(markerStart - 1)].contains(true) else { return false }
+        let old = src[start..<markerStart].map(Character.init)
+
+        // 新说法要原样留下，最多去掉「是／应该是」
+        var newStart = markerEnd
+        while let leadIn = repairLeadIns.first(where: { src[newStart...].starts(with: $0) }) { newStart += leadIn.count }
+        guard end <= newStart, newStart < src.count else { return false }
+        let new = src[newStart...].prefix(16).map(Character.init)
+
+        let attached = !pauseAfter[markerStart - 1]
+        let wholeClause = start == 0 || pauseAfter[start - 1]
+        // 「他说不对」「妈妈说不是」：转述的内容
+        if attached, src[markerStart] == "不", ["说", "讲"].contains(src[markerStart - 1]) { return false }
+        // 标记紧跟在内容后面，或整个小句都被换掉时，前后要是同一类内容，否则「不对」就是这句话的谓语
+        if attached || wholeClause {
+            let bothNumeric = old.contains(where: numerals.contains) && new.prefix(2).contains(where: numerals.contains)
+            guard bothNumeric || new.prefix(2).contains(where: old.contains) else { return false }
+        }
+        // 整个小句换掉，留下的就是最后的说法；只换半句时，后半句可能是在补充说明，接上去就不通了
+        return wholeClause || !(isRemark(old: old, new: src[markerEnd...].prefix(16).map(Character.init)) || isRemark(old: old, new: new)
+            || leavesOldHead(old: old, new: new, before: src[..<start].suffix(4).map(Character.init)))
+    }
+
+    /// 新说法是在说明同一个东西，不是把它换掉：数值没变（「五点到，不对，五点是飞机起飞」），或者拿它当主语（「给你了，不对，给你的是门卡」「五次，错了，三次是手滑」）
+    private static func isRemark(old: [Character], new: [Character]) -> Bool {
+        let shared = zip(old, new).prefix { $0 == $1 }.count
+        if let k = new[..<shared].firstIndex(where: numerals.contains) {
+            let value = numericValue(in: new, at: k)
+            if !value.isEmpty, value == numericValue(in: old, at: k) { return true }
+        }
+        let rest = new[shared...].first
+        if shared >= 2, let rest, "是的".contains(rest), old.dropFirst(shared).first != rest { return true }
+        let value = numericValue(in: new, at: 0)
+        return !value.isEmpty && old.contains(where: numerals.contains)
+            && new.dropFirst(value.count).prefix(3).dropFirst().contains("是") && !old.contains("是")
+    }
+
+    /// 前面还留着没换掉的旧说法：「明天上午，不对，后天上午」删成「明天后天上午」
+    private static func leavesOldHead(old: [Character], new: [Character], before: [Character]) -> Bool {
+        guard old.count >= 2 else { return false }
+        for k in 1...4 where new.dropFirst(k).starts(with: old) {
+            return before.suffix(k).contains(where: new.prefix(k).contains)
+        }
+        return false
+    }
+
     // MARK: - Delete Rule
 
     private static func isAllowedDelete(
         scalars: [UnicodeScalar],
         src: [UnicodeScalar],
+        pauseAfter: [Bool],
         srcStart: Int,
         srcEnd: Int
     ) -> Bool {
         let r = String(String.UnicodeScalarView(scalars))
 
-        // (a) 含改口标记 -> 放行
-        for marker in repairMarkers {
-            if r.contains(marker) {
-                return true
+        // 「就是说」后面直接跟着「说」的补语或宾语：这个「说」是动词，不是口头禅
+        if r.hasSuffix("就是说"), !pauseAfter[srcEnd - 1],
+           isVerbShuo(followedBy: String(String.UnicodeScalarView(src[srcEnd...].prefix(2)))) {
+            return false
+        }
+
+        // 「那个就是我说的店」「这个是给你的」：「那个／这个」后面直接是「是／就是」时是主语，不是口头禅
+        for i in srcStart..<(srcEnd - 1) where src[i + 1] == "个" && (src[i] == "那" || src[i] == "这") && !pauseAfter[i + 1] {
+            let next = src[(i + 2)...]
+            if next.first == "是" || next.starts(with: "就是".unicodeScalars) && !next.starts(with: "就是说".unicodeScalars) {
+                return false
             }
         }
 
-        // (b) 最长优先反复剥离口头禅 -> 剥完为空则放行（先保护「呃逆」「额度」「额外」「金额」等实词语素）
+        // (a) 最长优先反复剥离口头禅 -> 剥完为空则放行（先保护「呃逆」「呢子」「嗯哼」「额度」「额外」「金额」等实词语素）
         let prevScalar = srcStart > 0 ? src[srcStart - 1] : nil
         let nextScalar = srcEnd < src.count ? src[srcEnd] : nil
-        if r.hasSuffix("呃"), nextScalar == "逆" {
+        if let last = scalars.last, let next = nextScalar, !pauseAfter[srcEnd - 1],
+           last == "呃" && next == "逆" || last == "呢" && "子绒喃".unicodeScalars.contains(next) || last == "嗯" && next == "哼" {
             return false
         }
         if r.hasSuffix("额"), let next = nextScalar, preservedEFollowers.contains(next) {
@@ -480,7 +620,7 @@ enum VoicePolishEditGuard {
             return true
         }
 
-        // (c) 剩余段 s 是否为相邻 1-4 字单元 u 重复 k>=1 次的口吃（排除数字串与礼貌叠词）
+        // (b) 剩余段 s 是否为相邻 1-4 字单元 u 重复 k>=1 次的口吃（排除数字串与礼貌叠词）
         let s = Array(remaining.unicodeScalars)
         let preceding = src[0..<srcStart]
         let following = src[srcEnd..<src.count]
@@ -514,7 +654,7 @@ enum VoicePolishEditGuard {
             return true
         }
 
-        // (d) 其余无理由删除 -> 拒收
+        // (c) 其余无理由删除 -> 拒收
         return false
     }
 }

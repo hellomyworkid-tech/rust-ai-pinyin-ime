@@ -291,6 +291,10 @@ final class KeyboardSmokeTests: XCTestCase {
     }
 
     func testSyllableStripAndGrid() {
+        // 验的是规则的结果和读音提示。模型可用时（比如模拟器所在的 Mac 开了 Apple 智能）会改排序，标签末尾也会多出「AI 推荐」
+        app.terminate()
+        app.launchEnvironment["HOST_TEST_AI_MODE"] = "off"
+        app.launch()
         focusAndWaitForKeyboard()
         type("jintiantianqihenhao")
         XCTAssertTrue(app.buttons["今天天气很好"].firstMatch.waitForExistence(timeout: 3))

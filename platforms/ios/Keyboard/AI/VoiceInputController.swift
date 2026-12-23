@@ -100,7 +100,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     private static let senseVoiceMinRequiredBytes = 68 * 1024 * 1024
     private static let defaultLocaleIdentifier = "zh_CN"
     private static let defaultMaxDuration: TimeInterval = 180
-    private static let polishLengthRange = 6...400
+    private static let minPolishLength = 6
 
     private let makeSession: @MainActor (AuxVoiceSessionDelegate) -> AuxVoiceSession?
     private let availableMemory: () -> Int
@@ -130,9 +130,9 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
 
     var onChange: (() -> Void)?
     var onLevel: ((Float) -> Void)?
-    var onCommit: ((String) -> Void)?
-    /// 当语音整理实际修改了识别文本时同步回传 `(committed: 整理后文本, original: 未整理原文)`，供键盘展示一键「还原原文」按钮
-    var onCommitWithOriginal: ((String, String?) -> Void)?
+    /// 识别结果上屏的唯一出口，所有路径都经 `commit(_:original:)` 发出。
+    /// `original` 是整理前的原文，只在整理确实改了字时才有，供键盘显示「还原原文」。
+    var onCommit: ((_ text: String, _ original: String?) -> Void)?
     var onNotice: ((String) -> Void)?
 
     init(
@@ -284,9 +284,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             resetElapsedClock()
             phase = .idle
             transcript = ""
-            if !base.isEmpty {
-                onCommit?(base)
-            }
+            commit(base)
             if let notice {
                 onNotice?(notice)
             }
@@ -300,6 +298,11 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         case .idle, .finalizing:
             break
         }
+    }
+
+    private func commit(_ text: String, original: String? = nil) {
+        guard !text.isEmpty else { return }
+        onCommit?(text, original == text ? nil : original)
     }
 
     func cancel() {
@@ -431,7 +434,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         if polishEnabled(),
            let polisher,
            polisher.knownAvailability == true {
-            if Self.polishLengthRange.contains(contentLen) {
+            if contentLen >= Self.minPolishLength {
                 phase = .polishing
                 transcript = base
                 pendingPartialNotice = partialNotice
@@ -453,17 +456,14 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
                     )
                     self.phase = .idle
                     self.transcript = ""
-                    if !final.isEmpty {
-                        self.onCommitWithOriginal?(final, final != base ? base : nil)
-                        self.onCommit?(final)
-                    }
+                    self.commit(final, original: base)
                     if let notice {
                         self.onNotice?(notice)
                     }
                     self.onChange?()
                 }
                 return
-            } else if contentLen < Self.polishLengthRange.lowerBound {
+            } else {
                 // 短句（< 6 字）仅开放窄范围孤立「呃」清理，不进入整套口语规则与 LLM，避免误伤「额度不足」「嗯嗯」「那个，放这里」
                 let narrow = VoiceRulePolisher.stripIsolatedEr(base)
                 let final: String
@@ -476,8 +476,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
                 pendingPartialNotice = nil
                 phase = .idle
                 transcript = ""
-                onCommitWithOriginal?(final, final != base ? base : nil)
-                onCommit?(final)
+                commit(final, original: base)
                 if let partialNotice {
                     onNotice?(partialNotice)
                 }
@@ -489,8 +488,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         pendingPartialNotice = nil
         phase = .idle
         transcript = ""
-        onCommitWithOriginal?(base, nil)
-        onCommit?(base)
+        commit(base)
         if let partialNotice {
             onNotice?(partialNotice)
         }

@@ -96,7 +96,7 @@ final class VoiceInputControllerTests: XCTestCase {
             evictHeavyModels: {}
         )
         controller.onChange = { events.append("change:\(controller.phase)") }
-        controller.onCommit = { committed.append($0) }
+        controller.onCommit = { text, _ in committed.append(text) }
         fake.onStart = { events.append("start") }
 
         controller.begin(hasFullAccess: true)
@@ -134,7 +134,7 @@ final class VoiceInputControllerTests: XCTestCase {
             vocabulary: { ["王方", "晓彤"] },
             correct: { $0.replacingOccurrences(of: "王芳", with: "王方") }
         )
-        controller.onCommit = { committed.append($0) }
+        controller.onCommit = { text, _ in committed.append(text) }
 
         controller.begin(hasFullAccess: true)
         XCTAssertEqual(fake.starts.first?.contextualStrings, ["王方", "晓彤"])
@@ -161,8 +161,8 @@ final class VoiceInputControllerTests: XCTestCase {
             polisher: polisher,
             polishEnabled: { true }
         )
-        controller.onCommit = {
-            committed.append($0)
+        controller.onCommit = { text, _ in
+            committed.append(text)
             done.fulfill()
         }
 
@@ -193,8 +193,8 @@ final class VoiceInputControllerTests: XCTestCase {
             polisher: polisher,
             polishEnabled: { true }
         )
-        controller.onCommit = {
-            committed.append($0)
+        controller.onCommit = { text, _ in
+            committed.append(text)
             done.fulfill()
         }
 
@@ -227,7 +227,11 @@ final class VoiceInputControllerTests: XCTestCase {
             polisher: polisher,
             polishEnabled: { true }
         )
-        controller.onCommit = { committed.append($0) }
+        var originals: [String?] = []
+        controller.onCommit = { text, original in
+            committed.append(text)
+            originals.append(original)
+        }
 
         controller.begin(hasFullAccess: true)
         XCTAssertEqual(polisher.prewarmCount, 1)
@@ -238,8 +242,10 @@ final class VoiceInputControllerTests: XCTestCase {
         XCTAssertEqual(controller.phase, .polishing)
         await Task.yield()
 
+        // 面板提示「点右上角直接上屏」：原文必须立刻上屏，没有整理过也就不需要「还原原文」
         controller.finish()
         XCTAssertEqual(committed, ["嗯那个我明天，不对，后天下午三点到"])
+        XCTAssertEqual(originals, [nil])
         XCTAssertEqual(controller.phase, .idle)
 
         resumePolish?.resume(returning: "我后天下午三点到。")
@@ -258,7 +264,7 @@ final class VoiceInputControllerTests: XCTestCase {
             polisher: polisherUnavailable,
             polishEnabled: { true }
         )
-        c1.onCommit = { committed1.append($0) }
+        c1.onCommit = { text, _ in committed1.append(text) }
         c1.begin(hasFullAccess: true)
         c1.voiceSessionDidBeginListening()
         c1.finish()
@@ -276,7 +282,7 @@ final class VoiceInputControllerTests: XCTestCase {
             polisher: polisherDisabled,
             polishEnabled: { false }
         )
-        c2.onCommit = { committed2.append($0) }
+        c2.onCommit = { text, _ in committed2.append(text) }
         c2.begin(hasFullAccess: true)
         XCTAssertEqual(polisherDisabled.prewarmCount, 0)
         c2.voiceSessionDidBeginListening()
@@ -295,7 +301,7 @@ final class VoiceInputControllerTests: XCTestCase {
             polisher: polisherShort,
             polishEnabled: { true }
         )
-        c3.onCommit = { committed3.append($0) }
+        c3.onCommit = { text, _ in committed3.append(text) }
         c3.begin(hasFullAccess: true)
         c3.voiceSessionDidBeginListening()
         c3.finish()
@@ -325,7 +331,7 @@ final class VoiceInputControllerTests: XCTestCase {
                 polisher: polisher,
                 polishEnabled: { true }
             )
-            controller.onCommit = { committed.append($0) }
+            controller.onCommit = { text, _ in committed.append(text) }
             controller.begin(hasFullAccess: true)
             controller.voiceSessionDidBeginListening()
             controller.finish()
@@ -346,7 +352,7 @@ final class VoiceInputControllerTests: XCTestCase {
             polisher: polisherOff,
             polishEnabled: { false }
         )
-        controllerOff.onCommit = { committedOff.append($0) }
+        controllerOff.onCommit = { text, _ in committedOff.append(text) }
         controllerOff.begin(hasFullAccess: true)
         controllerOff.voiceSessionDidBeginListening()
         controllerOff.finish()
@@ -369,8 +375,8 @@ final class VoiceInputControllerTests: XCTestCase {
             polisher: polisher,
             polishEnabled: { true }
         )
-        controller.onCommit = {
-            committed.append($0)
+        controller.onCommit = { text, _ in
+            committed.append(text)
             done.fulfill()
         }
 
@@ -414,7 +420,7 @@ final class VoiceInputControllerTests: XCTestCase {
             availableMemory: { 128 * 1024 * 1024 },
             evictHeavyModels: {}
         )
-        controller.onCommit = { committed.append($0) }
+        controller.onCommit = { text, _ in committed.append(text) }
 
         controller.begin(hasFullAccess: true)
         controller.voiceSessionDidBeginListening()
@@ -439,7 +445,7 @@ final class VoiceInputControllerTests: XCTestCase {
             availableMemory: { 128 * 1024 * 1024 },
             evictHeavyModels: {}
         )
-        controller.onCommit = { committed.append($0) }
+        controller.onCommit = { text, _ in committed.append(text) }
 
         controller.begin(hasFullAccess: true)
         controller.voiceSessionDidBeginListening()
@@ -468,7 +474,7 @@ final class VoiceInputControllerTests: XCTestCase {
                 availableMemory: { 128 * 1024 * 1024 },
                 evictHeavyModels: {}
             )
-            controller.onCommit = { committed.append($0) }
+            controller.onCommit = { text, _ in committed.append(text) }
 
             controller.begin(hasFullAccess: true)
             controller.voiceSessionDidBeginListening()
@@ -492,7 +498,7 @@ final class VoiceInputControllerTests: XCTestCase {
             availableMemory: { 128 * 1024 * 1024 },
             evictHeavyModels: {}
         )
-        controller.onCommit = { committed.append($0) }
+        controller.onCommit = { text, _ in committed.append(text) }
         controller.onNotice = { notices.append($0) }
 
         controller.begin(hasFullAccess: true)
@@ -618,7 +624,7 @@ final class VoiceInputControllerTests: XCTestCase {
             availableMemory: { 128 * 1024 * 1024 },
             evictHeavyModels: {}
         )
-        controller.onCommit = { committed.append($0) }
+        controller.onCommit = { text, _ in committed.append(text) }
         controller.onLevel = { levels.append($0) }
 
         controller.begin(hasFullAccess: true)
@@ -656,7 +662,34 @@ final class VoiceInputControllerTests: XCTestCase {
         XCTAssertEqual(controller.elapsedSeconds, 0)
     }
 
-    func testOnCommitWithOriginalProvidesRawTranscriptOnlyWhenPolisherModifiesText() async {
+    /// 三分钟口述有七八百字，也要整理，并且能还原
+    func testLongDictationIsPolishedToo() async {
+        let fake = FakeVoiceSession()
+        let polisher = FakePolisher(available: true)
+        polisher.handler = { String($0.dropFirst(2)) }
+        let controller = VoiceInputController(
+            makeSession: { _ in fake },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {},
+            polisher: polisher,
+            polishEnabled: { true }
+        )
+        let body = String(repeating: "我们把这个季度的发布计划再过一遍，", count: 50) + "就这样。"
+        let done = expectation(description: "commit")
+        controller.onCommit = { text, original in
+            XCTAssertEqual(text, body)
+            XCTAssertEqual(original, "嗯，" + body)
+            done.fulfill()
+        }
+
+        controller.begin(hasFullAccess: true)
+        controller.voiceSessionDidBeginListening()
+        controller.finish()
+        controller.voiceSessionDidFinish(transcript: "嗯，" + body)
+        await fulfillment(of: [done], timeout: 2.0)
+    }
+
+    func testCommitProvidesRawTranscriptOnlyWhenPolisherModifiesText() async {
         let fake = FakeVoiceSession()
         let polisher = FakePolisher(available: true)
         polisher.handler = { _ in "我明天下午三点到公司。" }
@@ -670,7 +703,7 @@ final class VoiceInputControllerTests: XCTestCase {
         )
         let firstDone = expectation(description: "first commit")
         let secondDone = expectation(description: "second commit")
-        controller.onCommitWithOriginal = { finalText, original in
+        controller.onCommit = { finalText, original in
             received.append((finalText, original))
             if received.count == 1 { firstDone.fulfill() }
             else if received.count == 2 { secondDone.fulfill() }

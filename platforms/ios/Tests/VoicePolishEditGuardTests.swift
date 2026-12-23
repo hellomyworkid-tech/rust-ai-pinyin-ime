@@ -119,6 +119,80 @@ final class VoicePolishEditGuardTests: XCTestCase {
         )
     }
 
+    /// 本地模型会把「在十二楼，不对，十二楼在装修」整理成「在十二楼，装修」，意思正好相反：删掉的一段里有「不对」不等于在改口
+    func testRepairMarkerAloneDoesNotJustifyDeletion() {
+        let rejected = [
+            // 同一个数值又说了一遍，是补充说明
+            ("会议室在十二楼，不对，十二楼在装修", "会议室在十二楼，装修"),
+            ("他买了两本书，不对，两本是我买的", "他买了两本，是我买的。"),
+            ("飞机六点落地，不对，六点是起飞时间", "飞机六点是起飞时间"),
+            ("她今天生日，不对，今天是她妹妹生日", "她今天是她妹妹生日"),
+            ("我做了五次，错了，三次是手滑", "我做了三次是手滑"),
+            // 「不对」「不是」「错了」是这句话的谓语，或者在转述
+            ("妈妈说不是，爸爸说是", "爸爸说是"),
+            ("我刚发的那条说错了，你别看", "我刚发的那条，你别看。"),
+            ("这个价格不对，你再跟供应商确认一下", "你再跟供应商确认一下"),
+            ("不对，他上周就已经离职了", "他上周就已经离职了"),
+            // 旧说法没换干净，或者多删了一句
+            ("今天下午三点，不对不对，明天下午三点", "今天下午三点，明天下午三点"),
+            ("我明天上午，不对，后天上午去保养", "我明天后天上午去保养"),
+            ("我去过他家，他家在二楼，不对，在三楼", "在三楼"),
+        ]
+        for (source, polished) in rejected {
+            XCTAssertFalse(VoicePolishEditGuard.accept(source: source, polished: polished), source)
+        }
+        let accepted = [
+            ("我们周三开会，不对，周四开会", "我们周四开会"),
+            ("会议室在十二楼，不对，在十三楼", "会议室在十三楼"),
+            ("三号楼没电，不对，三号楼有电", "三号楼有电"),
+            ("我们三点，不对，三点半开会", "我们三点半开会"),
+            ("我们三点，不对，下午三点开会", "我们下午三点开会"),
+            ("押金是三千，不对，三千五", "押金是三千五"),
+            ("电话是138，不对，是139开头", "电话是139开头"),
+            ("预算大概五万，不对，应该是八万左右", "预算大概八万左右"),
+            ("这个 bug，不对，这个 issue 已经关掉了", "这个 issue 已经关掉了"),
+            ("会议改到周二不对周三上午", "会议改到周三上午"),
+            ("不是不是我干的", "不是我干的。"),
+        ]
+        for (source, polished) in accepted {
+            XCTAssertTrue(VoicePolishEditGuard.accept(source: source, polished: polished), source)
+        }
+    }
+
+    func testRejectsDeletingPronounSubjectAndWordParts() {
+        for (source, polished) in [
+            ("那个就是我说的店", "我说的店"),
+            ("这个是给你的", "是给你的"),
+            ("其实呢子大衣也挺贵", "其实，子大衣也挺贵。"),
+            ("嗯哼，我就知道", "哼，我就知道"),
+        ] {
+            XCTAssertFalse(VoicePolishEditGuard.accept(source: source, polished: polished), source)
+        }
+        XCTAssertTrue(VoicePolishEditGuard.accept(source: "那个，是这样的，我明天请假", polished: "是这样的，我明天请假"))
+        XCTAssertTrue(VoicePolishEditGuard.accept(source: "那个就是说我们明天再定", polished: "我们明天再定"))
+    }
+
+    /// 真机上本地模型把「就是说不清楚的事情」整理成了「不清楚的事情」：「说」是动词时不能放行。
+    /// 后面有停顿，或接着的是一句完整的话，才是口头禅
+    func testJiuShiShuoDeletionDependsOnWhatFollows() {
+        let rejected = [
+            ("就是说不清楚的事情，你别着急下结论。", "不清楚的事情，你别着急下结论。"),
+            ("呃就是说到做到", "到做到"),
+            ("他这个人就是说得好听", "他这个人得好听"),
+        ]
+        for (source, polished) in rejected {
+            XCTAssertFalse(VoicePolishEditGuard.accept(source: source, polished: polished), source)
+        }
+        let accepted = [
+            ("就是说，不清楚的地方先空着", "不清楚的地方先空着"),
+            ("呃就是说这个需求我们下周再排期", "这个需求我们下周再排期。"),
+            ("这个耳机降噪还可以，就是说戴久了有点夹耳朵", "这个耳机降噪还可以，戴久了有点夹耳朵"),
+        ]
+        for (source, polished) in accepted {
+            XCTAssertTrue(VoicePolishEditGuard.accept(source: source, polished: polished), source)
+        }
+    }
+
     func testRejectsPureInsertion() {
         XCTAssertFalse(
             VoicePolishEditGuard.accept(

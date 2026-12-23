@@ -17,6 +17,9 @@ cargo build --release -p ime-llm --features llama --example gen_bench
 swiftc -parse-as-library -O \
   tools/voice_polish/rule_cli/main.swift \
   platforms/ios/Keyboard/Logic/VoiceRulePolisher.swift \
+  platforms/ios/Keyboard/Logic/VoicePolishEditGuard.swift \
+  platforms/ios/Keyboard/Logic/VoicePolishGuard.swift \
+  platforms/ios/Keyboard/Logic/VoiceTextNormalizer.swift \
   -o "$SCR/rulecli"
 
 swiftc -parse-as-library -O \

@@ -131,13 +131,14 @@ App/
 
 **离线语音识别双引擎**：键盘内语音输入支持两种本地离线引擎，可在主 App「输入设置 › 语音识别方式」自由切换：
 - **Apple 系统离线语音（默认）**：优先使用 iOS 26 新一代端到端模型 `SpeechTranscriber`（仅在不支持或未安装时回退 `DictationTranscriber`），关闭 WebRTC 通话级降噪以避免削弱近场字头；免下载、几乎不占键盘内存、边说边出字。
-- **本地离线语音模型（SenseVoice-Small Q4_K，按需下载约 182 MB）**：精简版 `SenseVoice.cpp`（MIT）核心位于 `Aux/SenseVoice/`，直接复用 `AIPinyinAux` 内已链接的 `ImeLlama.xcframework`（`ggml`），通过只读 `mmap` 加载权重（洁净文件页不计 `phys_footprint`），去掉 Silero VAD 与冗余 softmax 张量并经由 `VoiceAudioChunker` 控制单次推理 ≤ 5.5 秒（停顿处提前出字，长句在能量谷底切分），识别结束后立即释放计算图缓冲，与本地 LLM 选词/整理互斥驻留，峰值稳控在 177 MiB 红线以内。
+- **本地离线语音模型（SenseVoice-Small Q4_K，按需下载约 182 MB）**：精简版 `SenseVoice.cpp`（MIT）核心位于 `Aux/SenseVoice/`，直接复用 `AIPinyinAux` 内已链接的 `ImeLlama.xcframework`（`ggml`），通过只读 `mmap` 加载权重（洁净文件页不计 `phys_footprint`），去掉 Silero VAD 与冗余 softmax 张量。说话时经由 `VoiceAudioChunker` 以 ≤ 5.5 秒的窗口预览出字，遇到停顿再对整句（≤ 20 秒）重解一次，识别结束后立即释放计算图缓冲，与本地 LLM 选词/整理互斥驻留。iPhone 16 Pro Max 真键盘连续口述 3 分钟，键盘内存峰值 72 MB，离 177 MB 上限至少还有 105 MB。
 
 **离线语音整理 LoRA 适配器**：面向 `Qwen2.5-0.5B-Instruct` 微调的中文语音整理 LoRA 适配器
 `Resources/qwen2.5-0.5b-voice-polish-lora.gguf`（Apache-2.0，`r=8` `Q8_0`，`6.66 MiB`）直接打进键盘扩展资源包，
 用户在宿主 App 下载好 Qwen2.5 选词底座后自动启用，无需二次下载。推理链为「`VoiceRulePolisher` 预清洗 →
 在语音整理生成期间临时挂载 LoRA（`llama_adapter_lora_init`）并在生成结束后立即释放、绝不污染选词打分 →
 `VoicePolishGuard` + `VoicePolishEditGuard`（仅放行同音/模糊音等长替换及合规删除，拒收后回退 `VoiceRulePolisher`）」。
+超过 160 字的口述模型在 3 秒时限内写不完，不等模型，直接用 `VoiceRulePolisher`。
 `project.yml` 的 Release 构建后检查会强制核验 `AIPinyinKeyboard.appex` 内必须包含非空 LoRA 文件；
 可复现训练、评测与发布门槛（15/15 PASS，详见 `tools/voice_polish/release/manifest.json`）见 `tools/voice_polish/README.md`。
 注意：`VoicePolishEditGuard` 是在第 1 次查看 120 条留出测试集结果后为从机制上阻断跨音篡改与误删而加入的确定性规格护栏（未针对测试集做二次训练）。
@@ -184,6 +185,8 @@ scripts/build-rust.sh            # 或 scripts/build-rust.sh --no-llama：不含
 - **App**：`AppModel.ensureLexicon()` 在 App 打开、回到前台及从蜂窝网络切回 Wi‑Fi 时检查：若为非按流量计费网络（Wi‑Fi）且未装好就自动下载（另一条后台 URLSession，`BackgroundDownloadTransport.lexicon`）；若当前为蜂窝网络或个人热点，则不自动下载，在首页「词库」一栏提示用户并允许点击按钮用流量手动下载。下载管理器和本地模型共用（`DownloadManager`）：核对压缩包的大小和 SHA-256，
   后台解压，再核对解压后的大小和 SHA-256，改名成 `App Group/…/Lexicon/merged_lexicon-<版本>.bin`。
   首页的「词库」一栏显示进度、失败原因和重试。新版本装好后删掉旧版本。
+- **三元语言模型**：`trigram_lm-<版本>.bin`（压缩包约 26 MB，解压后约 53 MB，来自 Fcitx5 `libime`，LGPL-2.1+），
+  发布标签 `trigram-lm-<版本>`。下载、校验和安装都和完整词库走同一条路，装在同一个目录，引擎从词库旁边自动加载；没有它时键盘照常可用。
 - **键盘**：`EngineFactory.lexiconSource()` 按「下载的完整词库 → 调试构建自带的完整词库 → 基础词库」找。
   键盘每次出现时再找一次，词库变了（比如刚下完）就丢掉旧引擎、按新词库重建（`InputController.keyboardWillAppear`），
   本地模型跟着重新加载。没有完整词库时，空闲时的状态栏提示去 App 里下载。

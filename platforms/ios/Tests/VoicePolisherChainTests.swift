@@ -76,6 +76,29 @@ final class VoicePolisherChainTests: XCTestCase {
         XCTAssertEqual(out, "我后天下午三点到")
     }
 
+    func testDamagedModelResultFallsBackToRules() async {
+        let local = StubPolisher(available: true, result: "不清楚的事情，你别着急下结论。")
+        let chain = FallbackVoicePolisher(apple: StubPolisher(available: false), local: local)
+
+        let out = await chain.polish("就是说不清楚的事情，你你你别着急下结论。")
+        XCTAssertEqual(local.calls.count, 1)
+        XCTAssertEqual(out, "就是说不清楚的事情，你别着急下结论。")
+    }
+
+    /// 长口述模型在时限内写不完，不该让人白等，直接用规则
+    func testLongTextSkipsModelsAndUsesRules() async {
+        let apple = StubPolisher(available: true, result: "不应该走到模型")
+        let local = StubPolisher(available: true, result: "不应该走到模型")
+        let chain = FallbackVoicePolisher(apple: apple, local: local)
+        let body = String(repeating: "我们把这个季度的发布计划再过一遍，", count: 12) + "就这样。"
+        XCTAssertGreaterThan(VoicePolishGuard.contentCount(body), FallbackVoicePolisher.modelMaxLength)
+
+        let out = await chain.polish("嗯，" + body)
+        XCTAssertTrue(apple.calls.isEmpty)
+        XCTAssertTrue(local.calls.isEmpty)
+        XCTAssertEqual(out, body)
+    }
+
     func testRefreshAvailabilityPrewarmsAppleWhenColdStartBecomesReady() async {
         let apple = StubPolisher(available: nil, result: nil)
         apple.nextRefreshResult = true

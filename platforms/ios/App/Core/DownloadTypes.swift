@@ -152,14 +152,37 @@ protocol NetworkConditions: AnyObject {
     var isExpensive: Bool { get }
 }
 
-/// 下载续传数据（URLSession 给的一段不透明数据）里能读出的信息
+/// 下载续传数据（URLSession 给的一段不透明数据）里能读出、能改的信息。格式没有公开：读不懂就返回 nil，下载照常进行
 enum ResumeInfo {
+    /// 系统把字段字典归档在这个键下面（就是这串字，不是常量 NSKeyedArchiveRootObjectKey 的值）
+    private static let archiveKey = "NSKeyedArchiveRootObjectKey"
+
     /// 已经下了多少字节；读不出来返回 nil
     static func bytesReceived(in data: Data) -> Int64? {
-        guard let object = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
-              let dict = object as? [String: Any],
-              let value = dict["NSURLSessionResumeBytesReceived"] as? NSNumber else { return nil }
-        return value.int64Value
+        (fields(in: data)?["NSURLSessionResumeBytesReceived"] as? NSNumber)?.int64Value
+    }
+
+    /// 让续传从固定地址重新开始，而不是从跳转后的临时链接开始。
+    ///
+    /// GitHub 和 Hugging Face 的固定地址会跳转到带有效期的链接（实测 30 分钟和 1 小时），系统记下的「当前请求」
+    /// 就是它：过了有效期再续传会被拒绝（GitHub 返回 618 jwt:expired），已经下的全部作废。
+    /// 换回「原始请求」后，系统先去固定地址拿新链接，再带着 Range / If-Range 从断点接着下。
+    static func startingFromOriginalURL(_ data: Data) -> Data? {
+        guard var fields = fields(in: data),
+              let original = fields["NSURLSessionResumeOriginalRequest"] else { return nil }
+        fields["NSURLSessionResumeCurrentRequest"] = original
+        let archiver = NSKeyedArchiver(requiringSecureCoding: true)
+        archiver.encode(fields as NSDictionary, forKey: archiveKey)
+        archiver.finishEncoding()
+        return archiver.encodedData
+    }
+
+    private static func fields(in data: Data) -> [String: Any]? {
+        if let unarchiver = try? NSKeyedUnarchiver(forReadingFrom: data) {
+            let classes: [AnyClass] = [NSDictionary.self, NSString.self, NSNumber.self, NSData.self, NSDate.self, NSURL.self]
+            return (try? unarchiver.decodeTopLevelObject(of: classes, forKey: archiveKey)) as? [String: Any]
+        }
+        return (try? PropertyListSerialization.propertyList(from: data, options: [], format: nil)) as? [String: Any]
     }
 }
 

@@ -84,7 +84,7 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         created.onLevel = { [weak self] level in self?.rootView.voicePanelIfLoaded?.setLevel(level) }
-        created.onCommitWithOriginal = { [weak self] text, original in
+        created.onCommit = { [weak self] text, original in
             guard let self else { return }
             if let original, !original.isEmpty, original != text {
                 self.pendingVoiceOriginal = (committed: text, original: original)

@@ -9,7 +9,8 @@ import Foundation
 /// 既可作为无本地模型时的即时离线兜底，也可作为小参数本地模型的前置清洗与超时回退。
 enum VoiceRulePolisher {
     private static let leadingInterjections = ["嗯", "呃", "额", "啊", "哎", "诶"]
-    private static let leadingDiscourseFillers = ["怎么说呢", "就是说", "然后呢", "其实呢"]
+    /// 句首口头禅。不含「其实呢」：「其实」有转折意思，严格护栏不允许删，列在这里会让整句的整理都作废
+    private static let leadingDiscourseFillers = ["怎么说呢", "就是说", "然后呢"]
     private static let preservedAiFollowers: Set<Character> = ["呀", "哟", "呦"]
     private static let preservedAhFollowers: Set<Character> = ["哈", "呀", "哟", "呦"]
     private static let ePauseChars: Set<Character> = ["，", ",", "、", "。", ".", "…", " "]
@@ -27,11 +28,6 @@ enum VoiceRulePolisher {
     private static let safeNaGeAfterFillerStarters = [
         "我们", "你们", "他们", "咱们", "我", "把", "这个", "今天", "明天", "后天", "昨天",
         "上午", "下午", "晚上", "大家", "其实", "另外", "如果", "因为", "所以", "但是",
-    ]
-    /// 句中「就是说」后面紧接以下语素时属于真实词语（「说明书」「说服」「说话」「说说」「说法」等），严禁拆词误删
-    private static let blockedShuoCompoundFollowers: Set<Character> = [
-        "明", "服", "话", "法", "说", "书", "唱", "笑", "谎", "媒", "情", "辞", "词",
-        "教", "穿", "破", "漏", "透", "通", "清", "准", "完", "白", "得", "不", "着", "过", "了", "出", "起", "道", "来",
     ]
     /// 句中「就是说」前面若紧邻以下字符，通常属于正常谓语/解释表达（「也就是说」「不就是说」「意思就是说」「讲的就是说」）
     private static let blockedJiuShiShuoPreceders: Set<Character> = [
@@ -216,15 +212,17 @@ enum VoiceRulePolisher {
                 }
             }
 
-            // 1) 句首多字口头禅（就是说 / 怎么说呢 / 然后呢 / 其实呢）
+            // 1) 句首多字口头禅（就是说 / 怎么说呢 / 然后呢）
             for filler in leadingDiscourseFillers {
                 if current.hasPrefix(filler) {
                     let afterFiller = String(current.dropFirst(filler.count))
                     let rest = dropLeadingPauses(afterFiller)
+                    let hasPause = rest != afterFiller
+                    if filler == "就是说", !hasPause, VoicePolishEditGuard.isVerbShuo(followedBy: rest) { continue }
                     if hasSubstantialContent(rest) {
                         current = rest
                         strippedAnyFiller = true
-                        hadPauseAfterLastFiller = rest != afterFiller
+                        hadPauseAfterLastFiller = hasPause
                         changed = true
                         break
                     }
@@ -242,7 +240,7 @@ enum VoiceRulePolisher {
                     if filler == "啊", let first = afterFiller.first, preservedAhFollowers.contains(first) {
                         continue
                     }
-                    if filler == "呃", afterFiller.first == "逆" {
+                    if filler == "呃" && afterFiller.first == "逆" || filler == "嗯" && afterFiller.first == "哼" {
                         continue
                     }
                     if filler == "额" || filler == "啊" || filler == "诶" {
@@ -391,14 +389,10 @@ enum VoiceRulePolisher {
                 if let prevChar = before.last, blockedJiuShiShuoPreceders.contains(prevChar) {
                     continue
                 }
-                // 保护「说明书」「说服」「说话」「说说」等被「就是说」跨词截断的真实复合词
+                // 「说」是动词时不能删（「说明书」「说服」「说不清」「说到做到」）
                 let matchedStr = String(text[swiftRange])
                 let matchedEndsWithPause = matchedStr.last.map({ $0 == "，" || $0 == "," || $0 == "、" || $0.isWhitespace }) == true
-                if !matchedEndsWithPause,
-                   let nextChar = after.first,
-                   blockedShuoCompoundFollowers.contains(nextChar) {
-                    continue
-                }
+                if !matchedEndsWithPause, VoicePolishEditGuard.isVerbShuo(followedBy: after) { continue }
                 // 仅当紧跟简短问候语之后（如「大家好就是说我们…」）才清理无右侧停顿的「就是说」；
                 // 双侧逗号夹住的「，就是说，」与「呢就是说」由上方规则处理，避免误删「他没来，就是说他生病了」「你说你不去，就是说我们也不用去了」等推理连词。
                 let afterClauseBreak = before.isEmpty || before.last.map({ clauseBreakChars.contains($0) }) == true
@@ -495,6 +489,12 @@ enum VoiceRulePolisher {
                 // 保护「我把钥匙给你了，不对，给你的是门卡」这类「锚点+的…」定语转折结构
                 guard !afterAnchor.hasPrefix("的") else { continue }
                 if let idx = findAnchorInClauseTail(anchor, in: before) {
+                    // 锚点里的数值前后一样，是在补充说明而不是改口（「两本书，不对，两本是我买的」「五点到，不对，五点是飞机起飞」）；
+                    // 数值变了才往下走（「三十七度五，不对，三十八度五」「138，不对，是139」）
+                    if let k = afterChars[..<anchorLen].firstIndex(where: VoicePolishEditGuard.numerals.contains) {
+                        let newValue = VoicePolishEditGuard.numericValue(in: afterChars, at: k)
+                        guard newValue.isEmpty || VoicePolishEditGuard.numericValue(in: Array(before[idx...]), at: k) != newValue else { continue }
+                    }
                     let replacedSpan = String(before[before.index(idx, offsetBy: anchor.count)...])
                     // 若后半句直接以「锚点 + 被替片段」原样开头（如「二十块，不对，二十块是运费」「八十分，错了，八十分是他弟弟」），
                     // 说明原值并未被替换，而是重复原值做补充说明，绝不可当改口截断

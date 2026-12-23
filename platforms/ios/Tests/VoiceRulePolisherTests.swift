@@ -310,4 +310,45 @@ final class VoiceRulePolisherTests: XCTestCase {
         XCTAssertEqual(VoiceRulePolisher.polish("我们先去吃饭，不对，先去取票"), "我们先去取票")
         XCTAssertEqual(VoiceRulePolisher.polish("这道题答案是三，不对，是五"), "这道题答案是五")
     }
+
+    /// 「就是说」后面直接跟着「说」的补语或宾语时，「说」是动词，删掉就成了「不清楚」「到做到」「得好听」
+    func testJiuShiShuoIsKeptWhenShuoIsAVerb() {
+        for sentence in [
+            "就是说不清楚", "就是说到做到", "就是说得好听", "就是说了也没用", "就是说过一次", "就是说说而已",
+            "就是说给你听听", "就是说好了不许反悔", "就是说错一个字也没事", "就是说什么都不肯来", "就是说太快了听不清",
+            "就是说多了没意思", "就是说一声的事", "大家好就是说到哪算哪",
+        ] {
+            XCTAssertEqual(VoiceRulePolisher.polish(sentence), sentence)
+        }
+        // 口头禅照删：后面有停顿，或者接着的是一句完整的话
+        XCTAssertEqual(VoiceRulePolisher.polish("就是说，不清楚的地方先空着"), "不清楚的地方先空着")
+        XCTAssertEqual(VoiceRulePolisher.polish("呃就是说这个需求我们下周再排期"), "这个需求我们下周再排期")
+        XCTAssertEqual(VoiceRulePolisher.polish("就是说三点半开会"), "三点半开会")
+    }
+
+    /// 严格护栏不允许删「其实」；规则若删掉它，整句的整理会一起作废，口吃就留在原文里了
+    func testQiShiNeDoesNotBlockTheRestOfTheCleanup() {
+        let raw = "其实呢，我我我也没想好"
+        let polished = VoiceRulePolisher.polish(raw)
+        XCTAssertEqual(polished, "其实呢，我也没想好")
+        XCTAssertTrue(VoicePolishEditGuard.accept(source: raw, polished: polished))
+    }
+
+    func testSelfRepairNeedsTheValueToChange() {
+        // 前后是同一个数值：在补充说明，不是改口
+        for sentence in [
+            "他买了两本书，不对，两本是我买的",
+            "他说五点到，不对，五点是飞机起飞",
+            "我给他转了五百，不对，五百是上个月的",
+            "会议室在十二楼，不对，十二楼在装修",
+        ] {
+            XCTAssertEqual(VoiceRulePolisher.polish(sentence), sentence)
+        }
+        // 数值变了：是改口，开头几个字相同也要能识别
+        XCTAssertEqual(VoiceRulePolisher.polish("体温三十七度五，不对，三十八度五"), "体温三十八度五")
+        XCTAssertEqual(VoiceRulePolisher.polish("我们三点二十见，不对，三点四十见"), "我们三点四十见")
+        XCTAssertEqual(VoiceRulePolisher.polish("电话是138，不对，是139开头"), "电话是139开头")
+        // 「一起」里的「一」不是数值
+        XCTAssertEqual(VoiceRulePolisher.polish("一起去吃饭，不对，一起去看电影"), "一起去看电影")
+    }
 }
