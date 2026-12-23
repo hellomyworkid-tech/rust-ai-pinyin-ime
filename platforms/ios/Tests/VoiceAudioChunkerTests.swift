@@ -486,6 +486,78 @@ final class VoiceAudioChunkerTests: XCTestCase {
         XCTAssertEqual(decoded.voiceASRMode, .senseVoice)
     }
 
+    /// 边说边整理只动定下来的文字：后面再说什么，它都不能变
+    func testSettledTextStaysTheSameWhenMoreIsSaid() {
+        let segments = [
+            VoiceAudioChunker.CommittedSegment(text: "我们先看第一个方案。", reason: .pauseSplit, pauseDurationMs: 2_000),
+            VoiceAudioChunker.CommittedSegment(text: "价格大概是。", reason: .pauseSplit, pauseDurationMs: 700),
+            VoiceAudioChunker.CommittedSegment(text: "320。", reason: .pauseSplit, pauseDurationMs: 700),
+            VoiceAudioChunker.CommittedSegment(text: "这个能接受吗？", reason: .pauseFlush),
+            VoiceAudioChunker.CommittedSegment(text: "呃，明天再说。", reason: .finish),
+        ]
+        let expected = ["", "我们先看第一个方案。", "我们先看第一个方案。价格大概是", "我们先看第一个方案。价格大概是320", "我们先看第一个方案。价格大概是320，这个能接受吗？"]
+        for settledCount in 0..<segments.count {
+            for count in (settledCount + 1)...segments.count {
+                let spoken = Array(segments.prefix(count))
+                let (settled, pending) = VoiceAudioChunker.joinCommittedSegments(spoken, settledCount: settledCount)
+                XCTAssertEqual(settled, expected[settledCount], "定下 \(settledCount) 段，说了 \(count) 段")
+                XCTAssertEqual(settled + pending, VoiceAudioChunker.joinCommittedSegments(spoken))
+            }
+        }
+        XCTAssertEqual(VoiceAudioChunker.joinCommittedSegments(segments, settledCount: 5).pending, "")
+    }
+
+    /// 边说边定稿：断在已经听到下文的句末，录音断在两个字之间最安静的地方
+    func testSettlesUpToTheLastSentenceHeardThrough() throws {
+        let heard = VoiceAudioChunker.heardSamples
+        func cut(_ parts: [String], seconds: Int = 0) -> (textEnd: Int, sample: Int)? {
+            // 每一截：1 秒说话，后面 0.5 秒里只有中间 0.1 秒是安静的
+            var samples: [Int16] = [], marks: [VoiceAudioChunker.Mark] = [], text = ""
+            for (i, part) in parts.enumerated() {
+                samples += [Int16](repeating: 900, count: 16_000)
+                text += part
+                let last = samples.count
+                samples += [Int16](repeating: 300, count: 3_200) + [Int16](repeating: 3, count: 1_600) + [Int16](repeating: 300, count: 3_200)
+                marks.append(.init(textEnd: text.utf8.count, lastSample: last, nextSample: i == parts.count - 1 ? nil : samples.count))
+            }
+            samples += [Int16](repeating: 900, count: max(0, seconds * 16_000 - samples.count))
+            return VoiceAudioChunker.settlingCut(in: text, marks: marks, samples: samples)
+        }
+        let one = "我们先看第一个方案。".utf8.count
+        let two = one + "价格能接受吗？".utf8.count
+        let found = try XCTUnwrap(cut(["我们先看第一个方案。", "价格能接受吗？", "还有交货时间。"]))
+        XCTAssertEqual(found.textEnd, two, "最后的句号是识别补的，不能当句末")
+        XCTAssertEqual(found.sample, 24_000 + 16_000 + 4_000, accuracy: 400)
+
+        // 下文不够长：退回前一句；只有一句就先不定
+        let tooShort = [VoiceAudioChunker.Mark(textEnd: one, lastSample: 16_000, nextSample: 20_000), .init(textEnd: two, lastSample: 40_000, nextSample: 44_000)]
+        let text = "我们先看第一个方案。价格能接受吗？还有"
+        XCTAssertEqual(VoiceAudioChunker.settlingCut(in: text, marks: tooShort, samples: [Int16](repeating: 0, count: 44_000 + heard - 1))?.textEnd, one)
+        XCTAssertEqual(VoiceAudioChunker.settlingCut(in: text, marks: tooShort, samples: [Int16](repeating: 0, count: 44_000 + heard))?.textEnd, two)
+        XCTAssertNil(cut(["我们先看第一个方案。"]))
+
+        // 一直没有句末：攒够 12 秒才停在逗号
+        let commas = ["第一我们先对一下报表，", "第二把合同再看一遍，", "第三约一下客户"]
+        XCTAssertNil(cut(commas, seconds: 11))
+        XCTAssertEqual(cut(commas, seconds: 12)?.textEnd, (commas[0] + commas[1]).utf8.count)
+
+        // 小数点不是句末；英文句末后面有空格
+        XCTAssertNil(cut(["新版本是3.", "5已经发出去了", "大家看一下"], seconds: 11))
+        XCTAssertEqual(cut(["The report is ready.", " Please check it", " again"])?.textEnd, 20)
+    }
+
+    /// 停在识别标出的句末时，停顿再短句号也留着；英文句子之间补空格
+    func testKeepsSentenceEndsMarkedByRecognition() {
+        XCTAssertEqual(VoiceAudioChunker.joinCommittedSegments([
+            .init(text: "其中一大半是物流的问题。", reason: .sentenceEnd),
+            .init(text: "我们跟快递公司开了一次会。", reason: .pauseSplit, pauseDurationMs: 720),
+            .init(text: "他们答应增加人手。", reason: .finish),
+        ]), "其中一大半是物流的问题。我们跟快递公司开了一次会，他们答应增加人手。")
+        XCTAssertEqual(VoiceAudioChunker.joinCommittedSegments([
+            .init(text: "The report is ready.", reason: .sentenceEnd), .init(text: " Please check it.", reason: .finish),
+        ]), "The report is ready. Please check it.")
+    }
+
     func testVoiceASRModelCatalogMetadataIsComplete() {
         let model = VoiceASRModelCatalog.defaultModel
         XCTAssertEqual(model.id, "sensevoice-small-q4k")
@@ -556,6 +628,24 @@ final class VoiceAudioChunkerTests: XCTestCase {
         }
         let cStr = try XCTUnwrap(rawPtr, "SenseVoice 转写返回空指针")
         defer { svFreeStr(cStr) }
+
+        // 带标点位置的接口：文字一样，位置在录音里从前往后
+        typealias MarksFn = @convention(c) (UnsafeMutableRawPointer?, UnsafePointer<Int16>, Int32, UnsafePointer<CChar>?, Int32, UnsafeMutablePointer<Int32>?, Int32, UnsafeMutablePointer<Int32>?) -> UnsafeMutablePointer<CChar>?
+        let svMarks = unsafeBitCast(try XCTUnwrap(dlsym(rtldDefault, "ime_sv_transcribe_pcm16_marks")), to: MarksFn.self)
+        var marks = [Int32](repeating: 0, count: 3 * 16), markCount: Int32 = 0
+        let marked = try XCTUnwrap(svMarks(handle, pcm, Int32(pcm.count), "auto", 4, &marks, 16, &markCount))
+        defer { svFreeStr(marked) }
+        XCTAssertEqual(String(cString: marked), String(cString: cStr))
+        let text = Array(String(cString: marked).utf8)
+        XCTAssertGreaterThan(markCount, 0)
+        var previousEnd: Int32 = 0, previousSample: Int32 = 0
+        for i in 0..<Int(markCount) {
+            let (end, last, next) = (marks[3 * i], marks[3 * i + 1], marks[3 * i + 2])
+            XCTAssertTrue(end > previousEnd && Int(end) <= text.count)
+            XCTAssertTrue("，。？！、,.?!".contains(String(decoding: text[..<Int(end)], as: UTF8.self).last ?? " "))
+            XCTAssertTrue(last >= previousSample && Int(last) <= pcm.count && (next == -1 || next > last), "\(last) \(next)")
+            (previousEnd, previousSample) = (end, last)
+        }
         let transcript = VoiceTextNormalizer.normalize(String(cString: cStr))
         XCTAssertTrue(transcript.contains("糊涂"), "SenseVoice 端到端转写应包含「糊涂」，实际：\(transcript)")
         XCTAssertTrue(transcript.contains("公司开会"), "SenseVoice 端到端转写应包含「公司开会」，实际：\(transcript)")

@@ -9,7 +9,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 
 /// 必须与 `ime_llm_shim.h` 中的 `IME_LLM_ABI_VERSION` 一致
-const SHIM_ABI_VERSION: i32 = 3;
+const SHIM_ABI_VERSION: i32 = 4;
 
 const FLAG_VERBOSE: u32 = 1;
 const FLAG_NO_MMAP: u32 = 2;
@@ -81,6 +81,8 @@ mod sys {
             -> i32;
         fn ime_llm_generate(
             h: *mut RawHandle,
+            fixed_prefix: *const c_char,
+            fixed_prefix_len: i32,
             prompt: *const c_char,
             prompt_len: i32,
             n_ctx: i32,
@@ -219,6 +221,8 @@ mod sys {
         pub(super) unsafe fn generate(
             &self,
             h: *mut RawHandle,
+            fixed_prefix: *const c_char,
+            fixed_prefix_len: i32,
             prompt: *const c_char,
             prompt_len: i32,
             n_ctx: i32,
@@ -233,8 +237,8 @@ mod sys {
         ) -> i32 {
             unsafe {
                 ime_llm_generate(
-                    h, prompt, prompt_len, n_ctx, max_tokens, stop_str, lora_path, lora_scale, out_utf8, out_cap, err,
-                    err_cap,
+                    h, fixed_prefix, fixed_prefix_len, prompt, prompt_len, n_ctx, max_tokens, stop_str, lora_path,
+                    lora_scale, out_utf8, out_cap, err, err_cap,
                 )
             }
         }
@@ -291,6 +295,8 @@ mod sys {
         logprobs_fn: unsafe extern "C" fn(*mut RawHandle, i32, *const i32, i32, *mut f64) -> i32,
         generate_fn: unsafe extern "C" fn(
             *mut RawHandle,
+            *const c_char,
+            i32,
             *const c_char,
             i32,
             i32,
@@ -493,6 +499,8 @@ mod sys {
         pub(super) unsafe fn generate(
             &self,
             h: *mut RawHandle,
+            fixed_prefix: *const c_char,
+            fixed_prefix_len: i32,
             prompt: *const c_char,
             prompt_len: i32,
             n_ctx: i32,
@@ -507,8 +515,8 @@ mod sys {
         ) -> i32 {
             unsafe {
                 (self.generate_fn)(
-                    h, prompt, prompt_len, n_ctx, max_tokens, stop_str, lora_path, lora_scale, out_utf8, out_cap, err,
-                    err_cap,
+                    h, fixed_prefix, fixed_prefix_len, prompt, prompt_len, n_ctx, max_tokens, stop_str, lora_path,
+                    lora_scale, out_utf8, out_cap, err, err_cap,
                 )
             }
         }
@@ -792,7 +800,9 @@ impl LmBackend for LlamaBackend {
     }
 
     fn generate(&mut self, prompt: &str, options: &GenerateOptions) -> Result<String, LlmError> {
-        if prompt.is_empty() || prompt.len() > i32::MAX as usize / 2 {
+        let fixed_prefix = options.fixed_prefix.as_deref().unwrap_or("");
+        let total_len = fixed_prefix.len() + prompt.len();
+        if total_len == 0 || total_len > i32::MAX as usize / 2 {
             return Err(LlmError::Backend("生成提示词为空或过长".to_string()));
         }
         let max_tokens = options.max_tokens.clamp(1, 1024) as i32;
@@ -832,6 +842,8 @@ impl LmBackend for LlamaBackend {
         let r = unsafe {
             self.shim.generate(
                 self.handle.as_ptr(),
+                fixed_prefix.as_ptr() as *const c_char,
+                fixed_prefix.len() as i32,
                 prompt.as_ptr() as *const c_char,
                 prompt.len() as i32,
                 n_ctx,
@@ -862,7 +874,7 @@ impl LmBackend for LlamaBackend {
         match r {
             GEN_ERR_ABORTED => Err(LlmError::Cancelled),
             GEN_ERR_OVERFLOW => Err(LlmError::ContextOverflow {
-                needed: prompt.len(),
+                needed: total_len,
                 capacity: if n_ctx <= 0 { 768 } else { n_ctx as usize },
             }),
             GEN_ERR_LORA => Err(LlmError::Backend(format!("LoRA 适配器加载失败: {}", detail("未知错误")))),
@@ -1005,8 +1017,7 @@ mod tests {
             context_size: 512,
             max_tokens: 48,
             stop: Some("<|im_end|>".to_string()),
-            lora_path: None,
-            lora_scale: 1.0,
+            ..GenerateOptions::default()
         };
         let out = scorer.generate(prompt, &opts).expect("本地文本生成");
         assert!(!out.trim().is_empty(), "生成结果不应为空");
@@ -1014,9 +1025,24 @@ mod tests {
         // 不存在的 LoRA 路径应返回错误且不污染模型状态
         let bad_lora_opts = GenerateOptions {
             lora_path: Some("/nonexistent/voice-polish-lora.gguf".into()),
-            ..opts
+            ..opts.clone()
         };
         assert!(scorer.generate(prompt, &bad_lora_opts).is_err());
+
+        // 固定开头留着复用：第一次（现算）、第二次（复用）、只准备过再用、被打分打断后重算，结果都一样
+        let (head, tail) = prompt.split_at(prompt.find("原文：").unwrap());
+        let kept = GenerateOptions { fixed_prefix: Some(head.to_string()), ..opts.clone() };
+        let first = scorer.generate(tail, &kept).expect("固定开头现算");
+        assert!(!first.trim().is_empty());
+        assert_eq!(scorer.generate(tail, &kept).expect("复用固定开头"), first);
+        scorer.release_context();
+        assert_eq!(scorer.generate("", &kept).expect("只准备固定开头"), "");
+        assert_eq!(scorer.generate(tail, &kept).expect("准备好之后再生成"), first);
+        scorer.score("我对天发誓这是我的", &cands).expect("留着生成会话时打分");
+        assert_eq!(scorer.generate(tail, &kept).expect("打分之后重建"), first);
+        let other = GenerateOptions { fixed_prefix: Some(head.replace("整理", "校对")), ..opts.clone() };
+        assert!(!scorer.generate(tail, &other).expect("换了固定开头").trim().is_empty());
+        assert_eq!(scorer.generate(tail, &kept).expect("换回来"), first);
 
         // 生成结束后再次打分，上下文自动按需重建，排序不变
         let scores_after = scorer.score("我对天发誓这是我的", &cands).expect("生成后恢复打分");

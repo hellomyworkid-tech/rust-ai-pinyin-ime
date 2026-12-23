@@ -339,7 +339,10 @@ impl LmBackend for FakeBackend {
             return Err(LlmError::Cancelled);
         }
         if prompt.is_empty() {
-            return Err(LlmError::Backend("prompt 为空".to_string()));
+            return match options.fixed_prefix {
+                Some(ref prefix) if !prefix.is_empty() => Ok(String::new()),
+                _ => Err(LlmError::Backend("prompt 为空".to_string())),
+            };
         }
         if let Some(ref lora) = options.lora_path {
             if !lora.is_file() {

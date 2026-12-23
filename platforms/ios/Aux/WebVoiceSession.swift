@@ -322,9 +322,9 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
                     created = try await OnDeviceTranscriber.prepare(
                         localeIdentifier: localeIdentifier,
                         contextualStrings: contextualStrings
-                    ) { [weak self] text in
+                    ) { [weak self] settled, pending in
                         guard let self, self.generation == gen, self.isActive else { return }
-                        self.delegate?.voiceSessionDidUpdateTranscript(text)
+                        self.delegate?.voiceSessionDidUpdateTranscript(settled: settled, pending: pending)
                     }
                 case .senseVoice:
                     guard let path = modelPath, !path.isEmpty else {
@@ -332,9 +332,9 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
                     }
                     created = try await SenseVoiceTranscriber.prepare(
                         modelPath: path
-                    ) { [weak self] text in
+                    ) { [weak self] settled, pending in
                         guard let self, self.generation == gen, self.isActive else { return }
-                        self.delegate?.voiceSessionDidUpdateTranscript(text)
+                        self.delegate?.voiceSessionDidUpdateTranscript(settled: settled, pending: pending)
                     }
                 }
 

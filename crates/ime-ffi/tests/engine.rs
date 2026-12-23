@@ -2474,7 +2474,7 @@ fn desktop_keys_and_set_english_c_abi() {
 #[test]
 fn t9_mode_decoding_syllable_lock_and_idle_predictions() {
     let engine = engine();
-    assert_eq!(ime_ffi_abi_version(), 6);
+    assert_eq!(ime_ffi_abi_version(), IME_FFI_ABI_VERSION);
 
     // 1) 全键盘模式下数字键原样 pass，不影响原有行为
     assert_eq!(json(&engine.key(IME_KEY_CHAR, '6' as u32))["action"], "pass");

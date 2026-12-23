@@ -35,7 +35,8 @@ extern "C" {
 //    以及可选配置字段 touch_syllable_editing / ghost_text
 // 5：新增 ime_local_llm_generate、ime_local_llm_cancel_generate（端侧本地模型文本生成与可选 LoRA 挂载）
 // 6：新增九宫格（T9）输入模式（t9_mode 配置项、t9_syllables 视图字段、ime_engine_select_t9_syllable）与空闲上下文联想 ime_engine_predict_next
-#define IME_FFI_ABI_VERSION 6
+// 7：ime_local_llm_generate 新增 fixed_prefix（每次都一样的提示词开头，算好后留着复用）
+#define IME_FFI_ABI_VERSION 7
 
 typedef struct ime_engine ime_engine;
 
@@ -242,9 +243,13 @@ void ime_trim_local_model_context(void);
 bool ime_is_local_model_cached(const char *model_path);
 
 // 用本地 GGUF 模型执行单序列贪心文本生成（可选临时挂载 LoRA GGUF 适配器），供语音整理等端侧任务使用。
+// - 完整提示词是 fixed_prefix 接 prompt。fixed_prefix 是每次都一样的开头（系统提示词，应在控制符或换行处断开），可为 NULL：
+//   · 给了它：模型、生成上下文、LoRA 和这段算好的开头都留到下次调用接着用（iPhone 16 Pro Max 上每次省 0.7 秒）；
+//     此时 prompt 可以是空串，表示只做准备，返回空串。用完后调用 ime_trim_local_model_context 和
+//     ime_release_memory_caches 放掉；期间如有候选打分，生成上下文会自动释放，下次生成时重建；
+//   · 不给：结束后立即释放生成上下文与 LoRA 并归还空闲堆页，临时加载的模型也一并释放。
 // - 若进程共享缓存 SHARED_LLM 已驻留同一份 model_path，直接复用已 mmap 的模型权重不重复加载；
-//   生成期间先释放原打分上下文以压低峰值内存，结束后立即释放生成上下文与 LoRA 并归还空闲堆页。
-// - 若未命中 SHARED_LLM，则以最小单序列参数临时加载模型并在本次生成结束后立即释放。
+//   生成期间先释放原打分上下文以压低峰值内存。未命中时以最小单序列参数加载。
 // - lora_path / stop_str 均可为 NULL（不挂载 LoRA / 仅遇 EOG 停止）；lora_scale <= 0 默认 1.0；
 //   n_ctx <= 0 默认 768；max_tokens <= 0 默认 160。
 // - 成功返回生成的 UTF-8 字符串（用 ime_string_free 释放）；失败或取消返回 NULL，*error_out（可为 NULL）写入原因。
@@ -253,6 +258,7 @@ char *ime_local_llm_generate(
     const char *model_path,
     const char *lora_path,
     float lora_scale,
+    const char *fixed_prefix,
     const char *prompt,
     int32_t n_ctx,
     int32_t max_tokens,

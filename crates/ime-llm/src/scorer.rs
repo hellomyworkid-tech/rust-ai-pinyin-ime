@@ -170,8 +170,8 @@ impl LlmScorer {
     }
 
     /// 用当前模型执行单序列贪心文本生成（可选临时挂载 LoRA 适配器）。
-    /// 生成期间与 `score` 互斥并响应 [`Self::cancel`]；结束后立即释放生成上下文与 LoRA，
-    /// 打分 KV 缓存自动失效并在下次打分时按需重建。
+    /// 生成期间与 `score` 互斥并响应 [`Self::cancel`]；结束后立即释放生成上下文与 LoRA
+    /// （给了 [`GenerateOptions::fixed_prefix`] 时留到下次生成），打分 KV 缓存自动失效并在下次打分时按需重建。
     pub fn generate(&self, prompt: &str, options: &GenerateOptions) -> Result<String, LlmError> {
         let ticket = self.cancel.ticket();
         let mut engine = self.lock();
@@ -370,6 +370,11 @@ mod tests {
         let after = scorer.score("他在婚礼上许下了", &cands).unwrap();
         assert_eq!(after, before);
         assert_eq!(scorer.last_stats().reused_tokens, 0);
+
+        // 提示词为空：给了固定开头表示只做准备，没给就是用错了
+        let prepare = GenerateOptions { fixed_prefix: Some("系统提示".to_string()), ..GenerateOptions::default() };
+        assert_eq!(scorer.generate("", &prepare).unwrap(), "");
+        assert!(scorer.generate("", &GenerateOptions::default()).is_err());
 
         // 指向不存在的 LoRA 路径应返回明确错误
         let bad_lora = GenerateOptions {

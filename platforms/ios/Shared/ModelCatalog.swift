@@ -14,6 +14,8 @@ struct LocalModel: Identifiable, Equatable {
     let note: String
     /// 文件的 SHA-256（十六进制小写）。下载完先核对它再交给键盘；nil 表示不核对
     var sha256: String? = nil
+    /// 从没加载到整理完一段语音，一共要用的内存（MiB）。Qwen3 的推理环境每个 token 占 112 KiB，Qwen2.5 只占 12 KiB
+    var voicePolishMiB: Int = 76
     /// 可选的语音整理 LoRA 适配器文件名（GGUF；存在时仅在语音整理期间临时挂载，不影响打分）
     var voicePolishLoraFileName: String? = nil
 
@@ -66,6 +68,7 @@ enum ModelCatalog {
             note: "推荐。键盘内存占用最小",
             // Hugging Face 公布的文件哈希（x-linked-etag），与本机下载的文件一致（2026-11-11 核对）
             sha256: "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db",
+            voicePolishMiB: 36,
             voicePolishLoraFileName: "qwen2.5-0.5b-voice-polish-lora.gguf"
         ),
         LocalModel(
@@ -76,7 +79,8 @@ enum ModelCatalog {
             bytes: 396_705_472,
             residentMiB: 93,
             note: "文件更小，部分口语新句略强；语音整理无专用优化，键盘内存多约 25 MB",
-            sha256: "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a"
+            sha256: "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
+            voicePolishMiB: 76
         ),
     ]
 

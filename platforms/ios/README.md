@@ -131,14 +131,24 @@ App/
 
 **离线语音识别双引擎**：键盘内语音输入支持两种本地离线引擎，可在主 App「输入设置 › 语音识别方式」自由切换：
 - **Apple 系统离线语音（默认）**：优先使用 iOS 26 新一代端到端模型 `SpeechTranscriber`（仅在不支持或未安装时回退 `DictationTranscriber`），关闭 WebRTC 通话级降噪以避免削弱近场字头；免下载、几乎不占键盘内存、边说边出字。
-- **本地离线语音模型（SenseVoice-Small Q4_K，按需下载约 182 MB）**：精简版 `SenseVoice.cpp`（MIT）核心位于 `Aux/SenseVoice/`，直接复用 `AIPinyinAux` 内已链接的 `ImeLlama.xcframework`（`ggml`），通过只读 `mmap` 加载权重（洁净文件页不计 `phys_footprint`），去掉 Silero VAD 与冗余 softmax 张量。说话时经由 `VoiceAudioChunker` 以 ≤ 5.5 秒的窗口预览出字，遇到停顿再对整句（≤ 20 秒）重解一次，识别结束后立即释放计算图缓冲，与本地 LLM 选词/整理互斥驻留。iPhone 16 Pro Max 真键盘连续口述 3 分钟，键盘内存峰值 72 MB，离 177 MB 上限至少还有 105 MB。
+- **本地离线语音模型（SenseVoice-Small Q4_K，按需下载约 182 MB）**：精简版 `SenseVoice.cpp`（MIT）核心位于 `Aux/SenseVoice/`，直接复用 `AIPinyinAux` 内已链接的 `ImeLlama.xcframework`（`ggml`），通过只读 `mmap` 加载权重（洁净文件页不计 `phys_footprint`），去掉 Silero VAD 与冗余 softmax 张量。说话时经由 `VoiceAudioChunker` 以 ≤ 5.5 秒的窗口预览出字；没定稿的话攒到 8 秒就整段重解一次（最长 20 秒），把已经听到下文的句子定下来，最后没说完的留着和后面的话一起重解，所以说多长，收尾都只剩最后一两句。识别结束后立即释放计算图缓冲。边说边整理要用本地模型：点麦克风时剩余内存有 110 MB 就让两个模型一起驻留，不够或没开语音整理时，先让本地模型让出内存。
 
 **离线语音整理 LoRA 适配器**：面向 `Qwen2.5-0.5B-Instruct` 微调的中文语音整理 LoRA 适配器
 `Resources/qwen2.5-0.5b-voice-polish-lora.gguf`（Apache-2.0，`r=8` `Q8_0`，`6.66 MiB`）直接打进键盘扩展资源包，
 用户在宿主 App 下载好 Qwen2.5 选词底座后自动启用，无需二次下载。推理链为「`VoiceRulePolisher` 预清洗 →
-在语音整理生成期间临时挂载 LoRA（`llama_adapter_lora_init`）并在生成结束后立即释放、绝不污染选词打分 →
-`VoicePolishGuard` + `VoicePolishEditGuard`（仅放行同音/模糊音等长替换及合规删除，拒收后回退 `VoiceRulePolisher`）」。
-超过 160 字的口述模型在 3 秒时限内写不完，不等模型，直接用 `VoiceRulePolisher`。
+本地模型 + LoRA 整理 → `VoicePolishGuard` + `VoicePolishEditGuard`（仅放行同音/模糊音等长替换及合规删除，拒收后回退 `VoiceRulePolisher`）」。
+整理用单独的推理环境，LoRA（`llama_adapter_lora_init`）只挂在它上面，不影响选词打分；固定提示词算过一次就留着，口述结束时全部释放。
+
+**边说边整理**：`VoicePolishUnits` 把识别文字切成 12–40 字的小段，在句末或逗号处断开；中间隔着「不对」「错了」的两句放在同一段里，模型才看得到完整的改口。
+说话时，识别器定稿一段，就在后台低优先级整理一段；说完只剩最后两三段要等，从点「说完」算起最多等 3 秒，来不及的段用 `VoiceRulePolisher`。
+每段单独过两道护栏，不通过的只有那一段用规则结果；接成全文以后，上屏前再过一次 `VoicePolishGuard`。
+iPhone 16 Pro Max 真键盘上放 170 秒录音（约 680 字），全文都由模型整理：
+
+| 识别方式 | 说完到上屏 | 键盘内存峰值 | 离 177 MB 上限至少还有 |
+|---|---|---|---|
+| Apple 系统离线语音 | 1.4 秒 | 87 MB | 90 MB |
+| SenseVoice | 0.8 秒 | 105 MB | 72 MB |
+
 `project.yml` 的 Release 构建后检查会强制核验 `AIPinyinKeyboard.appex` 内必须包含非空 LoRA 文件；
 可复现训练、评测与发布门槛（15/15 PASS，详见 `tools/voice_polish/release/manifest.json`）见 `tools/voice_polish/README.md`。
 注意：`VoicePolishEditGuard` 是在第 1 次查看 120 条留出测试集结果后为从机制上阻断跨音篡改与误删而加入的确定性规格护栏（未针对测试集做二次训练）。

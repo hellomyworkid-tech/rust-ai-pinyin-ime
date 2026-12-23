@@ -38,7 +38,10 @@ final class VoiceInputControllerTests: XCTestCase {
         var nextRefreshAvailability: Bool?
         var prewarmCount = 0
         var refreshCount = 0
+        var endCount = 0
+        var aheads: [(text: String, settledCount: Int)] = []
         var calls: [String] = []
+        var waitStarts: [ContinuousClock.Instant] = []
         var handler: ((String) async -> String?)?
 
         init(available: Bool? = true) {
@@ -58,12 +61,21 @@ final class VoiceInputControllerTests: XCTestCase {
             return knownAvailability ?? false
         }
 
-        func polish(_ text: String) async -> String? {
+        func polishAhead(_ text: String, settledCount: Int) {
+            aheads.append((text, settledCount))
+        }
+
+        func polish(_ text: String, since start: ContinuousClock.Instant) async -> String? {
             calls.append(text)
+            waitStarts.append(start)
             if let handler {
                 return await handler(text)
             }
             return nil
+        }
+
+        func endDictation() {
+            endCount += 1
         }
     }
 
@@ -110,7 +122,7 @@ final class VoiceInputControllerTests: XCTestCase {
         controller.voiceSessionDidBeginListening()
         XCTAssertEqual(controller.phase, .listening)
 
-        controller.voiceSessionDidUpdateTranscript("你好 ，")
+        controller.voiceSessionDidUpdateTranscript(settled: "", pending: "你好 ，")
         XCTAssertEqual(controller.transcript, "你好，")
 
         controller.finish()
@@ -167,8 +179,9 @@ final class VoiceInputControllerTests: XCTestCase {
         }
 
         controller.begin(hasFullAccess: true)
-        XCTAssertEqual(polisher.prewarmCount, 1)
+        XCTAssertEqual(polisher.prewarmCount, 0, "先让收音和识别启动")
         controller.voiceSessionDidBeginListening()
+        XCTAssertEqual(polisher.prewarmCount, 1)
         controller.finish()
         controller.voiceSessionDidFinish(transcript: "嗯那个我明天，不对，后天下午三点到")
 
@@ -199,7 +212,6 @@ final class VoiceInputControllerTests: XCTestCase {
         }
 
         controller.begin(hasFullAccess: true)
-        XCTAssertEqual(polisher.prewarmCount, 1)
         controller.voiceSessionDidBeginListening()
         controller.finish()
         controller.voiceSessionDidFinish(transcript: "明天天气怎么样")
@@ -234,7 +246,6 @@ final class VoiceInputControllerTests: XCTestCase {
         }
 
         controller.begin(hasFullAccess: true)
-        XCTAssertEqual(polisher.prewarmCount, 1)
         controller.voiceSessionDidBeginListening()
         controller.finish()
         controller.voiceSessionDidFinish(transcript: "嗯那个我明天，不对，后天下午三点到")
@@ -284,8 +295,8 @@ final class VoiceInputControllerTests: XCTestCase {
         )
         c2.onCommit = { text, _ in committed2.append(text) }
         c2.begin(hasFullAccess: true)
-        XCTAssertEqual(polisherDisabled.prewarmCount, 0)
         c2.voiceSessionDidBeginListening()
+        XCTAssertEqual(polisherDisabled.prewarmCount, 0)
         c2.finish()
         c2.voiceSessionDidFinish(transcript: "嗯那个明天下午三点开会")
         XCTAssertEqual(committed2, ["嗯那个明天下午三点开会"])
@@ -384,7 +395,6 @@ final class VoiceInputControllerTests: XCTestCase {
         for _ in 0..<5 { await Task.yield() }
         XCTAssertEqual(polisher.refreshCount, 1, "previously false availability must be re-probed on next begin()")
         XCTAssertEqual(polisher.knownAvailability, true)
-        XCTAssertEqual(polisher.prewarmCount, 1, "recovered polisher should prewarm once available")
 
         controller.voiceSessionDidBeginListening()
         controller.finish()
@@ -429,7 +439,7 @@ final class VoiceInputControllerTests: XCTestCase {
         XCTAssertEqual(fake.cancelCount, 1)
         XCTAssertEqual(controller.phase, .idle)
 
-        controller.voiceSessionDidUpdateTranscript("不应该出现")
+        controller.voiceSessionDidUpdateTranscript(settled: "", pending: "不应该出现")
         controller.voiceSessionDidFinish(transcript: "不应该提交")
 
         XCTAssertEqual(controller.transcript, "")
@@ -569,7 +579,7 @@ final class VoiceInputControllerTests: XCTestCase {
         XCTAssertTrue(VoiceInputController.VoiceFailure.senseVoiceModelNotInstalled.showsOpenAppLink)
     }
 
-    func testSenseVoiceModeAlwaysEvictsHeavyModelsAndPassesModelPath() {
+    func testSenseVoiceModeEvictsHeavyModelsWhenMemoryIsShortAndPassesModelPath() {
         let fake = FakeVoiceSession()
         var evictCount = 0
         var available = 70 * 1024 * 1024
@@ -586,12 +596,31 @@ final class VoiceInputControllerTests: XCTestCase {
 
         controller.begin(hasFullAccess: true)
 
-        XCTAssertEqual(evictCount, 1, "SenseVoice 模式应主动让本地 LLM 释放内存避免叠加超限")
+        XCTAssertEqual(evictCount, 1, "内存不够两个模型一起用时，应让本地 LLM 释放内存避免叠加超限")
         XCTAssertEqual(controller.activeASRMode, .senseVoice)
         XCTAssertEqual(controller.phase, .preparing)
         XCTAssertEqual(fake.starts.count, 1)
         XCTAssertEqual(fake.starts.first?.engineMode, VoiceEngineKind.senseVoice.rawValue)
         XCTAssertEqual(fake.starts.first?.modelPath, "/tmp/sense-voice-small-q4_k.gguf")
+    }
+
+    /// 边说边整理要用本地模型：内存够就和 SenseVoice 一起留着；0 表示没有上限（模拟器）
+    func testSenseVoiceModeKeepsThePolishModelWhenMemoryAllows() {
+        for (availableMiB, polish, evicts) in [(110, true, 0), (0, true, 0), (90, true, 1), (110, false, 1)] {
+            var evictCount = 0
+            let controller = VoiceInputController(
+                makeSession: { _ in FakeVoiceSession() },
+                availableMemory: { availableMiB * 1024 * 1024 },
+                evictHeavyModels: { evictCount += 1 },
+                polisher: FakePolisher(available: true),
+                polishEnabled: { polish },
+                asrMode: { .senseVoice },
+                senseVoiceModelPath: { "/tmp/sense-voice-small-q4_k.gguf" }
+            )
+            controller.begin(hasFullAccess: true)
+            XCTAssertEqual(evictCount, evicts, "剩 \(availableMiB) MiB，整理\(polish ? "开" : "关")")
+            XCTAssertEqual(controller.phase, .preparing)
+        }
     }
 
     func testSenseVoiceModeRejectsInsufficientMemoryAfterEvict() {
@@ -640,7 +669,7 @@ final class VoiceInputControllerTests: XCTestCase {
         XCTAssertEqual(fake.pauseCalls, [true])
         controller.voiceSessionDidUpdateLevel(0.8)
         XCTAssertEqual(levels, [0.25], "暂停期间不应继续推进声纹波形")
-        controller.voiceSessionDidUpdateTranscript("先说前半句")
+        controller.voiceSessionDidUpdateTranscript(settled: "先说", pending: "前半句")
         XCTAssertEqual(controller.transcript, "先说前半句")
 
         // 恢复继续录音
@@ -660,6 +689,117 @@ final class VoiceInputControllerTests: XCTestCase {
         XCTAssertEqual(committed, ["先说前半句，再补后半句。"])
         XCTAssertEqual(controller.phase, .idle)
         XCTAssertEqual(controller.elapsedSeconds, 0)
+    }
+
+    // MARK: - 边说边整理
+
+    private func dictating(_ polisher: FakePolisher, polishEnabled: Bool = true) -> VoiceInputController {
+        let controller = VoiceInputController(
+            makeSession: { _ in FakeVoiceSession() },
+            availableMemory: { 128 * 1024 * 1024 },
+            evictHeavyModels: {},
+            correct: { $0.replacingOccurrences(of: "王芳", with: "王方") },
+            polisher: polisher,
+            polishEnabled: { polishEnabled }
+        )
+        controller.begin(hasFullAccess: true)
+        controller.voiceSessionDidBeginListening()
+        return controller
+    }
+
+    /// 后台整理的要和说完时整理的是同一份文字（规范化、按个人词库纠错之后），不然整理好的句子接不上
+    func testSettledTextIsPolishedAheadWhileSpeaking() async {
+        let polisher = FakePolisher(available: true)
+        let controller = dictating(polisher)
+        controller.voiceSessionDidUpdateTranscript(settled: "", pending: "我约了")
+        controller.voiceSessionDidUpdateTranscript(settled: "我约了王芳 下午见。", pending: "")
+        controller.voiceSessionDidUpdateTranscript(settled: "我约了王芳 下午见。", pending: "不过时间")
+        XCTAssertEqual(controller.transcript, "我约了王芳下午见。不过时间", "字要马上显示")
+        XCTAssertTrue(polisher.aheads.isEmpty)
+
+        try? await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(polisher.aheads.map(\.text), ["我约了王方下午见。不过时间"], "一口气来的几次更新只处理一次")
+        XCTAssertEqual(polisher.aheads.map(\.settledCount), ["我约了王方下午见。".count])
+
+        controller.voiceSessionDidUpdateTranscript(settled: "我约了王芳 下午见。", pending: "不过时间还没定")
+        try? await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(polisher.aheads.count, 2)
+    }
+
+    func testNothingIsPolishedAheadOnceFinishedOrWhenDisabled() async {
+        let polisher = FakePolisher(available: true)
+        polisher.handler = { text in
+            try? await Task.sleep(for: .milliseconds(600))
+            return text
+        }
+        let finished = dictating(polisher)
+        finished.voiceSessionDidUpdateTranscript(settled: "我约了小王下午见。", pending: "不过时间")
+        finished.finish()
+        finished.voiceSessionDidFinish(transcript: "我约了小王下午见。不过时间还没定。")
+        let disabled = dictating(polisher, polishEnabled: false)
+        disabled.voiceSessionDidUpdateTranscript(settled: "我约了小王下午见。", pending: "不过时间")
+
+        try? await Task.sleep(for: .milliseconds(500))
+        XCTAssertEqual(finished.phase, .polishing)
+        XCTAssertTrue(polisher.aheads.isEmpty)
+    }
+
+    /// 识别收尾花掉的时间也是在让人等，要算进去
+    func testWaitCountsFromTheFinishTap() async {
+        let polisher = FakePolisher(available: true)
+        let tapped = dictating(polisher)
+        tapped.finish()
+        let afterTap = ContinuousClock.now
+        try? await Task.sleep(for: .milliseconds(50))
+        tapped.voiceSessionDidFinish(transcript: "我约了小王下午见。")
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertLessThanOrEqual(try XCTUnwrap(polisher.waitStarts.first), afterTap)
+
+        // 说到时间上限自己结束的，没有人点，从识别结束算起
+        let timedOut = dictating(polisher)
+        let beforeEnd = ContinuousClock.now
+        timedOut.voiceSessionDidFinish(transcript: "我约了小王下午见。")
+        try? await Task.sleep(for: .milliseconds(50))
+        XCTAssertEqual(polisher.waitStarts.count, 2)
+        XCTAssertGreaterThanOrEqual(try XCTUnwrap(polisher.waitStarts.last), beforeEnd)
+    }
+
+    /// 整理用的模型占着内存：不管怎么结束，都要通知整理器放掉，而且只通知一次
+    func testEveryWayOfEndingReleasesThePolisher() async {
+        let text = "嗯那个我明天下午三点到公司。"
+        let endings: [(name: String, end: @MainActor (VoiceInputController) async -> Void)] = [
+            ("整理完上屏", { c in
+                c.finish()
+                c.voiceSessionDidFinish(transcript: text)
+                for _ in 0..<200 where c.phase != .idle { try? await Task.sleep(for: .milliseconds(5)) }
+            }),
+            ("直接上屏", { c in
+                c.finish()
+                c.voiceSessionDidFinish(transcript: text)
+                c.finish()
+            }),
+            ("太短不用整理", { c in
+                c.finish()
+                c.voiceSessionDidFinish(transcript: "好的")
+            }),
+            ("没有听清", { c in
+                c.finish()
+                c.voiceSessionDidFinish(transcript: "", status: VoiceFinishStatus.noSpeechDetected.rawValue)
+            }),
+            ("识别出错", { c in c.voiceSessionDidFail(code: VoiceErrorCode.recognitionFailed.rawValue, message: "") }),
+            ("取消", { c in c.cancel() }),
+            ("收起键盘", { c in c.releaseSession() }),
+        ]
+        for (name, end) in endings {
+            let polisher = FakePolisher(available: true)
+            polisher.handler = { $0 }
+            let controller = dictating(polisher)
+            XCTAssertEqual(polisher.endCount, 0, name)
+            await end(controller)
+            XCTAssertEqual(polisher.endCount, 1, name)
+            controller.cancel()
+            XCTAssertEqual(polisher.endCount, 1, name)
+        }
     }
 
     /// 三分钟口述有七八百字，也要整理，并且能还原

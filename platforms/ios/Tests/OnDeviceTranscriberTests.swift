@@ -47,7 +47,7 @@ final class OnDeviceTranscriberTests: XCTestCase {
             return try await OnDeviceTranscriber.prepare(
                 localeIdentifier: "zh_CN",
                 contextualStrings: contextualStrings,
-                onTranscript: { _ in }
+                onTranscript: { _, _ in }
             )
         } catch OnDeviceTranscriber.Failure.unsupported {
             throw XCTSkip("当前运行环境不支持离线普通话语音识别")

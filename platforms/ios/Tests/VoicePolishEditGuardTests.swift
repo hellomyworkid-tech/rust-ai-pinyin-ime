@@ -159,6 +159,54 @@ final class VoicePolishEditGuardTests: XCTestCase {
         }
     }
 
+    /// 改动有好几种对齐法时，有一种能解释成允许的修改就放行；改口标记要删就删完整
+    func testFindsTheAlignmentThatExplainsACorrection() {
+        let accepted = [
+            ("我今年三十二，不对，三十三岁", "我今年三十三岁"),
+            ("尾号是1234，不对，是1243", "尾号是1243"),
+            ("一共来了57，不对，75个人", "一共来了75个人"),
+            ("这周投诉45个，说错了是54个", "这周投诉54个"),
+            ("就是那个人，那个人", "那个人"),
+            ("然后后天上午去", "后天上午去"),
+        ]
+        for (source, polished) in accepted {
+            XCTAssertTrue(VoicePolishEditGuard.accept(source: source, polished: polished), source)
+        }
+        let rejected = [
+            ("我们周三开会，讲错了，周四开会", "我们了周四开会"),
+            ("我们周三开会，不对不对，周四开会", "我们不对，周四开会"),
+        ]
+        for (source, polished) in rejected {
+            XCTAssertFalse(VoicePolishEditGuard.accept(source: source, polished: polished), source)
+        }
+    }
+
+    /// 改口时从哪里重说，就只能从哪里开始删；再往前删，丢的是没有被改掉的内容
+    func testCorrectionDeletesOnlyFromWhereTheSpeakerRestarted() {
+        let accepted = [
+            ("地址是幸福路二十六号三单元。错了，是二单元，五零一室。", "地址是幸福路二十六号二单元，五零一室。"),
+            ("回来的时间大概是下午四点。不对，是下午五点，路上可能会堵车。", "回来的时间大概是下午五点，路上可能会堵车。"),
+            ("活动从12月10号开始，不对，12月12号开始", "活动从12月12号开始"),
+            ("那个周三开会，不对，周四开会", "周四开会"),
+            ("你把文件发给小王，不对，发给小李", "你把文件发给小李"),
+        ]
+        for (source, polished) in accepted {
+            XCTAssertTrue(VoicePolishEditGuard.accept(source: source, polished: polished), source)
+        }
+        let rejected = [
+            ("地址是幸福路二十六号三单元。错了，是二单元，五零一室。", "地址是幸福路二单元，五零一室。"),
+            ("活动从12月10号开始，不对，12号开始", "活动从12号开始"),
+            ("我们周三开会，不对，周四开会", "周四开会"),
+            ("你把文件发给小王，不对，发给小李", "你发给小李"),
+            // 「我是说错了」里的「说」是「说错了」的一部分，不能先当成「我是说」跳过去
+            ("那天是周二，我是说错了，是周三", "那天是周二，是周三"),
+            ("我是说错了，是周三", "是周三"),
+        ]
+        for (source, polished) in rejected {
+            XCTAssertFalse(VoicePolishEditGuard.accept(source: source, polished: polished), source)
+        }
+    }
+
     func testRejectsDeletingPronounSubjectAndWordParts() {
         for (source, polished) in [
             ("那个就是我说的店", "我说的店"),

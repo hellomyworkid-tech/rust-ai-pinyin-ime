@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -40,6 +41,11 @@ std::string strip_special_tags(const std::string &raw) {
         i += 1;
     }
     return out;
+}
+
+bool is_punctuation(const std::string &token) {
+    static const char *const kMarks[] = {"，", "。", "？", "！", "、", "；", "：", ",", ".", "?", "!", ";", ":"};
+    return std::any_of(std::begin(kMarks), std::end(kMarks), [&](const char *mark) { return token == mark; });
 }
 
 } // namespace
@@ -95,6 +101,21 @@ char *ime_sv_transcribe_pcm16(void *raw_handle,
                               int32_t n_samples,
                               const char *lang,
                               int32_t n_threads) {
+    return ime_sv_transcribe_pcm16_marks(raw_handle, samples, n_samples, lang, n_threads, nullptr, 0, nullptr);
+}
+
+__attribute__((visibility("default")))
+char *ime_sv_transcribe_pcm16_marks(void *raw_handle,
+                                    const int16_t *samples,
+                                    int32_t n_samples,
+                                    const char *lang,
+                                    int32_t n_threads,
+                                    ime_sv_mark *marks,
+                                    int32_t mark_cap,
+                                    int32_t *n_marks) {
+    if (n_marks) {
+        *n_marks = 0;
+    }
     if (!raw_handle || !samples || n_samples < kMinSamplesPerDecode) {
         return nullptr;
     }
@@ -134,6 +155,8 @@ char *ime_sv_transcribe_pcm16(void *raw_handle,
     }
 
     std::string raw_text;
+    int32_t mark_count = 0;
+    int32_t last_sample = 0;
     const auto &ids = handle->ctx->state->ids;
     if (ids.size() > 4) {
         auto token_of = [&](size_t idx) -> const std::string * {
@@ -159,6 +182,16 @@ char *ime_sv_transcribe_pcm16(void *raw_handle,
                 auto it = handle->ctx->vocab.id_to_token.find(id);
                 if (it != handle->ctx->vocab.id_to_token.end()) {
                     raw_text += it->second;
+                    // CTC 一帧出一个字：前 4 帧是语种等标签，之后每帧 60 毫秒，取帧的中点
+                    const int32_t sample = std::min(clamped, static_cast<int32_t>(i - 4) * 960 + 480);
+                    if (!is_punctuation(it->second)) {
+                        for (int32_t k = mark_count - 1; k >= 0 && marks[k].next_sample < 0; --k) {
+                            marks[k].next_sample = sample;
+                        }
+                        last_sample = sample;
+                    } else if (mark_count < mark_cap) {
+                        marks[mark_count++] = {static_cast<int32_t>(strip_special_tags(raw_text).size()), last_sample, -1};
+                    }
                 }
             }
         }
@@ -204,6 +237,9 @@ char *ime_sv_transcribe_pcm16(void *raw_handle,
         return nullptr;
     }
     std::memcpy(result, cleaned.c_str(), cleaned.size() + 1);
+    if (n_marks) {
+        *n_marks = mark_count;
+    }
     return result;
     } catch (...) {
         return nullptr;

@@ -22,7 +22,7 @@ extern "C" {
 #define IME_LLM_API
 #endif
 
-#define IME_LLM_ABI_VERSION 3
+#define IME_LLM_ABI_VERSION 4
 
 // ime_llm_load 的 flags 位
 #define IME_LLM_FLAG_VERBOSE 1u // 输出 llama.cpp 日志到 stderr（默认静默）
@@ -73,7 +73,8 @@ IME_LLM_API ime_llm *ime_llm_load(const char *model_path, int32_t n_ctx, int32_t
 IME_LLM_API int32_t ime_llm_resolve_limits(int32_t n_ctx, int32_t *n_seq_max, int32_t *n_outputs_max);
 IME_LLM_API void ime_llm_free(ime_llm *h);
 
-// 释放推理上下文（KV 缓存、计算缓冲、logits 输出缓冲、批缓冲），保留已加载的模型（mmap 权重与词表）。
+// 释放推理上下文（KV 缓存、计算缓冲、logits 输出缓冲、批缓冲）和 ime_llm_generate 留着的生成会话，
+// 保留已加载的模型（mmap 权重与词表）。
 // 之后 KV 缓存视为空：kv_clear / kv_seq_rm / kv_seq_cp 是无操作，logprobs 返回错误，
 // 下一次 ime_llm_decode 会按 ime_llm_load 时的参数自动重建上下文（也可先调用 ime_llm_restore_context 提前重建）。
 // 已经释放时什么也不做。
@@ -115,9 +116,12 @@ IME_LLM_API int32_t ime_llm_logprobs(ime_llm *h, int32_t batch_index, const int3
 
 // 用已加载的同一个模型执行单序列贪心文本生成（可选挂载 LoRA 适配器）。
 // 为控制 iOS 键盘扩展（177 MiB 上限）峰值内存：进入前先释放原打分上下文，使用独立的轻量单序列上下文
-// （n_seq_max = 1, n_outputs_max = 1, n_batch <= 63）推理，结束后立即释放临时上下文与 LoRA 并归还空闲堆页，
-// 原打分上下文留待下次打分按需重建。
-//   prompt / prompt_len  UTF-8 提示词（parse_special = true，支持 <|im_start|>/<|im_end|> 等控制符）
+// （n_seq_max = 1, n_outputs_max = 1, n_batch <= 63）推理，原打分上下文留待下次打分按需重建。
+// 完整提示词是 fixed_prefix 接 prompt（parse_special = true，支持 <|im_start|>/<|im_end|> 等控制符）：
+//   fixed_prefix         每次都一样的开头（系统提示词），可为 NULL。给了它，生成上下文、LoRA 和这段开头的 KV
+//                        会留到下次调用直接接着用，直到打分、ime_llm_release_context 或 ime_llm_free 时释放；
+//                        不给则结束后立即释放并归还空闲堆页。两段分开分词，应在控制符或换行处断开
+//   prompt               每次不同的部分；为空时只把 fixed_prefix 准备好，返回 0
 //   n_ctx                生成上下文长度（<= 0 默认 768，夹紧到 [256, 2048]）
 //   max_tokens           最多生成 token 数（必须 > 0）
 //   stop_str             可选停止串（NULL 或空串表示仅遇 EOG token 停止）
@@ -126,9 +130,10 @@ IME_LLM_API int32_t ime_llm_logprobs(ime_llm *h, int32_t batch_index, const int3
 //   out_utf8 / out_cap   输出缓冲（总容量含末尾 NUL，必须 >= 1；按 UTF-8 字符边界安全截断）
 //   err / err_cap        可选错误说明缓冲
 // 返回 >= 0 表示写入 out_utf8 的有效字节数（不含 NUL）；负值见 IME_LLM_GEN_ERR_*。
-IME_LLM_API int32_t ime_llm_generate(ime_llm *h, const char *prompt, int32_t prompt_len, int32_t n_ctx,
-                                     int32_t max_tokens, const char *stop_str, const char *lora_path, float lora_scale,
-                                     char *out_utf8, int32_t out_cap, char *err, int32_t err_cap);
+IME_LLM_API int32_t ime_llm_generate(ime_llm *h, const char *fixed_prefix, int32_t fixed_prefix_len, const char *prompt,
+                                     int32_t prompt_len, int32_t n_ctx, int32_t max_tokens, const char *stop_str,
+                                     const char *lora_path, float lora_scale, char *out_utf8, int32_t out_cap,
+                                     char *err, int32_t err_cap);
 
 // 当前进程的 phys_footprint（字节）；非 Apple 平台返回 0。
 IME_LLM_API uint64_t ime_llm_phys_footprint(void);

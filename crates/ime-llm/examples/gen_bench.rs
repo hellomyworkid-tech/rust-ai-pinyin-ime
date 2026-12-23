@@ -18,6 +18,9 @@ use std::time::{Duration, Instant};
 #[derive(Debug, Deserialize)]
 struct PromptRecord {
     id: String,
+    /// 每次都一样的开头（可省略）：给了就和键盘一样留着复用，完整提示词是它接上 `prompt`
+    #[serde(default)]
+    prefix: Option<String>,
     prompt: String,
     #[serde(default = "default_max_tokens")]
     max_tokens: u32,
@@ -151,6 +154,7 @@ fn main() {
             stop: Some("<|im_end|>".to_string()),
             lora_path: lora_path.clone(),
             lora_scale: 1.0,
+            fixed_prefix: first.prefix.clone(),
         };
         let t_w = Instant::now();
         let warm_res = scorer.generate(&first.prompt, &warm_opts);
@@ -190,6 +194,7 @@ fn main() {
             stop: Some("<|im_end|>".to_string()),
             lora_path: lora_path.clone(),
             lora_scale: 1.0,
+            fixed_prefix: rec.prefix.clone(),
         };
         let t0 = Instant::now();
         let res = scorer.generate(&rec.prompt, &gen_opts);

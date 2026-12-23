@@ -21,6 +21,10 @@ pub struct GenerateOptions {
     pub lora_path: Option<PathBuf>,
     /// LoRA 缩放系数（<= 0 时默认 1.0）
     pub lora_scale: f32,
+    /// 提示词里每次都一样的开头（系统提示词），完整提示词是它接上 `prompt`。
+    /// 给了它，生成上下文、LoRA 和算过的开头会留到下次生成接着用，直到打分、`release_context` 或卸载模型；
+    /// `prompt` 为空时只把开头准备好，返回空串。`None` 表示一次性生成，结束后立即释放
+    pub fixed_prefix: Option<String>,
 }
 
 impl Default for GenerateOptions {
@@ -31,6 +35,7 @@ impl Default for GenerateOptions {
             stop: Some("<|im_end|>".to_string()),
             lora_path: None,
             lora_scale: 1.0,
+            fixed_prefix: None,
         }
     }
 }
@@ -164,8 +169,8 @@ pub trait LmBackend: Send {
         Ok(())
     }
 
-    /// 用同一个已加载模型执行单序列贪心文本生成（可选挂载 LoRA）。
-    /// 调用后会释放临时生成上下文并使打分 KV 缓存失效。
+    /// 用同一个已加载模型执行单序列贪心文本生成（可选挂载 LoRA）。调用后打分 KV 缓存失效；
+    /// 生成上下文是否留到下次由 [`GenerateOptions::fixed_prefix`] 决定。
     fn generate(&mut self, _prompt: &str, _options: &GenerateOptions) -> Result<String, LlmError> {
         Err(LlmError::Unsupported)
     }

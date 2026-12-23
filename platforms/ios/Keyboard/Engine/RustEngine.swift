@@ -311,47 +311,26 @@ final class RustEngine: IMEEngine {
         ime_trim_local_model_context()
     }
 
-    /// 用本地 GGUF 模型执行单序列贪心文本生成（可选临时挂载 LoRA 适配器）。
-    /// 必须在后台线程调用；若进程已缓存同一模型权重则直接复用，结束后立刻释放临时生成上下文与 LoRA。
+    /// 用本地 GGUF 模型执行单序列贪心文本生成（可选挂载 LoRA 适配器）。必须在后台线程调用。
+    ///
+    /// 完整提示词是 `fixedPrefix` 接 `prompt`。给了 `fixedPrefix`（每次都一样的开头），模型、生成上下文和算好的开头
+    /// 都留到下次接着用，用完要调用 `trimLocalModelContext()` 和 `releaseMemoryCaches()`；`prompt` 为空时只做准备，返回空串。
+    /// 不给则结束后立刻释放。进程里已经有同一个模型时直接复用。
     nonisolated static func generateWithLocalModel(
         modelURL: URL,
         loraURL: URL? = nil,
         loraScale: Float = 1.0,
+        fixedPrefix: String? = nil,
         prompt: String,
         contextSize: Int32 = 768,
         maxTokens: Int32 = 160,
         stop: String? = "<|im_end|>"
     ) -> String? {
-        guard ime_llm_supported(), !prompt.isEmpty else { return nil }
+        guard ime_llm_supported() else { return nil }
         var errorMessage: UnsafeMutablePointer<CChar>?
-        let raw: UnsafeMutablePointer<CChar>? = modelURL.path.withCString { modelC in
-            prompt.withCString { promptC in
-                let invoke: (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? = { loraC, stopC in
-                    ime_local_llm_generate(
-                        modelC,
-                        loraC,
-                        loraScale,
-                        promptC,
-                        contextSize,
-                        maxTokens,
-                        stopC,
-                        &errorMessage
-                    )
-                }
-                if let loraPath = loraURL?.path, !loraPath.isEmpty {
-                    return loraPath.withCString { loraC in
-                        if let stop, !stop.isEmpty {
-                            return stop.withCString { stopC in invoke(loraC, stopC) }
-                        }
-                        return invoke(loraC, nil)
-                    }
-                } else if let stop, !stop.isEmpty {
-                    return stop.withCString { stopC in invoke(nil, stopC) }
-                } else {
-                    return invoke(nil, nil)
-                }
-            }
-        }
+        let raw = ime_local_llm_generate(
+            modelURL.path, loraURL?.path, loraScale, fixedPrefix, prompt, contextSize, maxTokens, stop, &errorMessage
+        )
         if let errorMessage {
             ime_string_free(errorMessage)
         }

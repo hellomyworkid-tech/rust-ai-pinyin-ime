@@ -141,41 +141,17 @@ final class MacRustEngine {
         modelURL: URL,
         loraURL: URL? = nil,
         loraScale: Float = 1.0,
+        fixedPrefix: String? = nil,
         prompt: String,
         contextSize: Int32 = 768,
         maxTokens: Int32 = 160,
         stop: String? = "<|im_end|>"
     ) -> String? {
-        guard ime_llm_supported(), !prompt.isEmpty else { return nil }
+        guard ime_llm_supported() else { return nil }
         var errorMessage: UnsafeMutablePointer<CChar>?
-        let raw: UnsafeMutablePointer<CChar>? = modelURL.path.withCString { modelC in
-            prompt.withCString { promptC in
-                let invoke: (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? = { loraC, stopC in
-                    ime_local_llm_generate(
-                        modelC,
-                        loraC,
-                        loraScale,
-                        promptC,
-                        contextSize,
-                        maxTokens,
-                        stopC,
-                        &errorMessage
-                    )
-                }
-                if let loraPath = loraURL?.path, !loraPath.isEmpty {
-                    return loraPath.withCString { loraC in
-                        if let stop, !stop.isEmpty {
-                            return stop.withCString { stopC in invoke(loraC, stopC) }
-                        }
-                        return invoke(loraC, nil)
-                    }
-                } else if let stop, !stop.isEmpty {
-                    return stop.withCString { stopC in invoke(nil, stopC) }
-                } else {
-                    return invoke(nil, nil)
-                }
-            }
-        }
+        let raw = ime_local_llm_generate(
+            modelURL.path, loraURL?.path, loraScale, fixedPrefix, prompt, contextSize, maxTokens, stop, &errorMessage
+        )
         if let errorMessage {
             ime_string_free(errorMessage)
         }

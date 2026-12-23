@@ -88,6 +88,14 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         case finalizing
         case polishing
         case failed(VoiceFailure)
+
+        /// 从开始收音到文字上屏（或取消、失败）之前
+        var isDictating: Bool {
+            switch self {
+            case .preparing, .listening, .paused, .finalizing, .polishing: true
+            case .idle, .failed: false
+            }
+        }
     }
 
     private static let logger = Logger(subsystem: "com.zengji.aipinyin", category: "voice")
@@ -98,6 +106,11 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     /// 20 秒整句冷启动峰值增量 +49.7 MiB，释放后常驻回落并稳定在 +20~23.8 MiB（零增长），
     /// 第 2~10 次 20 秒峰值增量仅 +27.6~28.9 MiB；设为 68 MiB 既为冷启动留足 Jetsam 余量，又避免连续多次语音后误报内存不足。
     private static let senseVoiceMinRequiredBytes = 68 * 1024 * 1024
+    /// 剩余内存有这么多，SenseVoice 就能和整理用的 Qwen2.5 一起用，不必先让模型让出来：
+    /// 同一台手机（iOS 27.3.1）上连说 3 分钟、边说边整理，比开始前多用约 50 MiB，整段重解 20 秒录音时最多 66 MiB，这样至少还剩 44 MiB
+    private static let senseVoiceWithModelBytes = 110 * 1024 * 1024
+    /// 识别结果有时一口气来好几次，攒这么久处理一次
+    private static let polishAheadInterval: Duration = .milliseconds(300)
     private static let defaultLocaleIdentifier = "zh_CN"
     private static let defaultMaxDuration: TimeInterval = 180
     private static let minPolishLength = 6
@@ -114,13 +127,27 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     private var session: AuxVoiceSession?
     private var polishGeneration: UInt64 = 0
     private var polishTask: Task<Void, Never>?
+    private var polishAheadTask: Task<Void, Never>?
+    private var latestTranscript = (settled: "", pending: "")
+    /// 点「说完」的时刻。识别自己结束的（说到时间上限）为 nil
+    private var finishRequestedAt: ContinuousClock.Instant?
     private var availabilityRefreshTask: Task<Void, Never>?
     private var elapsedTimer: Timer?
     private var listeningSegmentStart: Date?
     private var accumulatedListeningTime: TimeInterval = 0
     private var pendingPartialNotice: String?
 
-    private(set) var phase: Phase = .idle
+    private(set) var phase: Phase = .idle {
+        didSet {
+            // 说完了就不再边说边整理
+            if !acceptsSessionCallbacks {
+                polishAheadTask?.cancel()
+                polishAheadTask = nil
+            }
+            // 不管怎么结束（上屏、取消、失败），都放掉模型占的内存
+            if oldValue.isDictating, !phase.isDictating { polisher?.endDictation() }
+        }
+    }
     private(set) var transcript = ""
     private(set) var activeASRMode: IMESettings.VoiceASRMode = .apple
     private(set) var elapsedSeconds: Int = 0
@@ -195,8 +222,11 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
                 return
             }
             resolvedModelPath = path
-            // 先让本地选词 LLM 让出内存，确保 SenseVoice 与 Qwen2.5 不会在 177 MiB 键盘进程内同时驻留
-            evictHeavyModels()
+            // 边说边整理要用本地模型，内存够两个一起用就留着，不够就先让它让出来
+            let initialAvailable = availableMemory()
+            if !polishEnabled() || (initialAvailable > 0 && initialAvailable < Self.senseVoiceWithModelBytes) {
+                evictHeavyModels()
+            }
             let afterEvict = availableMemory()
             if afterEvict > 0 && afterEvict < Self.senseVoiceMinRequiredBytes {
                 transcript = ""
@@ -221,20 +251,12 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
 
         if polishEnabled(), let polisher {
             availabilityRefreshTask?.cancel()
-            if polisher.knownAvailability == true {
-                polisher.prewarm()
-                availabilityRefreshTask = Task { _ = await polisher.refreshAvailability() }
-            } else {
-                availabilityRefreshTask = Task { @MainActor [weak self] in
-                    let available = await polisher.refreshAvailability()
-                    guard !Task.isCancelled, self != nil, available else { return }
-                    polisher.prewarm()
-                }
-            }
+            availabilityRefreshTask = Task { _ = await polisher.refreshAvailability() }
         }
 
         resetElapsedClock()
         pendingPartialNotice = nil
+        finishRequestedAt = nil
         transcript = ""
         phase = .preparing
         // 先通知界面展示语音面板并挂载 captureView，再启动隐藏 WKWebView 收音
@@ -269,6 +291,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     func finish() {
         switch phase {
         case .preparing, .listening, .paused:
+            finishRequestedAt = .now
             pauseElapsedClock()
             phase = .finalizing
             onChange?()
@@ -385,12 +408,25 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         phase = .listening
         resumeElapsedClock()
         onChange?()
+        if polishEnabled() { polisher?.prewarm() }
     }
 
-    func voiceSessionDidUpdateTranscript(_ text: String) {
+    func voiceSessionDidUpdateTranscript(settled: String, pending: String) {
         guard acceptsSessionCallbacks else { return }
-        transcript = VoiceTextNormalizer.normalize(text)
+        transcript = VoiceTextNormalizer.normalize(settled + pending)
         onChange?()
+        latestTranscript = (settled, pending)
+        guard polishAheadTask == nil, let polisher, polishEnabled() else { return }
+        polishAheadTask = Task { [weak self] in
+            try? await Task.sleep(for: Self.polishAheadInterval)
+            guard let self, !Task.isCancelled else { return }
+            polishAheadTask = nil
+            let (settled, pending) = latestTranscript
+            // 和说完时整理的是同一份文字（规范化、按个人词库纠错之后），整理好的句子才接得上
+            let text = correct(VoiceTextNormalizer.normalize(settled + pending))
+            let settledText = correct(VoiceTextNormalizer.normalize(settled))
+            polisher.polishAhead(text, settledCount: text.commonPrefix(with: settledText).count)
+        }
     }
 
     func voiceSessionDidUpdateLevel(_ level: Float) {
@@ -441,10 +477,10 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
                 onChange?()
 
                 polishGeneration &+= 1
-                let gen = polishGeneration
+                let gen = polishGeneration, start = finishRequestedAt ?? .now
                 polishTask?.cancel()
                 polishTask = Task { @MainActor [weak self] in
-                    let raw = await polisher.polish(base)
+                    let raw = await polisher.polish(base, since: start)
                     guard let self, self.polishGeneration == gen, self.phase == .polishing else { return }
                     self.polishTask = nil
                     let notice = self.pendingPartialNotice

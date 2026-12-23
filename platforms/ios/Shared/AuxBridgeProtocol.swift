@@ -54,7 +54,8 @@ enum VoiceFinishStatus: Int {
 @objc(AIPinyinAuxVoiceSessionDelegate)
 public protocol AuxVoiceSessionDelegate: AnyObject {
     @MainActor func voiceSessionDidBeginListening()
-    @MainActor func voiceSessionDidUpdateTranscript(_ text: String)
+    /// 目前的全文是 `settled` 接 `pending`：前一段已经定稿，不会再变；后一段还可能改
+    @MainActor func voiceSessionDidUpdateTranscript(settled: String, pending: String)
     @MainActor func voiceSessionDidUpdateLevel(_ level: Float)
     @MainActor func voiceSessionDidFinish(transcript: String, status: Int)
     @MainActor func voiceSessionDidFail(code: Int, message: String)

@@ -18,6 +18,8 @@ struct VoiceAudioChunker {
         case hardCapSplit
         case pauseFlush
         case finish
+        /// 停在识别标出的句末，而且听到了下文，标点不用再按停顿长短去猜
+        case sentenceEnd
 
         var shortCode: String {
             switch self {
@@ -25,6 +27,7 @@ struct VoiceAudioChunker {
             case .hardCapSplit: return "C"
             case .pauseFlush: return "M"
             case .finish: return "F"
+            case .sentenceEnd: return "S"
             }
         }
     }
@@ -447,7 +450,7 @@ struct VoiceAudioChunker {
                 let nextStartsWithEr = startsWithIsolatedEr(piece)
 
                 switch prev.reason {
-                case .pauseFlush, .finish:
+                case .pauseFlush, .finish, .sentenceEnd:
                     break
                 case .pauseSplit:
                     let totalPauseMs = effectivePauseMs(prev: prev, next: seg)
@@ -481,8 +484,8 @@ struct VoiceAudioChunker {
             if !result.isEmpty,
                let last = result.unicodeScalars.last,
                let first = piece.unicodeScalars.first,
-               isASCIIAlnum(last),
-               isASCIIAlnum(first) {
+               isASCIIAlnum(first),
+               isASCIIAlnum(last) || (first.properties.isAlphabetic && ".,?!;:".unicodeScalars.contains(last)) {
                 result.append(" ")
             }
             result.append(piece)
@@ -490,6 +493,60 @@ struct VoiceAudioChunker {
         }
 
         return result
+    }
+
+    /// 识别结果里的一个标点
+    struct Mark: Equatable {
+        /// 到这个标点为止的 UTF-8 字节数
+        let textEnd: Int
+        /// 标点前最后一个字、标点后第一个字在录音里的位置。后面没有字时为 nil
+        let lastSample: Int
+        let nextSample: Int?
+    }
+
+    /// 一句话后面又听到这么久的声音，才算听到了下文：1.2 秒
+    static let heardSamples = sampleRate * 12 / 10
+    /// 攒到这么长还没有句末，就停在逗号：12 秒
+    static let commaCutSamples = sampleRate * 12
+
+    /// 还在接着说的时候，这段识别结果可以定稿到哪里：最后一个已经听到下文的句末。
+    /// 没有下文时，识别总会在末尾补一个句号，不能当真
+    static func settlingCut(in text: String, marks: [Mark], samples: [Int16]) -> (textEnd: Int, sample: Int)? {
+        let utf8 = Array(text.utf8)
+        func lastCut(at ends: [String]) -> (textEnd: Int, sample: Int)? {
+            for mark in marks.reversed() {
+                guard let next = mark.nextSample, samples.count - next >= heardSamples, mark.textEnd < utf8.count else { continue }
+                let head = utf8[..<mark.textEnd]
+                // 英文标点后面要有空格，「3.5」「10:30」里的不算
+                let ended = ends.contains { head.suffix($0.utf8.count).elementsEqual($0.utf8) && ($0.utf8.count > 1 || utf8[mark.textEnd] == 0x20) }
+                if ended { return (mark.textEnd, quietestSample(in: samples, between: mark.lastSample, and: next)) }
+            }
+            return nil
+        }
+        return lastCut(at: ["。", "？", "！", "；", ".", "?", "!"])
+            ?? (samples.count >= commaCutSamples ? lastCut(at: ["，", ","]) : nil)
+    }
+
+    /// 两个字之间最安静的 50 毫秒的中点
+    private static func quietestSample(in samples: [Int16], between start: Int, and end: Int) -> Int {
+        let window = sampleRate / 20
+        guard end - start > window else { return (start + end) / 2 }
+        var energy = samples[start..<(start + window)].reduce(0) { $0 + abs(Int($1)) }
+        var least = energy
+        var quietest = start
+        for i in start..<(end - window) {
+            energy += abs(Int(samples[i + window])) - abs(Int(samples[i]))
+            if energy < least { (least, quietest) = (energy, i + 1) }
+        }
+        return quietest + window / 2
+    }
+
+    /// 把全文分成两截：前 `settledCount` 段不会再变，由它们定下来的文字；后面还可能变的文字。
+    /// 两段之间的标点要看后一段才定，所以定下来的只到两边一样的地方
+    static func joinCommittedSegments(_ segments: [CommittedSegment], settledCount: Int) -> (settled: String, pending: String) {
+        let text = joinCommittedSegments(segments, isFinal: false)
+        let settled = text.commonPrefix(with: joinCommittedSegments(Array(segments.prefix(settledCount)), isFinal: false))
+        return (settled, String(text.dropFirst(settled.count)))
     }
 
     private static func effectivePauseMs(prev: CommittedSegment, next: CommittedSegment) -> Int {

@@ -16,7 +16,8 @@ final class OnDeviceTranscriber {
     private let analyzer: SpeechAnalyzer
     private let targetFormat: AVAudioFormat
     private let continuation: AsyncStream<AnalyzerInput>.Continuation
-    private let onTranscript: @MainActor (String) -> Void
+    /// 已经定稿的文字，和后面还会变的文字
+    private let onTranscript: @MainActor (_ settled: String, _ pending: String) -> Void
 
     private var resultsTask: Task<Void, Never>?
     private var converter: AVAudioConverter?
@@ -31,7 +32,7 @@ final class OnDeviceTranscriber {
         analyzer: SpeechAnalyzer,
         targetFormat: AVAudioFormat,
         continuation: AsyncStream<AnalyzerInput>.Continuation,
-        onTranscript: @escaping @MainActor (String) -> Void
+        onTranscript: @escaping @MainActor (_ settled: String, _ pending: String) -> Void
     ) {
         self.analyzer = analyzer
         self.targetFormat = targetFormat
@@ -157,7 +158,7 @@ final class OnDeviceTranscriber {
     static func prepare(
         localeIdentifier: String,
         contextualStrings: [String] = [],
-        onTranscript: @escaping @MainActor (String) -> Void
+        onTranscript: @escaping @MainActor (_ settled: String, _ pending: String) -> Void
     ) async throws -> OnDeviceTranscriber {
         let candidates = await supportedCandidates(localeIdentifier: localeIdentifier)
         guard !candidates.isEmpty else {
@@ -246,7 +247,7 @@ final class OnDeviceTranscriber {
         } else {
             volatile = text
         }
-        onTranscript(finalized + volatile)
+        onTranscript(finalized, volatile)
     }
 
     func appendPCM16(_ data: Data, sampleRate: Double) {

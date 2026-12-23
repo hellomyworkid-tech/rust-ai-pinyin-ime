@@ -5,7 +5,8 @@ import Foundation
 /// 以及等长的同音/模糊音纠错；严禁新增内容、跨音替换专名/实词或无根据删除实词。
 /// 仅依赖 Foundation，可被键盘扩展、单元测试与离线评测 CLI 直接复用。
 enum VoicePolishEditGuard {
-    private static let repairMarkers: [String] = [
+    /// 改口标记。断句时也用它：前后两句隔着改口标记，就要放在一起整理
+    static let repairMarkers: [String] = [
         "不对", "不是", "错了", "说错", "讲错",
     ]
 
@@ -87,7 +88,16 @@ enum VoicePolishEditGuard {
             return true
         }
 
-        let runs = alignToRuns(src: src, pol: pol)
+        // 同一个结果常有几种对齐法，有一种能全部解释成允许的修改就行：
+        // 「就是那个人，那个人」→「那个人」是删口头禅、删重复两处；
+        // 「投诉45个，说错了是54个」→「投诉54个」是删掉一整段，先配上前面的「5」就拆散了，认不出是改口
+        return [false, true].contains { fewestRuns in
+            isExplained(alignToRuns(src: src, pol: pol, fewestRuns: fewestRuns), src: src, pauseAfter: pauseAfter)
+        }
+    }
+
+    /// 每一段改动都是允许的修改
+    private static func isExplained(_ runs: [EditRun], src: [UnicodeScalar], pauseAfter: [Bool]) -> Bool {
         var equalBefore = 0
         for run in runs {
             defer { if case .equal = run { equalBefore += 1 } else { equalBefore = 0 } }
@@ -347,26 +357,31 @@ enum VoicePolishEditGuard {
         return (out, pauseAfter)
     }
 
-    // MARK: - LCS Alignment
+    // MARK: - Alignment
 
-    private static func alignToRuns(src: [UnicodeScalar], pol: [UnicodeScalar]) -> [EditRun] {
+    /// 保留的字最多的对齐。一样多时：`fewestRuns` 让改动连成的段数最少，否则越靠前的字越先配上
+    private static func alignToRuns(src: [UnicodeScalar], pol: [UnicodeScalar], fewestRuns: Bool) -> [EditRun] {
         let m = src.count
         let n = pol.count
         let cols = n + 1
-        var dp = [Int](repeating: 0, count: (m + 1) * cols)
+        // 从 (i, j) 到结尾的最好得分：保留一个字得 keep 分，每开始一段改动扣 runCost 分。
+        // inEdit 是「上一步就在改动里」，接着改不算新的一段
+        let keep = Int32(m + n + 1)
+        let runCost: Int32 = fewestRuns ? 1 : 0
+        let impossible = Int32.min / 2
+        var afterEqual = [Int32](repeating: 0, count: (m + 1) * cols)
+        var inEdit = afterEqual
 
-        for i in stride(from: m - 1, through: 0, by: -1) {
-            let si = src[i]
-            let rowOffset = i * cols
-            let nextRowOffset = (i + 1) * cols
-            for j in stride(from: n - 1, through: 0, by: -1) {
-                if si == pol[j] {
-                    dp[rowOffset + j] = dp[nextRowOffset + j + 1] + 1
-                } else {
-                    let delScore = dp[nextRowOffset + j]
-                    let insScore = dp[rowOffset + j + 1]
-                    dp[rowOffset + j] = delScore >= insScore ? delScore : insScore
-                }
+        func equalScore(_ i: Int, _ j: Int) -> Int32 {
+            i < m && j < n && src[i] == pol[j] ? afterEqual[(i + 1) * cols + j + 1] + keep : impossible
+        }
+
+        for i in stride(from: m, through: 0, by: -1) {
+            for j in stride(from: n, through: 0, by: -1) where i < m || j < n {
+                let edit = max(i < m ? inEdit[(i + 1) * cols + j] : impossible, j < n ? inEdit[i * cols + j + 1] : impossible)
+                let equal = equalScore(i, j)
+                afterEqual[i * cols + j] = max(equal, edit - runCost)
+                inEdit[i * cols + j] = max(equal, edit)
             }
         }
 
@@ -395,12 +410,13 @@ enum VoicePolishEditGuard {
         var i = 0
         var j = 0
         while i < m || j < n {
-            if i < m && j < n && src[i] == pol[j] {
+            let editing = !pendingDel.isEmpty || !pendingIns.isEmpty
+            if equalScore(i, j) == (editing ? inEdit : afterEqual)[i * cols + j] {
                 flushPending()
                 runs.append(.equal)
                 i += 1
                 j += 1
-            } else if i < m && (j == n || dp[(i + 1) * cols + j] >= dp[i * cols + j + 1]) {
+            } else if i < m && (j == n || inEdit[(i + 1) * cols + j] >= inEdit[i * cols + j + 1]) {
                 if pendingDel.isEmpty {
                     pendingDelStart = i
                 }
@@ -488,7 +504,7 @@ enum VoicePolishEditGuard {
 
     // MARK: - Repair Rule
 
-    private static let interjections = Set("嗯呃啊额哦噢哎诶唉".unicodeScalars)
+    static let interjections = Set<Character>("嗯呃啊额哦噢哎诶唉")
     /// 改口标记后面、新说法前面的连接语
     private static let repairLeadIns = ["应该是", "我是说", "应该", "是"].map { Array($0.unicodeScalars) }
 
@@ -503,26 +519,26 @@ enum VoicePolishEditGuard {
             end -= 1
         }
 
-        // 标记：最后一处「不对／不是／错了／说错了」，连同重复的标记和前面的语气词（哦不对、不是不是）
-        var isMarker = [Bool](repeating: false, count: end)
+        // 标记：最后一处「不对／不是／错了／说错了」，连同重复的标记和前面的语气词（哦不对、不是不是）。
+        // 标记要删就整个删掉，不能把「说错」删了留个「了」
+        var isMarker = [Bool](repeating: false, count: src.count)
         for marker in repairMarkers.map({ Array($0.unicodeScalars) }) {
-            for i in stride(from: start, through: end - marker.count, by: 1) where src[i..<(i + marker.count)].elementsEqual(marker) {
+            for i in stride(from: start, through: src.count - marker.count, by: 1) where src[i..<(i + marker.count)].elementsEqual(marker) {
                 for k in i..<(i + marker.count) { isMarker[k] = true }
             }
         }
-        guard let last = isMarker.lastIndex(of: true) else { return false }
+        guard end < src.count, !isMarker[end], let last = isMarker[..<end].lastIndex(of: true) else { return false }
         let markerEnd = last + 1
         var markerStart = last
-        while markerStart > start, isMarker[markerStart - 1] || interjections.contains(src[markerStart - 1]) { markerStart -= 1 }
+        while markerStart > start, isMarker[markerStart - 1] || interjections.contains(Character(src[markerStart - 1])) { markerStart -= 1 }
 
         // 只能换掉标记前的这一小句，而且要有内容被换掉
-        guard src[start..<markerStart].contains(where: { !interjections.contains($0) }),
+        guard src[start..<markerStart].contains(where: { !interjections.contains(Character($0)) }),
               !pauseAfter[start..<(markerStart - 1)].contains(true) else { return false }
         let old = src[start..<markerStart].map(Character.init)
 
         // 新说法要原样留下，最多去掉「是／应该是」
-        var newStart = markerEnd
-        while let leadIn = repairLeadIns.first(where: { src[newStart...].starts(with: $0) }) { newStart += leadIn.count }
+        let newStart = skippingLeadIns(src[...], from: markerEnd)
         guard end <= newStart, newStart < src.count else { return false }
         let new = src[newStart...].prefix(16).map(Character.init)
 
@@ -530,6 +546,8 @@ enum VoicePolishEditGuard {
         let wholeClause = start == 0 || pauseAfter[start - 1]
         // 「他说不对」「妈妈说不是」：转述的内容
         if attached, src[markerStart] == "不", ["说", "讲"].contains(src[markerStart - 1]) { return false }
+        // 只在标记前面找连接语：「我是说错了」里的「说」属于标记，不是「我是说」
+        if losesHead(old: src[skippingLeadIns(src[..<markerStart], from: start)..<markerStart].map(Character.init), new: new) { return false }
         // 标记紧跟在内容后面，或整个小句都被换掉时，前后要是同一类内容，否则「不对」就是这句话的谓语
         if attached || wholeClause {
             let bothNumeric = old.contains(where: numerals.contains) && new.prefix(2).contains(where: numerals.contains)
@@ -538,6 +556,12 @@ enum VoicePolishEditGuard {
         // 整个小句换掉，留下的就是最后的说法；只换半句时，后半句可能是在补充说明，接上去就不通了
         return wholeClause || !(isRemark(old: old, new: src[markerEnd...].prefix(16).map(Character.init)) || isRemark(old: old, new: new)
             || leavesOldHead(old: old, new: new, before: src[..<start].suffix(4).map(Character.init)))
+    }
+
+    private static func skippingLeadIns(_ src: ArraySlice<UnicodeScalar>, from start: Int) -> Int {
+        var i = start
+        while let leadIn = repairLeadIns.first(where: { src[i...].starts(with: $0) }) { i += leadIn.count }
+        return i
     }
 
     /// 新说法是在说明同一个东西，不是把它换掉：数值没变（「五点到，不对，五点是飞机起飞」），或者拿它当主语（「给你了，不对，给你的是门卡」「五次，错了，三次是手滑」）
@@ -554,6 +578,29 @@ enum VoicePolishEditGuard {
             && new.dropFirst(value.count).prefix(3).dropFirst().contains("是") && !old.contains("是")
     }
 
+    /// 新说法从旧说法的哪里开始重说，就只能从哪里开始删，再往前的没有被改掉：
+    /// 「二十六号三单元，错了，是二单元」重说的是「三单元」，把「二十六号」也删了就丢了门牌
+    private static func losesHead(old: [Character], new: [Character]) -> Bool {
+        // 数值不同也算同一类内容，都当成一个 0 来比
+        func shape(_ chars: [Character]) -> [Character] {
+            chars.reduce(into: []) { shape, char in
+                guard numerals.contains(char) else { return shape.append(char) }
+                if shape.last != "0" { shape.append("0") }
+            }
+        }
+        let (old, new) = (shape(old), shape(new))
+        var longest = 0
+        var head = 0
+        for i in old.indices {
+            for j in new.indices {
+                let shared = zip(old[i...], new[j...]).prefix { $0 == $1 }.count
+                if shared > longest || shared == longest && i - j < head { (longest, head) = (shared, i - j) }
+            }
+        }
+        // 只有一个字一样，可能是碰巧
+        return longest >= 2 && head > 0 && !strippingFillers(String(old[..<head])).isEmpty
+    }
+
     /// 前面还留着没换掉的旧说法：「明天上午，不对，后天上午」删成「明天后天上午」
     private static func leavesOldHead(old: [Character], new: [Character], before: [Character]) -> Bool {
         guard old.count >= 2 else { return false }
@@ -564,6 +611,12 @@ enum VoicePolishEditGuard {
     }
 
     // MARK: - Delete Rule
+
+    private static func strippingFillers(_ text: String) -> String {
+        var remaining = text
+        while let range = fillersLongestFirst.lazy.compactMap({ remaining.range(of: $0) }).first { remaining.removeSubrange(range) }
+        return remaining
+    }
 
     private static func isAllowedDelete(
         scalars: [UnicodeScalar],
@@ -602,20 +655,7 @@ enum VoicePolishEditGuard {
             return false
         }
 
-        var remaining = r
-        while !remaining.isEmpty {
-            var matched = false
-            for filler in fillersLongestFirst {
-                if let range = remaining.range(of: filler) {
-                    remaining.removeSubrange(range)
-                    matched = true
-                    break
-                }
-            }
-            if !matched {
-                break
-            }
-        }
+        let remaining = strippingFillers(r)
         if remaining.isEmpty {
             return true
         }

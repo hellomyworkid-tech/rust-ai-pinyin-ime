@@ -56,7 +56,8 @@ use std::time::{Duration, Instant, SystemTime};
 /// 4：新增桌面键码、`ime_engine_set_english`、`ime_engine_refresh_after_ai_desktop`、`ime_engine_user_dict_count`
 /// 5：新增 `ime_local_llm_generate`、`ime_local_llm_cancel_generate`（端侧文本生成与可选 LoRA 挂载）
 /// 6：新增九宫格（T9）输入模式（`t9_mode` 配置项、`t9_syllables` 视图字段、`ime_engine_select_t9_syllable`）与空闲上下文联想 `ime_engine_predict_next`
-pub const IME_FFI_ABI_VERSION: i32 = 6;
+/// 7：`ime_local_llm_generate` 新增 `fixed_prefix`（每次都一样的提示词开头，算好后留着复用）
+pub const IME_FFI_ABI_VERSION: i32 = 7;
 
 pub const IME_KEY_CHAR: i32 = 0;
 pub const IME_KEY_SPACE: i32 = 1;
@@ -1186,8 +1187,12 @@ pub fn cancel_local_llm_generate() {
     }
 }
 
+/// `CachedLlm::threads` 的特殊值：只按文本生成的最小参数加载的模型，不给候选打分用（`load_llm` 不会复用它）
+const GENERATION_ONLY: u32 = u32::MAX;
+
 /// 用本地 GGUF 模型（可选挂载 LoRA 适配器）执行单序列贪心文本生成。
-/// 优先复用 `SHARED_LLM` 已 mmap 的同路径模型；未命中时按最小单序列参数临时加载并在结束后立刻释放。
+/// 优先复用 `SHARED_LLM` 已 mmap 的同路径模型；未命中时按最小单序列参数加载：
+/// 给了固定开头（接下来还会再用）就放进 `SHARED_LLM` 留着，由 `release_memory_caches` 释放；否则结束后立刻释放。
 pub fn local_llm_generate(
     model_path: &Path,
     prompt: &str,
@@ -1196,7 +1201,8 @@ pub fn local_llm_generate(
     if !LlmScorer::is_supported() {
         return Err("当前构建未启用本地模型支持".to_string());
     }
-    if prompt.is_empty() {
+    let keep = options.fixed_prefix.as_deref().is_some_and(|p| !p.is_empty());
+    if prompt.is_empty() && !keep {
         return Err("生成提示词为空".to_string());
     }
     let cancel_epoch = GEN_CANCEL_EPOCH.load(Ordering::SeqCst);
@@ -1246,7 +1252,20 @@ pub fn local_llm_generate(
                 verbose: false,
             };
             let loaded = Arc::new(LlmScorer::load(model_path, lean).map_err(|e| e.to_string())?);
-            transient = true;
+            let mut shared = lock_ignoring_poison(&SHARED_LLM);
+            match file_key {
+                // 进程里还留着别的引擎正在用的模型时不去顶掉它
+                Some((path, len, modified)) if keep && shared.is_none() => {
+                    *shared = Some(CachedLlm {
+                        path,
+                        len,
+                        modified,
+                        threads: GENERATION_ONLY,
+                        scorer: Arc::clone(&loaded),
+                    });
+                }
+                _ => transient = true,
+            }
             loaded
         }
     };
@@ -1981,12 +2000,13 @@ pub unsafe extern "C" fn ime_is_local_model_cached(model_path: *const c_char) ->
 }
 
 /// # Safety
-/// `model_path` 与 `prompt` 必须是以 NUL 结尾的 UTF-8 字符串；`lora_path`、`stop_str`、`error_out` 可为 NULL
+/// `model_path` 与 `prompt` 必须是以 NUL 结尾的 UTF-8 字符串；`lora_path`、`fixed_prefix`、`stop_str`、`error_out` 可为 NULL
 #[no_mangle]
 pub unsafe extern "C" fn ime_local_llm_generate(
     model_path: *const c_char,
     lora_path: *const c_char,
     lora_scale: f32,
+    fixed_prefix: *const c_char,
     prompt: *const c_char,
     n_ctx: i32,
     max_tokens: i32,
@@ -2011,6 +2031,9 @@ pub unsafe extern "C" fn ime_local_llm_generate(
                 stop,
                 lora_path: lora,
                 lora_scale: if lora_scale > 0.0 { lora_scale } else { 1.0 },
+                fixed_prefix: unsafe { borrow_str(fixed_prefix) }
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
             };
             catch_unwind(AssertUnwindSafe(|| {
                 local_llm_generate(Path::new(model), prompt_str, &opts)
