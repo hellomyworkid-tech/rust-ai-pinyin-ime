@@ -37,7 +37,6 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         scrollView.alwaysBounceHorizontal = true
         scrollView.delaysContentTouches = false
         scrollView.delegate = self
-        scrollView.hideEdgeEffects()
         addSubview(scrollView)
 
         summaryLabel.text = "全部候选"
@@ -148,8 +147,19 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
     }
 }
 
-/// 手指按在候选上也能拖动滚动（UIScrollView 默认不取消 UIControl 上的触摸）
+/// 键盘里各种窄条共用的滚动区：
+/// - 手指按在候选上也能拖动滚动（UIScrollView 默认不取消 UIControl 上的触摸）；
+/// - 创建时就关掉系统的边缘模糊，用的地方不必各自记着关（空闲联想曾漏关，整行字都糊了）。
 final class TouchCancellingScrollView: UIScrollView {
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        hideEdgeEffects()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
     override func touchesShouldCancel(in view: UIView) -> Bool {
         true
     }

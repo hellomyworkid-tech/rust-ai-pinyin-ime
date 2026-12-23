@@ -94,7 +94,6 @@ final class SymbolPanelView: UIView, UICollectionViewDataSource, UICollectionVie
         categoryScroll.alwaysBounceHorizontal = true
         categoryScroll.canCancelContentTouches = true
         categoryScroll.delaysContentTouches = false
-        categoryScroll.hideEdgeEffects()
         bottomBar.addSubview(categoryScroll)
 
         for category in SymbolCategory.allCases {

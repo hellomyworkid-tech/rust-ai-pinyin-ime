@@ -854,6 +854,28 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(hiddenIdleTile?.isHidden, true)
     }
 
+    /// 系统默认给滚动区加的边缘模糊会把窄条里的字糊掉：键盘里每一个滚动区都要关掉它
+    func testEveryScrollViewInKeyboardHidesSystemEdgeBlur() {
+        let root = KeyboardRootView(frame: CGRect(x: 0, y: 0, width: 440, height: 266))
+        root.toolbar.setIdlePredictions(["的", "可以"])
+        let panels: [UIView] = [root.strip, root.bar, root.grid, root.symbolPanel, root.settingsPanel, root.voicePanel,
+                                root.t9CandidatePanel, root.toolbar, T9SideRailView()]
+        func scrollViews(in view: UIView) -> [UIScrollView] {
+            (view as? UIScrollView).map { [$0] } ?? view.subviews.flatMap(scrollViews(in:))
+        }
+        var checked = 0
+        for panel in panels {
+            for scroll in scrollViews(in: panel) {
+                checked += 1
+                for effect in [scroll.topEdgeEffect, scroll.bottomEdgeEffect, scroll.leftEdgeEffect, scroll.rightEdgeEffect] {
+                    XCTAssertTrue(effect.isHidden, "\(type(of: panel)) 里的 \(type(of: scroll)) 没有关掉边缘模糊")
+                }
+            }
+        }
+        // 音节栏、候选栏、候选网格、符号网格、符号分类、语音文字、九宫格候选、九宫格侧栏两处、空闲联想
+        XCTAssertGreaterThanOrEqual(checked, 10, "有的面板没有建出滚动区，检查没有覆盖到")
+    }
+
     func testIdleToolbarLocksPressedWordAgainstAsyncRerankAndFlushesAfterRelease() {
         let toolbar = IdleToolbarView(frame: CGRect(x: 0, y: 0, width: 390, height: 50))
         var picked: [String] = []

@@ -25,7 +25,6 @@ final class CompositionStripView: UIView {
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.alwaysBounceHorizontal = false
         scrollView.delaysContentTouches = false
-        scrollView.hideEdgeEffects()
         addSubview(scrollView)
         sentenceLabel.isAccessibilityElement = true
         scrollView.addSubview(sentenceLabel)

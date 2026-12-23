@@ -28,7 +28,7 @@ final class T9SideRailView: UIView {
         }
     }
 
-    private let scrollView = RailScrollView()
+    private let scrollView = TouchCancellingScrollView()
     private var itemButtons: [RailItemButton] = []
     private var separators: [UIView] = []
     private var mode: Mode = .empty
@@ -41,7 +41,6 @@ final class T9SideRailView: UIView {
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.alwaysBounceVertical = true
         scrollView.delaysContentTouches = false
-        scrollView.hideEdgeEffects()
         addSubview(scrollView)
         applyChrome()
 
@@ -187,13 +186,6 @@ final class T9SideRailView: UIView {
         default:
             break
         }
-    }
-}
-
-private final class RailScrollView: UIScrollView {
-    /// UIKit 默认不在 UIControl（含 UIButton）上取消触摸来启动滚动；覆写为 true 以确保手指按在标点/音节按钮上上下拖动也能流畅翻滚
-    override func touchesShouldCancel(in view: UIView) -> Bool {
-        true
     }
 }
 

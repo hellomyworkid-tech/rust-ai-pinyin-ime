@@ -549,6 +549,46 @@ final class KeyboardSmokeTests: XCTestCase {
         XCTAssertTrue(app.buttons["👌"].firstMatch.waitForExistence(timeout: 3), "重新开启候选表情后应立即恢复")
     }
 
+    /// 空闲联想：从快捷设置打开以后，联想词要清清楚楚，点了能上屏。
+    /// iOS 26 起系统会给滚动区的边缘加模糊，这一行只有约 50 点高，不关掉就会整行糊掉
+    func testIdlePredictionsAreSharp() {
+        focusAndWaitForKeyboard()
+        app.buttons["快捷设置"].firstMatch.tap()
+        let toggle = app.buttons["空闲联想"].firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: 2))
+        if toggle.value as? String != "已开启" { toggle.tap() }
+        XCTAssertEqual(toggle.value as? String, "已开启")
+        app.buttons["关闭设置"].firstMatch.tap()
+
+        let first = app.buttons["idlePrediction-0"].firstMatch
+        XCTAssertTrue(first.waitForExistence(timeout: 3), "打开空闲联想后工具栏应显示联想词")
+        Thread.sleep(forTimeInterval: 0.5) // 等面板收起的动画结束
+        screenshot("light-idle-predictions")
+        for index in 0..<3 {
+            let chip = app.buttons["idlePrediction-\(index)"].firstMatch
+            XCTAssertTrue(chip.exists)
+            let ink = darkestLuminance(in: chip.screenshot())
+            XCTAssertLessThan(ink, 60, "「\(chip.label)」最深处的亮度是 \(ink)，字被糊住了")
+        }
+
+        let word = first.label
+        first.tap()
+        waitForText(word)
+    }
+
+    /// 截图里最深像素的亮度（0 是黑，255 是白）。清楚的黑字接近 0，被模糊以后只剩一团灰
+    private func darkestLuminance(in shot: XCUIScreenshot) -> Int {
+        guard let image = shot.image.cgImage else { return 255 }
+        let width = image.width, height = image.height
+        var pixels = [UInt8](repeating: 255, count: width * height)
+        pixels.withUnsafeMutableBytes { buffer in
+            let context = CGContext(data: buffer.baseAddress, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width,
+                                    space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.none.rawValue)
+            context?.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        }
+        return Int(pixels.min() ?? 255)
+    }
+
     /// iPhone Duo 展开内屏适配：自动启用左右两侧分离式键盘 + 左右双空格上屏 + 顶部工具栏一键合并/分离切换
     func testIPhoneDuoUnfoldedSplitKeyboardAndMergeToggle() {
         app.terminate()
