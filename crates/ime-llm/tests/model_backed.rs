@@ -195,7 +195,8 @@ fn beginning_shared_by_some_candidates_is_decoded_once() {
     let naive = scorer.score_naive(context, &candidates).unwrap();
     let separately = scorer.last_stats();
     scorer.clear_cache();
-    let (merged, eos) = scorer.score_with_eos(context, &candidates).unwrap();
+    let scores = scorer.score_for_choice(context, &candidates, true).unwrap();
+    let (merged, eos) = (scores.log_likelihood, scores.sentence_end.unwrap());
     let stats = scorer.last_stats();
     let d = max_abs_diff(&naive, &merged);
     assert!(d <= tolerance(), "差值 {d:.4}\nnaive  {naive:?}\nmerged {merged:?}");

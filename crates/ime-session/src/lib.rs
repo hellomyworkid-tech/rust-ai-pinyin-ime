@@ -266,7 +266,7 @@ const HISTORY_MAX_CHARS: usize = 64;
 
 /// 交给 AI 调度器的某个候选文本的个人记忆：记忆强度，以及这个词有没有主动改选过
 /// （调度器据此给主动改选过的词乘 [`ime_ai::EXPLICIT_CHOICE_PRIOR_FACTOR`]，为什么区分见
-/// `ime_ai::choose_with_user_priors` 的说明）。
+/// [`ime_ai::USER_PRIOR_WEIGHT`] 的说明）。
 ///
 /// 先查键入编码下的记录。简拼输入（如 `wzj`）时，解码器还会把用户用全拼输入过的词（`wenzhaiji` 下的「文摘集」）
 /// 召回到首位，那条记录存在全拼编码下，用键入编码查不到。`jianpin` 是 [`ime_core::UserDict::jianpin_matches`]
@@ -2148,6 +2148,7 @@ impl KeySession {
                                     syllable_spans: suffix_syls.clone(),
                                     l1_colloc_bonus: 0.0,
                                     l1_inferred_colloc_bonus: 0.0,
+                                    l1_grammar_evidence: 0.0,
                                     l1_reading_penalty: 0.0,
                                     trigram_score: None,
                                 },
@@ -2191,6 +2192,7 @@ impl KeySession {
                                         syllable_spans: sub_syls,
                                         l1_colloc_bonus: 0.0,
                                         l1_inferred_colloc_bonus: 0.0,
+                                        l1_grammar_evidence: 0.0,
                                         l1_reading_penalty: 0.0,
                                         trigram_score: None,
                                     },

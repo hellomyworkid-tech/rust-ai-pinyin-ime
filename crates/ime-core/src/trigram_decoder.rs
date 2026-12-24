@@ -7,8 +7,8 @@
 //! - 不处理简拼、模糊音、错键、英文和个人词库（这些继续由 [`crate::BilingualDecoder`] 负责）；
 //! - 同时服务于全拼与九宫格（T9），输出：
 //!   1. 首帧补救候选（规则首选仍为默认，仅当三元首选领先规则首选 `>= 2.0` 时才替换）；
-//!   2. 候选池补充（取去重后的三元前 4 整句并入大模型打分池，提升前排整句召回率）；
-//!   3. 各候选的 `trigram_score`（供 `ime-ai` 与端侧大模型做联合打分，权重见 `apply_joint_trigram_eos_decision`）。
+//!   2. 候选池补充（[`TrigramDecodeResult::supplements`]：规则没想到、三元分又离第一名不远的整句，并入大模型打分池）；
+//!   3. 各候选的 `trigram_score`（`ime-ai` 据此筛掉没有希望的候选，再和端侧大模型的分数合成总分）。
 
 use crate::decoder::{
     active_line_before_cursor, reading_emission_penalty, split_edge_into_syllables, Candidate,
@@ -29,8 +29,18 @@ pub(crate) const TRIGRAM_PER_SPAN_LIMIT: usize = 20;
 const TRIGRAM_OOV_SCORE: f32 = -8.0;
 /// 首帧规则首选被三元首选替换所需的最小领先分差（`log10` 刻度，附录 B）
 pub(crate) const TRIGRAM_FIRST_FRAME_MARGIN: f32 = 2.0;
-/// 补充进大模型候选池的三元 Top-K 整句数（附录 B：补 4 条，平均候选池约 6.9 条）
-pub(crate) const TRIGRAM_POOL_SUPPLEMENT_MAX: usize = 4;
+/// 规则没想到、由三元模型补进大模型候选池的整句：至多这么多条
+const TRIGRAM_POOL_SUPPLEMENT_MAX: usize = 8;
+/// 只凭三元分进大模型候选池的句子，最多比三元第一名落后多少（`log10`，2.0 即概率差 100 倍）。
+/// 池里候选够多时 `ime-ai` 还会收紧（见 `select_scoring_pool`）
+pub const TRIGRAM_POOL_MAX_GAP: f32 = 2.0;
+/// 整句路径取前几名：补充时要跳过规则已经给出的，所以比 [`TRIGRAM_POOL_SUPPLEMENT_MAX`] 多取一些
+pub(crate) const TRIGRAM_TOP_PATHS: usize = 16;
+/// 终态名单的长度，见 [`TrigramDecodeResult::score_by_text`]
+const TRIGRAM_LISTED_MAX: usize = 64;
+/// 名单外的候选至少按比第一名低这么多算，见 [`TrigramDecodeResult::unlisted_score`]。
+/// 比 [`TRIGRAM_POOL_MAX_GAP`] 大，免得它们凭一个不知道的分数进候选池
+const TRIGRAM_UNLISTED_MIN_GAP: f32 = 2.5;
 
 const MAX_BFS_DEPTH: usize = 6;
 const MAX_BFS_VISITS_PER_START: usize = 16_384;
@@ -115,10 +125,32 @@ pub(crate) struct TrigramPath {
 pub(crate) struct TrigramDecodeResult {
     /// 去重后按三元总分降序排列的 Top-N 整句路径
     pub candidates: Vec<TrigramPath>,
-    /// 终态束中前 64 条去重整句的精确三元得分表，供快速标注规则候选
+    /// 终态名单：前 [`TRIGRAM_LISTED_MAX`] 条去重整句的精确三元得分，供快速标注规则候选
     pub score_by_text: HashMap<String, f32>,
-    /// 未落入三元前列的候选兜底三元分（`min(top12) - 0.5`，与附录 B 对齐）
-    pub floor_score: f32,
+    /// 名单外的候选按这个分算：名单的最后一名，但至少比第一名低 [`TRIGRAM_UNLISTED_MIN_GAP`]。
+    /// 它们的真实分只会比最后一名更低，低多少不知道。候选很密时最后一名离第一名也不远，
+    /// 所以不能因为不在名单里就当一句话没有希望
+    pub unlisted_score: f32,
+}
+
+impl TrigramDecodeResult {
+    /// 离第一名还不远的分数（落后不到 [`TRIGRAM_UNLISTED_MIN_GAP`]）
+    pub(crate) fn is_competitive(&self, score: f32) -> bool {
+        self.candidates.first().is_some_and(|best| best.score - score < TRIGRAM_UNLISTED_MIN_GAP)
+    }
+
+    /// 补进候选池的整句：离第一名不到 [`TRIGRAM_POOL_MAX_GAP`]、规则还没有给出的，至多 [`TRIGRAM_POOL_SUPPLEMENT_MAX`] 条
+    pub(crate) fn supplements<'a>(
+        &'a self,
+        already_listed: impl Fn(&str) -> bool + 'a,
+    ) -> impl Iterator<Item = &'a TrigramPath> + 'a {
+        let best = self.candidates.first().map_or(f32::NEG_INFINITY, |p| p.score);
+        self.candidates
+            .iter()
+            .take_while(move |p| best - p.score < TRIGRAM_POOL_MAX_GAP)
+            .filter(move |p| !already_listed(&p.text))
+            .take(TRIGRAM_POOL_SUPPLEMENT_MAX)
+    }
 }
 
 impl TrigramPath {
@@ -179,6 +211,7 @@ impl TrigramPath {
             syllable_spans: syl_spans,
             l1_colloc_bonus: 0.0,
             l1_inferred_colloc_bonus: 0.0,
+            l1_grammar_evidence: 0.0,
             l1_reading_penalty: reading_penalty,
             trigram_score: Some(self.score),
         }
@@ -238,7 +271,7 @@ pub(crate) fn decode_trigram(
         return TrigramDecodeResult {
             candidates: Vec::new(),
             score_by_text: HashMap::new(),
-            floor_score: TRIGRAM_OOV_SCORE - 0.5,
+            unlisted_score: TRIGRAM_OOV_SCORE - TRIGRAM_UNLISTED_MIN_GAP,
         };
     }
 
@@ -457,12 +490,12 @@ pub(crate) fn decode_trigram(
     fin.sort_by(|x, y| y.0.total_cmp(&x.0));
 
     let mut candidates = Vec::with_capacity(topn);
-    let mut score_by_text: HashMap<String, f32> = HashMap::with_capacity(64);
+    let mut score_by_text: HashMap<String, f32> = HashMap::with_capacity(TRIGRAM_LISTED_MAX);
     let mut seen_th: FxMap<u64, ()> = FxMap::default();
-    let mut seen_text: HashSet<String> = HashSet::with_capacity(64);
+    let mut seen_text: HashSet<String> = HashSet::with_capacity(TRIGRAM_LISTED_MAX);
 
     for (score, prev_hyp, sp_key, en_idx, th) in fin {
-        if score_by_text.len() >= 64 && candidates.len() >= topn {
+        if score_by_text.len() >= TRIGRAM_LISTED_MAX && candidates.len() >= topn {
             break;
         }
         if seen_th.insert(th, ()).is_some() {
@@ -511,19 +544,41 @@ pub(crate) fn decode_trigram(
         }
     }
 
-    let floor_score = candidates
-        .iter()
-        .map(|c| c.score)
-        .fold(f32::INFINITY, f32::min);
-    let floor_score = if floor_score.is_finite() {
-        floor_score - 0.5
-    } else {
-        TRIGRAM_OOV_SCORE - 0.5
-    };
+    let best = candidates.first().map_or(TRIGRAM_OOV_SCORE, |c| c.score);
+    let unlisted_score = score_by_text.values().copied().fold(best - TRIGRAM_UNLISTED_MIN_GAP, f32::min);
 
     TrigramDecodeResult {
         candidates,
         score_by_text,
-        floor_score,
+        unlisted_score,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn supplements_skip_listed_sentences_and_stay_close_to_the_best() {
+        let result = |scores: &[(&str, f32)]| TrigramDecodeResult {
+            candidates: scores
+                .iter()
+                .map(|(text, score)| TrigramPath { text: text.to_string(), score: *score, segments: Vec::new() })
+                .collect(),
+            score_by_text: HashMap::new(),
+            unlisted_score: f32::NEG_INFINITY,
+        };
+        let texts = |r: &TrigramDecodeResult, listed: &[&str]| -> Vec<String> {
+            r.supplements(|text| listed.contains(&text)).map(|p| p.text.clone()).collect()
+        };
+        // 规则已经给出的不占名额；离第一名太远的不补
+        let r = result(&[("甲", -10.0), ("乙", -10.5), ("丙", -11.4), ("丁", -10.0 - TRIGRAM_POOL_MAX_GAP)]);
+        assert_eq!(texts(&r, &[]), ["甲", "乙", "丙"]);
+        assert_eq!(texts(&r, &["甲"]), ["乙", "丙"]);
+        // 条数封顶
+        let names: Vec<String> = (0..TRIGRAM_TOP_PATHS).map(|i| i.to_string()).collect();
+        let many: Vec<(&str, f32)> = names.iter().map(|n| (n.as_str(), -10.0)).collect();
+        assert_eq!(texts(&result(&many), &["0", "1"]), names[2..2 + TRIGRAM_POOL_SUPPLEMENT_MAX]);
+        assert!(texts(&result(&[]), &[]).is_empty());
     }
 }

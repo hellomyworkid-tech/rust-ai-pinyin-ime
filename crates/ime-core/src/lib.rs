@@ -17,6 +17,7 @@ pub use decoder::{
 pub use lattice::{BilingualLattice, EdgeKind, LatticeEdge};
 pub use pinyin::{FuzzyPinyinConfig, PhonotacticDetector, ShuangpinScheme};
 pub use t9::T9SyllableOption;
+pub use trigram_decoder::TRIGRAM_POOL_MAX_GAP;
 pub use user_dict::{FileStamp, UserDict};
 
 use ime_lexicon::{CompiledLexicon, TrigramLm};
@@ -25,6 +26,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+
+/// 候选是模糊音 / 错键纠错猜出来的，不是用户原样敲出来的
+fn is_fuzzy_or_misread(c: &Candidate) -> bool {
+    c.tag.starts_with("[纠错") || c.tag.starts_with("[错音")
+}
 
 /// 交给个人词库写盘线程的消息
 enum PersistMessage {
@@ -691,8 +697,7 @@ impl ImeCoreEngine {
             })
             .collect();
 
-        let top_is_fuzzy_or_misread =
-            candidates[0].tag.starts_with("[纠错") || candidates[0].tag.starts_with("[错音");
+        let top_is_fuzzy_or_misread = is_fuzzy_or_misread(&candidates[0]);
         let input_len = input.len();
         if candidates[0].consumed_len != input_len
             || !candidates[0].text.starts_with(&pinned_text)
@@ -709,11 +714,10 @@ impl ImeCoreEngine {
             c.consumed_len == input_len
                 && c.text.starts_with(&pinned_text)
                 && !c.text.is_ascii()
-                && !c.tag.starts_with("[纠错")
-                && !c.tag.starts_with("[错音")
+                && !is_fuzzy_or_misread(c)
                 && !matches!(c.tag.as_str(), "[中英混输]" | "[英文]" | "[简拼]")
         });
-        if top_is_fuzzy_or_misread && !(is_t9 && has_exact_full_chinese) {
+        if top_is_fuzzy_or_misread && !has_exact_full_chinese {
             return;
         }
 
@@ -725,7 +729,7 @@ impl ImeCoreEngine {
             &combined_ctx,
             is_t9,
             &rem_locks,
-            12,
+            crate::trigram_decoder::TRIGRAM_TOP_PATHS,
         );
         if tri.candidates.is_empty() {
             return;
@@ -735,16 +739,10 @@ impl ImeCoreEngine {
             if c.consumed_len == input_len
                 && c.text.starts_with(&pinned_text)
                 && !c.text.is_ascii()
-                && !c.tag.starts_with("[纠错")
-                && !c.tag.starts_with("[错音")
+                && !is_fuzzy_or_misread(c)
             {
                 let rem_text = &c.text[pinned_text.len()..];
-                let sc = tri
-                    .score_by_text
-                    .get(rem_text)
-                    .copied()
-                    .unwrap_or(tri.floor_score);
-                c.trigram_score = Some(sc);
+                c.trigram_score = self.trigram_score_of(&tri, rem_text, c, pin_end);
             }
         }
 
@@ -809,6 +807,7 @@ impl ImeCoreEngine {
                     syllable_spans: full_syl_spans,
                     l1_colloc_bonus: 0.0,
                     l1_inferred_colloc_bonus: 0.0,
+                    l1_grammar_evidence: 0.0,
                     l1_reading_penalty: rem.l1_reading_penalty,
                     trigram_score: Some(tp.score),
                 }
@@ -823,26 +822,12 @@ impl ImeCoreEngine {
                 self.user_dict.explicit_choice_count(raw_slice, &sp.text) > 0
                     || self.user_dict.explicit_choice_count(&sp.code_key, &sp.text) > 0
             });
-        let rule0_uses_supplement_word = candidates[0]
-            .segment_spans
-            .iter()
-            .filter(|sp| sp.start >= pin_end)
-            .any(|sp| {
-                !sp.text.is_empty()
-                    && !sp.text.is_ascii()
-                    && sp.text.chars().count() >= 2
-                    && self
-                        .lexicon
-                        .syllable_trie()
-                        .exact_lookup(&sp.code_key)
-                        .iter()
-                        .all(|id| self.lexicon.entry(id).text() != sp.text)
-            });
+        let rule0_uses_supplement_word = self.uses_word_unknown_to_trigram(&candidates[0], pin_end);
 
         let rule0_l1_cost = candidates[0].l1_cost;
         let tri_top = &tri.candidates[0];
         let tri_top_full_text = format!("{pinned_text}{}", tri_top.text);
-        let tri_rule0 = candidates[0].trigram_score.unwrap_or(tri.floor_score);
+        let tri_rule0 = candidates[0].trigram_score.unwrap_or(tri.unlisted_score);
         let r0_ev = (candidates[0].l1_colloc_bonus.max(0.0)
             + candidates[0].l1_inferred_colloc_bonus.max(0.0))
         .min(6.0);
@@ -883,28 +868,59 @@ impl ImeCoreEngine {
             candidates.insert(0, promoted);
         }
 
-        for tp in tri
-            .candidates
-            .iter()
-            .take(crate::trigram_decoder::TRIGRAM_POOL_SUPPLEMENT_MAX)
-        {
-            let full_text = format!("{pinned_text}{}", tp.text);
-            if candidates
+        let already_listed = |text: &str| {
+            candidates
                 .iter()
-                .any(|c| c.consumed_len == input_len && c.text == full_text)
-            {
-                continue;
-            }
-            let gap = (tri_top.score - tp.score).max(0.05);
-            let synth_cost = rule0_l1_cost + 2.5 + gap * 1.5;
-            candidates.push(build_combined(tp, synth_cost, "[三元备选]"));
+                .any(|c| c.consumed_len == input_len && c.text.strip_prefix(&pinned_text) == Some(text))
+        };
+        let supplements: Vec<Candidate> = tri
+            .supplements(already_listed)
+            .map(|tp| {
+                let gap = (tri_top.score - tp.score).max(0.05);
+                build_combined(tp, rule0_l1_cost + 2.5 + gap * 1.5, "[三元备选]")
+            })
+            .collect();
+        candidates.extend(supplements);
+    }
+
+    /// 候选里有没有三元模型看不到的词：它只沿主词库检索，补充词（「公户」「接娃」）和个人词库里自造的词都不在其中。
+    /// 只看 `from` 之后的分段。单字都在主词库里，不用查
+    fn uses_word_unknown_to_trigram(&self, c: &Candidate, from: usize) -> bool {
+        c.segment_spans.iter().filter(|sp| sp.start >= from).any(|sp| {
+            !sp.text.is_ascii()
+                && sp.text.chars().count() >= 2
+                && self
+                    .lexicon
+                    .syllable_trie()
+                    .exact_lookup(&sp.code_key)
+                    .iter()
+                    .all(|id| self.lexicon.entry(id).text() != sp.text)
+        })
+    }
+
+    /// 规则候选的三元分：在终态名单里的取精确值，不在的见 `unlisted_score`。
+    /// 用了三元模型看不到的词时，低分只说明它不认得这个词，不说明句子不通：没有分数（`None`）
+    fn trigram_score_of(
+        &self,
+        tri: &crate::trigram_decoder::TrigramDecodeResult,
+        text: &str,
+        c: &Candidate,
+        from: usize,
+    ) -> Option<f32> {
+        let listed = tri.score_by_text.get(text).copied();
+        let is_competitive = listed.is_some_and(|score| tri.is_competitive(score));
+        if !is_competitive && self.uses_word_unknown_to_trigram(c, from) {
+            return None;
         }
+        Some(listed.unwrap_or(tri.unlisted_score))
     }
 
     /// 接入零拷贝三元语言模型：
-    /// 1. 为全部完整覆盖输入的精确中文候选标注 `trigram_score`（终态束精确值或 `floor_score`）；
+    /// 1. 为全部完整覆盖输入的精确中文候选标注 `trigram_score`（见 [`Self::trigram_score_of`]）；
     /// 2. 首帧保留规则首选为默认，仅在三元首选领先规则首选 `>= 2.0`（且规则首选非用户主动教会词）时才替换首帧首选；
-    /// 3. 将去重后的三元前 4 整句以 `[整句备选]` 补充进候选列表，供端侧大模型联合打分与前五可见备选使用。
+    /// 3. 把规则没想到、三元分又离第一名不远的整句以 `[三元备选]` 补充进候选列表，供端侧大模型打分与前五可见备选使用。
+    ///
+    /// 首选是纠错结果时也照做（只要另有完整的精确候选），但不改首帧首选：用户多半没打错，大模型要有精确的整句可选。
     fn apply_trigram_postprocess(
         &self,
         input: &str,
@@ -927,14 +943,12 @@ impl ImeCoreEngine {
             return;
         }
 
-        let top_is_fuzzy_or_misread =
-            candidates[0].tag.starts_with("[纠错") || candidates[0].tag.starts_with("[错音");
+        let top_is_fuzzy_or_misread = is_fuzzy_or_misread(&candidates[0]);
         let has_exact_full_chinese = candidates.iter().any(|c| {
             c.consumed_len == input.len()
                 && !c.text.is_empty()
                 && !c.text.is_ascii()
-                && !c.tag.starts_with("[纠错")
-                && !c.tag.starts_with("[错音")
+                && !is_fuzzy_or_misread(c)
                 && c.tag != "[中英混输]"
                 && c.tag != "[英文]"
                 && c.tag != "[简拼]"
@@ -948,7 +962,7 @@ impl ImeCoreEngine {
                 && top.tag != "[中英混输]"
                 && top.tag != "[英文]"
                 && top.tag != "[简拼]"
-                && (!top_is_fuzzy_or_misread || (is_t9 && has_exact_full_chinese))
+                && (!top_is_fuzzy_or_misread || has_exact_full_chinese)
         };
         if !top_eligible {
             return;
@@ -961,7 +975,7 @@ impl ImeCoreEngine {
             surrounding_context,
             is_t9,
             locked_syllables,
-            12,
+            crate::trigram_decoder::TRIGRAM_TOP_PATHS,
         );
         if tri.candidates.is_empty() {
             return;
@@ -972,11 +986,9 @@ impl ImeCoreEngine {
             if c.consumed_len == input_len
                 && !c.text.is_empty()
                 && !c.text.is_ascii()
-                && !c.tag.starts_with("[纠错")
-                && !c.tag.starts_with("[错音")
+                && !is_fuzzy_or_misread(c)
             {
-                let sc = tri.score_by_text.get(&c.text).copied().unwrap_or(tri.floor_score);
-                c.trigram_score = Some(sc);
+                c.trigram_score = self.trigram_score_of(&tri, &c.text, c, 0);
             }
         }
 
@@ -994,23 +1006,12 @@ impl ImeCoreEngine {
                 })
         };
 
-        // 检查规则首选是否包含主词库中不存在的现代补充词（如「公户」「私行客户」「接娃」），
-        // 三元模型仅沿主词库检索看不到此类词条，首帧不应盲目覆盖。
-        let rule0_uses_supplement_word = candidates[0].segment_spans.iter().any(|sp| {
-            !sp.text.is_empty()
-                && !sp.text.is_ascii()
-                && sp.text.chars().count() >= 2
-                && self
-                    .lexicon
-                    .syllable_trie()
-                    .exact_lookup(&sp.code_key)
-                    .iter()
-                    .all(|id| self.lexicon.entry(id).text() != sp.text)
-        });
+        // 规则首选用了三元模型看不到的词时，首帧不应盲目覆盖
+        let rule0_uses_supplement_word = self.uses_word_unknown_to_trigram(&candidates[0], 0);
 
         let rule0_l1_cost = candidates[0].l1_cost;
         let tri_top = &tri.candidates[0];
-        let tri_rule0 = candidates[0].trigram_score.unwrap_or(tri.floor_score);
+        let tri_rule0 = candidates[0].trigram_score.unwrap_or(tri.unlisted_score);
 
         // 若规则首选相对三元首选拥有明确的 L1 直接搭配 / 离合词 / 上下文桥接证据优势，按证据优势成比例抬高首帧替换门槛；
         // 无证据优势时门槛保持精确 2.0（完整保留未见句首帧收益，同时不误伤离合词、把字句与上下文话题桥接）。
@@ -1061,23 +1062,17 @@ impl ImeCoreEngine {
             candidates.insert(0, promoted);
         }
 
-        // 候选池补充：将去重后的三元前 4 条整句补入候选列表（以 `[三元备选]` 标记，外层仅允许其通过联合打分门槛竞争首选，
-        // 绝不以合成 `l1_cost` 劫持既有规则+模型基线裁决 `cur_pick`，同时参与前五可见备选排序）。
-        for tp in tri
-            .candidates
-            .iter()
-            .take(crate::trigram_decoder::TRIGRAM_POOL_SUPPLEMENT_MAX)
-        {
-            if candidates
-                .iter()
-                .any(|c| c.consumed_len == input_len && c.text == tp.text)
-            {
-                continue;
-            }
-            let gap = (tri_top.score - tp.score).max(0.05);
-            let synth_cost = rule0_l1_cost + 2.5 + gap * 1.5;
-            candidates.push(tp.into_candidate(&self.lexicon, input, synth_cost, "[三元备选]"));
-        }
+        // 候选池补充：以 `[三元备选]` 标记。`l1_cost` 是合成的，只用来在候选栏里排在规则候选之后，大模型裁决不看它
+        let already_listed =
+            |text: &str| candidates.iter().any(|c| c.consumed_len == input_len && c.text == text);
+        let supplements: Vec<Candidate> = tri
+            .supplements(already_listed)
+            .map(|tp| {
+                let gap = (tri_top.score - tp.score).max(0.05);
+                tp.into_candidate(&self.lexicon, input, rule0_l1_cost + 2.5 + gap * 1.5, "[三元备选]")
+            })
+            .collect();
+        candidates.extend(supplements);
     }
 
     /// 查询长句中指定起始字节位置 `start_pos` 的所有可选替换词（支持用户点击任意分词块局部改词/改英文）
@@ -1731,6 +1726,7 @@ impl ImeCoreEngine {
                     syllable_spans: vec![span],
                     l1_colloc_bonus: 0.0,
                     l1_inferred_colloc_bonus: 0.0,
+                    l1_grammar_evidence: 0.0,
                     l1_reading_penalty: 0.0,
                     trigram_score: None,
                 });
@@ -1777,6 +1773,7 @@ impl ImeCoreEngine {
                 syllable_spans: vec![span],
                 l1_colloc_bonus: 0.0,
                 l1_inferred_colloc_bonus: 0.0,
+                l1_grammar_evidence: 0.0,
                 l1_reading_penalty: 0.0,
                 trigram_score: None,
             });
@@ -1812,6 +1809,7 @@ impl ImeCoreEngine {
                         syllable_spans: vec![span],
                         l1_colloc_bonus: 0.0,
                         l1_inferred_colloc_bonus: 0.0,
+                        l1_grammar_evidence: 0.0,
                         l1_reading_penalty: 0.0,
                         trigram_score: None,
                     });
@@ -2056,6 +2054,50 @@ mod tests {
 
         let out_fangan2 = engine.decode("fangan", AppScene::General, "让人非常");
         assert_eq!(out_fangan2.candidates[0].text, "反感");
+    }
+
+    /// 只认得 `words` 的三元模型（`log10` 概率）
+    fn small_trigram_lm(tag: &str, words: &[(&str, f32)]) -> TrigramLm {
+        let dir = TempDir::new(tag);
+        let path = dir.0.join("small.arpa");
+        let mut arpa = format!("\\data\\\nngram 1={}\n\n\\1-grams:\n-7.0\t<unk>\n-2.0\t<s>\t0.0\n", words.len() + 2);
+        for (word, prob) in words {
+            arpa.push_str(&format!("{prob}\t{word}\t0.0\n"));
+        }
+        arpa.push_str("\n\\end\\\n");
+        std::fs::write(&path, arpa).unwrap();
+        TrigramLm::from_bytes(TrigramLm::build_from_arpa(&path, None).unwrap()).unwrap()
+    }
+
+    /// 首选是纠错猜出来的：首帧不动它，但原样敲出来的整句照样有三元分、照样补充，大模型才有得比
+    #[test]
+    fn exact_sentences_are_scored_when_a_correction_comes_first() {
+        let mut engine = build_test_engine();
+        let input = "duoqianyimi";
+        let rules = engine.decode(input, AppScene::General, "");
+        assert!(is_fuzzy_or_misread(&rules.candidates[0]), "{:?}", rules.candidates[0]);
+        let words = [("多", -2.5), ("钱", -3.0), ("一", -2.0), ("米", -3.0), ("一米", -3.5), ("前", -3.0), ("千", -3.0)];
+        engine.set_trigram_lm(Some(small_trigram_lm("fuzzy-top", &words)));
+        let marked = engine.decode(input, AppScene::General, "");
+        assert_eq!(marked.candidates[0].text, rules.candidates[0].text);
+        assert_eq!(marked.candidates[0].trigram_score, None);
+        let score = |text: &str| marked.candidates.iter().find(|c| c.text == text).map(|c| c.trigram_score);
+        assert!(score("多钱一米").flatten().is_some(), "{:?}", score("多钱一米"));
+        assert!(rules.candidates.iter().all(|c| c.tag != "[三元备选]"));
+        assert!(marked.candidates.iter().any(|c| c.tag == "[三元备选]"));
+    }
+
+    /// 「接娃」是补充词，三元模型沿主词库检索看不到它，只能逐字拼出来，分数很低：按没有分数算
+    #[test]
+    fn words_unknown_to_the_trigram_have_no_score() {
+        let mut engine = build_test_engine();
+        let words = [("回家", -3.0), ("姐", -3.0), ("挖", -3.0)];
+        engine.set_trigram_lm(Some(small_trigram_lm("unknown-word", &words)));
+        let result = engine.decode("jiewahuijia", AppScene::General, "");
+        let full: Vec<&Candidate> = result.candidates.iter().filter(|c| c.consumed_len == 11).collect();
+        let known = full[0];
+        assert_eq!((known.text.as_str(), known.trigram_score), ("接娃回家", None));
+        assert!(full.iter().any(|c| !c.text.contains("接娃") && c.trigram_score.is_some()), "{full:?}");
     }
 
     #[test]
@@ -2953,6 +2995,28 @@ mod tests {
             let got = evidence(py, text);
             assert!((got - base).abs() < 0.01, "「{text}」的搭配证据 {got} 不该比「豪绅出了钱」的 {base} 多");
         }
+    }
+
+    /// 「得」读 de 时是补语标记，前后两个词不算隔着它搭配，否则「最新｜得｜信息」会凭推出来的搭配排到「最新的信息」前面；
+    /// 读 dei 的「得」是情态词，照旧能连接（「私立｜得｜住校」）
+    #[test]
+    fn test_structural_particle_does_not_bridge_topic_and_predicate() {
+        let engine = build_test_engine();
+        let inferred = |context: &str, py: &str, text: &str| {
+            let out = engine.decode(py, AppScene::General, context);
+            let found = out.candidates.iter().find(|c| c.text == text);
+            found.unwrap_or_else(|| panic!("{context}|{py} 的候选里没有「{text}」")).l1_inferred_colloc_bonus
+        };
+        for (context, py, want) in [
+            ("", "nigenjuzuixindexinxi", "你根据最新的信息"),
+            ("你根据最新", "dexinxi", "的信息"),
+            ("先出一份详细", "dejihua", "的计划"),
+        ] {
+            let out = engine.decode(py, AppScene::General, context);
+            assert_eq!(out.candidates[0].text, want, "{context}|{py}");
+            assert_eq!(inferred(context, py, &want.replace('的', "得")), 0.0, "{context}|{py}");
+        }
+        assert!(inferred("", "silideizhuxiao", "私立得住校") > 3.0);
     }
 
     /// 打印常用输入的前 6 个候选（回归抽查用）：`cargo test -p ime-core dump_top_candidates -- --ignored --nocapture`

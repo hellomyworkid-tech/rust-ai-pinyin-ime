@@ -17,10 +17,10 @@ pub mod openai_client;
 pub mod pinyin_mask;
 
 pub use inprocess::{
-    choose_by_exact_scores, rerank_next_words_by_scores, select_scoring_pool, CandidateScorer,
-    ChooserCallback, ChooserDelivery, ChooserEvent, ChooserHandle, ChooserRequest, HostChooser,
-    ScoreError, NEXT_WORD_LEN_NORM_ALPHA, SCORING_POOL_MAX, choose_with_user_priors,
-    USER_PRIOR_WEIGHT, EXPLICIT_CHOICE_PRIOR_FACTOR, UserMemory, scores_are_usable,
+    choose_by_total, rerank_next_words_by_scores, scores_are_usable, select_scoring_pool,
+    total_scores, CandidateScorer, CandidateScores, CandidateSignals, ChooserCallback, ChooserDelivery, ChooserEvent,
+    ChooserHandle, ChooserRequest, HostChooser, ScoreError, UserMemory,
+    EXPLICIT_CHOICE_PRIOR_FACTOR, NEXT_WORD_LEN_NORM_ALPHA, SCORING_POOL_MAX, USER_PRIOR_WEIGHT,
 };
 pub use local_engine::{AiRerankReport, CachedContextState, OnDeviceAiEngine};
 pub use managed_llm::{BuiltinModelTier, ManagedLocalLlm, MANAGED_LLM_BASE_URL, MANAGED_LLM_PORT};
@@ -79,7 +79,7 @@ pub struct DualModeAiOrchestrator {
     inprocess: Arc<InProcessShared>,
     /// 首选是个人记忆词（`[记忆·N次]`）时，是否连进程内打分器也不请求。
     /// 默认 `false`：打分器给的是精确分数，有上文时把记忆强度当作先验与它一起裁决
-    /// （见 [`inprocess::choose_with_user_priors`]）。设为 `true` 回到「记忆一律挡住大模型」的旧行为，
+    /// （见 [`USER_PRIOR_WEIGHT`]）。设为 `true` 回到「记忆一律挡住大模型」的旧行为，
     /// 评测对照用。调用方给不出首选的记忆强度（为 0）时不管这个开关，照旧挡住，见 [`Self::rerank_with_user_priors`]。
     /// HTTP 路径与宿主选词器不受这个开关影响，宿主选词器另见 `chooser_memory_policy`
     pub memory_blocks_scorer: bool,
@@ -90,14 +90,14 @@ pub struct DualModeAiOrchestrator {
 
 /// 首选是个人记忆词（`[记忆·N次]`）且有上文时，要不要请宿主选词器裁决。
 ///
-/// 进程内打分器给的是精确分数，可以把记忆强度当作先验一起比较（见 [`inprocess::choose_with_user_priors`]）；
+/// 进程内打分器给的是精确分数，可以把记忆强度当作先验一起比较（见 [`USER_PRIOR_WEIGHT`]）；
 /// 宿主选词器（iOS 上是 Apple 的端侧模型）只回答「选哪一个」，没法和记忆强度相加，只能二选一：要么记忆说了算，
 /// 要么模型说了算。同一串拼音在不同上文里要选不同的词（「做实验」/「立下誓言」），记忆说了算时，
 /// 用户用过其中一个之后，这串拼音就再也轮不到模型；模型说了算时，用户一直只用的那个词也会被模型的错误答案换掉。
 ///
 /// 用 `crates/ime-ffi/examples/ffi_session` 模拟：`--chooser-model` 让本地模型（Qwen2.5-0.5B）扮演只答选项的选词器，
 /// `--chooser-noise 0.3` 让它答错三成（答不答错由请求本身的哈希决定，同样的请求总是同样的答案；
-/// 30% 的几行是种子 0–4 五次的范围）。测试与 [`inprocess::choose_with_user_priors`] 相同：
+/// 30% 的几行是种子 0–4 五次的范围）。测试与 [`USER_PRIOR_WEIGHT`] 相同：
 /// 同音异境会话（`alternating_cases.tsv` 连续 4 轮，再换一批上文 `alternating_cases_b.tsv`）、
 /// 习惯词（同一拼音先把一个词用空格连打 8 遍，再在各自上文里打其余的词，共 63 个）、
 /// 教会的词（只算第 1 行经过主动改选的组）、反过来（教会之后，另一个词在它自己明确的上文里），
@@ -275,8 +275,8 @@ impl DualModeAiOrchestrator {
     /// 安装（`Some`）或卸载（`None`）进程内打分器。
     ///
     /// 安装后，只要大模型重排处于开启状态（`cloud_client.config.enabled`），后台任务就改用打分器而不再发起
-    /// HTTP 请求：候选池为 [`select_scoring_pool`]（至多 8 个覆盖整段输入的候选），按 [`choose_by_exact_scores`]
-    /// 决定首选，结果同样写入缓存并触发刷新回调。更新的击键会调用 [`CandidateScorer::cancel`] 让在途的打分中途退出，
+    /// HTTP 请求：候选池为 [`select_scoring_pool`]（至多 [`SCORING_POOL_MAX`] 个覆盖整段输入的候选），
+    /// 按 [`total_scores`] 决定首选，结果同样写入缓存并触发刷新回调。更新的击键会调用 [`CandidateScorer::cancel`] 让在途的打分中途退出，
     /// 同一时刻至多有一个打分任务在执行、一个在排队。
     pub fn set_candidate_scorer(&self, scorer: Option<Arc<dyn CandidateScorer>>) {
         self.inprocess.set_scorer(scorer);
@@ -467,9 +467,7 @@ impl DualModeAiOrchestrator {
         let has_context = !surrounding_context.trim().is_empty();
         let has_lexical_context = surrounding_context.chars().any(char::is_alphabetic);
         let is_chooser = self.inprocess.chooser_is_active();
-        let top_is_fuzzy_l1 = report.candidates.first().is_some_and(|c| {
-            c.tag.starts_with("[纠错") || c.tag.starts_with("[错音·近义")
-        });
+        let top_is_fuzzy_l1 = report.candidates.first().is_some_and(inprocess::is_correction);
         let top_seg_cnt = report.candidates.first().map_or(0, |c| c.segments.len());
         let top_char_cnt = report
             .candidates
@@ -588,61 +586,14 @@ impl DualModeAiOrchestrator {
                     // 为另一个池算出的结果不算命中，在途的旧池任务也要让位。
                     // 指纹放在制表符之前，`invalidate_cache_for_pinyin` 按「\t拼音」后缀清理时照样匹配
                     let pool_hash = inprocess::pool_fingerprint(&pool_texts);
-                    let top_is_fuzzy = pool.first().is_some_and(|c| {
-                        c.tag.starts_with("[纠错") || c.tag.starts_with("[错音·近义")
-                    });
-                    let max_len = pool.first().map(|c| c.consumed_len).unwrap_or(0);
-                    let input_letter_len = pool
-                        .first()
-                        .filter(|c| !c.segment_spans.is_empty())
-                        .map(|c| {
-                            c.segment_spans
-                                .iter()
-                                .map(|s| s.end.saturating_sub(s.start))
-                                .sum()
-                        })
-                        .unwrap_or(max_len);
-                    let top_letters = pool
-                        .first()
-                        .map(|c| inprocess::code_letters_normalized(&c.preedit))
-                        .unwrap_or_default();
-                    let diff_reading_from_top: Vec<bool> =
-                        if top_is_fuzzy || top_letters.is_empty() || top_letters.len() != input_letter_len {
-                            vec![false; pool.len()]
-                        } else {
-                            pool.iter()
-                                .enumerate()
-                                .map(|(i, c)| {
-                                    if i == 0 {
-                                        false
-                                    } else {
-                                        let letters = inprocess::code_letters_normalized(&c.preedit);
-                                        letters.len() == input_letter_len && letters != top_letters
-                                    }
-                                })
-                                .collect()
-                        };
+                    let signals =
+                        pool.iter().map(|c| CandidateSignals::new(c, user_memory(&c.text))).collect();
                     request = Some(InProcessRequest {
                         cache_key: format!("{cache_prefix}:{pool_hash:016x}:{surrounding_context}\t{pinyin_input}"),
                         pinyin_input: pinyin_input.to_string(),
                         surrounding_context: surrounding_context.to_string(),
-                        priors: pool.iter().map(|c| user_memory(&c.text).prior()).collect(),
-                        l1_costs: pool.iter().map(|c| c.l1_cost).collect(),
-                        l1_colloc_bonuses: pool.iter().map(|c| c.l1_colloc_bonus).collect(),
-                        l1_inferred_colloc_bonuses: pool
-                            .iter()
-                            .map(|c| c.l1_inferred_colloc_bonus)
-                            .collect(),
-                        l1_reading_penalties: pool.iter().map(|c| c.l1_reading_penalty).collect(),
-                        diff_reading_from_top,
-                        trigram_scores: pool.iter().map(|c| c.trigram_score).collect(),
-                        is_trigram_supplement: pool
-                            .iter()
-                            .enumerate()
-                            .map(|(i, c)| i >= 8 || c.tag == "[三元备选]")
-                            .collect(),
-                        top_is_fuzzy,
                         pool: pool_texts,
+                        signals,
                     });
                 }
             }
@@ -924,6 +875,7 @@ impl DualModeAiOrchestrator {
                                 syllable_spans: prog_syls,
                                 l1_colloc_bonus: 0.0,
                                 l1_inferred_colloc_bonus: 0.0,
+                                l1_grammar_evidence: 0.0,
                                 l1_reading_penalty: 0.0,
                                 trigram_score: None,
                             },
@@ -1254,6 +1206,7 @@ mod tests {
             syllable_spans: Vec::new(),
             l1_colloc_bonus: 0.0,
             l1_inferred_colloc_bonus: 0.0,
+            l1_grammar_evidence: 0.0,
             l1_reading_penalty: 0.0,
             trigram_score: None,
         }
@@ -1506,6 +1459,7 @@ mod tests {
                 syllable_spans: Vec::new(),
                 l1_colloc_bonus: 0.0,
                 l1_inferred_colloc_bonus: 0.0,
+                l1_grammar_evidence: 0.0,
                 l1_reading_penalty: 0.0,
                 trigram_score: None,
             },
@@ -1523,6 +1477,7 @@ mod tests {
                 syllable_spans: Vec::new(),
                 l1_colloc_bonus: 0.0,
                 l1_inferred_colloc_bonus: 0.0,
+                l1_grammar_evidence: 0.0,
                 l1_reading_penalty: 0.0,
                 trigram_score: None,
             },
@@ -1651,6 +1606,7 @@ mod tests {
             pronunciation_hint: None,
             l1_colloc_bonus: 0.0,
             l1_inferred_colloc_bonus: 0.0,
+            l1_grammar_evidence: 0.0,
             l1_reading_penalty: 0.0,
             trigram_score: None,
         };

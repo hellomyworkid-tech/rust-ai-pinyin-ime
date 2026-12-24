@@ -232,6 +232,7 @@ pub(super) fn collect_full_candidates(
             syllable_spans,
             l1_colloc_bonus: st.colloc_bonus,
             l1_inferred_colloc_bonus: inferred,
+            l1_grammar_evidence: st.grammar_evidence,
             l1_reading_penalty: reading_penalty,
             trigram_score: None,
         });
@@ -1294,6 +1295,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
                         syllable_spans: prog_syls.clone(),
                         l1_colloc_bonus: 0.0,
                         l1_inferred_colloc_bonus: 0.0,
+                        l1_grammar_evidence: 0.0,
                         l1_reading_penalty: 0.0,
                         trigram_score: None,
                     });
@@ -1339,6 +1341,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
                                         syllable_spans: stem_syls,
                                         l1_colloc_bonus: 0.0,
                                         l1_inferred_colloc_bonus: 0.0,
+                                        l1_grammar_evidence: 0.0,
                                         l1_reading_penalty: 0.0,
                                         trigram_score: None,
                                     });
@@ -1404,6 +1407,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
                                         syllable_spans: stem_syls,
                                         l1_colloc_bonus: 0.0,
                                         l1_inferred_colloc_bonus: 0.0,
+                                        l1_grammar_evidence: 0.0,
                                         l1_reading_penalty: 0.0,
                                         trigram_score: None,
                                     });
@@ -1461,6 +1465,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
             syllable_spans: syl_spans,
             l1_colloc_bonus: 0.0,
             l1_inferred_colloc_bonus: 0.0,
+            l1_grammar_evidence: 0.0,
             l1_reading_penalty: if is_full_input && !edge.is_fuzzy {
                 reading_emission_penalty(lexicon, &edge.text, &edge.code_key)
             } else {
@@ -1809,6 +1814,7 @@ pub(super) fn apply_post_ranking_policies(
                     }],
                     l1_colloc_bonus: 0.0,
                     l1_inferred_colloc_bonus: 0.0,
+                    l1_grammar_evidence: 0.0,
                     l1_reading_penalty: 0.0,
                     trigram_score: None,
                 },
@@ -1930,6 +1936,7 @@ pub(super) fn apply_post_ranking_policies(
                             syllable_spans: fallback_syls,
                             l1_colloc_bonus: 0.0,
                             l1_inferred_colloc_bonus: 0.0,
+                            l1_grammar_evidence: 0.0,
                             l1_reading_penalty: 0.0,
                             trigram_score: None,
                         },
@@ -1991,6 +1998,7 @@ pub(super) fn apply_post_ranking_policies(
                     syllable_spans: base_syls,
                     l1_colloc_bonus: 0.0,
                     l1_inferred_colloc_bonus: 0.0,
+                    l1_grammar_evidence: 0.0,
                     l1_reading_penalty: 0.0,
                     trigram_score: None,
                 },
@@ -2056,6 +2064,7 @@ pub(super) fn apply_post_ranking_policies(
                         syllable_spans: base_syls,
                         l1_colloc_bonus: 0.0,
                         l1_inferred_colloc_bonus: 0.0,
+                        l1_grammar_evidence: 0.0,
                         l1_reading_penalty: 0.0,
                         trigram_score: None,
                     },

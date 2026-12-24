@@ -1361,10 +1361,7 @@ mod tests {
 
         // 生成结束后再次打分，上下文自动按需重建，排序不变
         let scores_after = scorer.score("我对天发誓这是我的", &cands).expect("生成后恢复打分");
-        assert_eq!(
-            ime_ai::choose_by_exact_scores(&scores_before, true),
-            ime_ai::choose_by_exact_scores(&scores_after, true)
-        );
+        assert_eq!(ime_ai::choose_by_total(&scores_before).0, ime_ai::choose_by_total(&scores_after).0);
     }
 
     /// 写什么由模型决定，草稿只让它更快：这句话模型每一步都很有把握，照抄的、半对半错的、毫不相干的草稿，

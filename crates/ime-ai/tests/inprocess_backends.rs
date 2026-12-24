@@ -29,6 +29,7 @@ fn cand(text: &str, consumed_len: usize, score: f32) -> Candidate {
         syllable_spans: Vec::new(),
         l1_colloc_bonus: 0.0,
         l1_inferred_colloc_bonus: 0.0,
+        l1_grammar_evidence: 0.0,
         l1_reading_penalty: 0.0,
         trigram_score: None,
     }

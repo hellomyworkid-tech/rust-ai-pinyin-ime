@@ -29,8 +29,8 @@
 //! （另有 `alternating_cases*.tsv`，由 `crates/ime-ffi/examples/ffi_session` 使用。）
 
 use ime_ai::{
-    choose_by_exact_scores, select_scoring_pool, CandidateScorer, DualModeAiOrchestrator, OpenAiCompatibleClient,
-    OpenAiCompatibleConfig, ScoreError, SCORING_POOL_MAX,
+    choose_by_total, select_scoring_pool, total_scores, CandidateScorer, CandidateSignals, DualModeAiOrchestrator,
+    OpenAiCompatibleClient, OpenAiCompatibleConfig, ScoreError, UserMemory, SCORING_POOL_MAX,
 };
 use ime_core::{AppScene, Candidate, ImeCoreEngine};
 use ime_lexicon::CompiledLexicon;
@@ -210,7 +210,9 @@ fn main() {
         eprintln!("加载词库 {} 失败: {e}", lexicon_path.display());
         std::process::exit(1);
     });
-    let engine = ImeCoreEngine::new(lexicon);
+    let mut engine = ImeCoreEngine::new(lexicon);
+    // 与 App 相同：词库旁边有三元模型就用上
+    engine.set_trigram_lm(ImeCoreEngine::load_adjacent_trigram_lm(&lexicon_path));
     println!("[load] 词库 {:.0} ms", t.elapsed().as_secs_f64() * 1e3);
 
     if args.batch_dump.is_some() || args.batch_diff.is_some() {
@@ -822,13 +824,23 @@ fn audit(engine: &ImeCoreEngine, scorer: &LlmScorer, path: &Path, limit: usize) 
             continue;
         }
         let t = Instant::now();
-        let scores = score_pool(scorer, context, &pool);
+        let texts: Vec<String> = pool.iter().map(|c| c.text.clone()).collect();
+        let answer = match scorer.score_for_choice(context, &texts, true) {
+            Ok(answer) => answer,
+            Err(e) => {
+                eprintln!("[warn] 打分失败: {e}");
+                continue;
+            }
+        };
         total_ms += t.elapsed().as_secs_f64() * 1e3;
         scored += 1;
-        let best = pick_with_margin(&scores, 0.0);
+        let scores = &answer.log_likelihood;
+        let best = pick_with_margin(scores, 0.0);
         if best != 0 {
             let gain = scores[best] - scores[0];
-            let applied = choose_by_exact_scores(&scores, !context.trim().is_empty()) != 0;
+            let signals: Vec<_> = pool.iter().map(|c| CandidateSignals::new(c, UserMemory::default())).collect();
+            let totals = total_scores(&answer, &signals, !context.trim().is_empty());
+            let applied = choose_by_total(&totals).0 != 0;
             flips.push((
                 gain,
                 format!(

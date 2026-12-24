@@ -3,7 +3,7 @@
 use crate::backend::{BackendLimits, CancelFlag, GenerateOptions, LmBackend};
 use crate::engine::{ScoreStats, ScoringEngine};
 use crate::LlmError;
-use ime_ai::{CandidateScorer, ScoreError};
+use ime_ai::{CandidateScorer, CandidateScores, ScoreError};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -123,16 +123,17 @@ impl LlmScorer {
         engine.score(context, candidates)
     }
 
-    /// 单遍同时返回各候选基础对数似然与句末 `"。"` 闭合对数概率增量 `(scores, eos_deltas)`
-    pub fn score_with_eos<S: AsRef<str>>(
+    /// 选词用的打分：[`Self::score`] 的对数似然，加上词元数；`sentence_end` 为 `true` 时同一遍里再算句末闭合分
+    pub fn score_for_choice<S: AsRef<str>>(
         &self,
         context: &str,
         candidates: &[S],
-    ) -> Result<(Vec<f64>, Vec<f64>), LlmError> {
+        sentence_end: bool,
+    ) -> Result<CandidateScores, LlmError> {
         let ticket = self.cancel.ticket();
         let mut engine = self.lock();
         self.cancel.begin(ticket);
-        engine.score_with_eos(context, candidates)
+        engine.score_for_choice(context, candidates, sentence_end)
     }
 
     /// 参考实现：每个候选都清空缓存、从头单独解码（慢，约为 [`Self::score`] 的三倍耗时）。
@@ -219,7 +220,7 @@ impl LlmScorer {
 ///
 /// 分数的约定与 [`LlmScorer::score`] 相同，对应 `CandidateScorer::score` 的契约：
 /// - 没有可打分 token 的候选（空候选、其余所有候选的公共前缀）是 `-inf`，调度器永远不会选中它
-///   （`ime_ai::choose_by_exact_scores`）；当前首选是 `-inf` 而别的候选有分数时，调度器会换成其中最高的
+///   （`ime_ai::choose_by_total`）；当前首选是 `-inf` 而别的候选有分数时，调度器会换成其中最高的
 /// - 只有一个候选或所有候选相同时返回全 0
 /// - 不会返回 NaN，也不会返回全是 `-inf` 的结果（调度器把这两种都当作打分失败，见 `ime_ai::scores_are_usable`）
 impl CandidateScorer for LlmScorer {
@@ -228,23 +229,16 @@ impl CandidateScorer for LlmScorer {
     }
 
     fn score(&self, context: &str, candidates: &[String]) -> Result<Vec<f64>, ScoreError> {
-        LlmScorer::score(self, context, candidates).map_err(|e| match e {
-            LlmError::Cancelled => ScoreError::Cancelled,
-            other => ScoreError::Failed(other.to_string()),
-        })
+        LlmScorer::score(self, context, candidates).map_err(score_error)
     }
 
-    fn score_with_eos(
+    fn score_for_choice(
         &self,
         context: &str,
         candidates: &[String],
-    ) -> Result<(Vec<f64>, Option<Vec<f64>>), ScoreError> {
-        LlmScorer::score_with_eos(self, context, candidates)
-            .map(|(scores, eos)| (scores, Some(eos)))
-            .map_err(|e| match e {
-                LlmError::Cancelled => ScoreError::Cancelled,
-                other => ScoreError::Failed(other.to_string()),
-            })
+        sentence_end: bool,
+    ) -> Result<CandidateScores, ScoreError> {
+        LlmScorer::score_for_choice(self, context, candidates, sentence_end).map_err(score_error)
     }
 
     fn cancel(&self) {
@@ -253,6 +247,13 @@ impl CandidateScorer for LlmScorer {
 
     fn hold(&self, held: bool) {
         LlmScorer::hold(self, held);
+    }
+}
+
+fn score_error(e: LlmError) -> ScoreError {
+    match e {
+        LlmError::Cancelled => ScoreError::Cancelled,
+        other => ScoreError::Failed(other.to_string()),
     }
 }
 
@@ -330,24 +331,28 @@ mod tests {
     fn prefix_candidate_is_never_the_orchestrators_pick() {
         let scorer: Arc<dyn CandidateScorer> = Arc::new(LlmScorer::with_backend(Box::new(FakeBackend::with_default_limits())));
         let pool = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<_>>();
+        let pick = |scores: &[f64]| ime_ai::choose_by_total(scores).0;
         for context in ["周末天气不错，我们", "", "他说"] {
-            let has_context = !context.is_empty();
             // 前缀候选排在后面：不会被选中
             let scores = scorer.score(context, &pool(&["去公园玩", "去", "去公元万"])).unwrap();
             assert_eq!(scores[1], f64::NEG_INFINITY);
             assert!(scores[0].is_finite() && scores[2].is_finite(), "{scores:?}");
             assert!(ime_ai::scores_are_usable(&scores));
-            assert_ne!(ime_ai::choose_by_exact_scores(&scores, has_context), 1);
-            assert_ne!(ime_ai::choose_with_user_priors(&scores, &[0.0, 12.0, 0.0], has_context), 1);
+            assert_ne!(pick(&scores), 1);
+            // 个人记忆再强也不会
+            let mut signals = [ime_ai::CandidateSignals::default(); 3];
+            signals[1].memory_prior = 12.0;
+            let answer = ime_ai::CandidateScores { log_likelihood: scores, ..Default::default() };
+            assert_ne!(pick(&ime_ai::total_scores(&answer, &signals, !context.is_empty())), 1);
             // 空候选同理
             let scores = scorer.score(context, &pool(&["去公园玩", "", "去公元万"])).unwrap();
             assert_eq!(scores[1], f64::NEG_INFINITY);
-            assert_ne!(ime_ai::choose_by_exact_scores(&scores, has_context), 1);
+            assert_ne!(pick(&scores), 1);
         }
         // 没有任何候选可比时全 0：调度器保持当前首选
         let scores = scorer.score("上文", &pool(&["候选"])).unwrap();
         assert_eq!(scores, vec![0.0]);
-        assert_eq!(ime_ai::choose_by_exact_scores(&scores, true), 0);
+        assert_eq!(pick(&scores), 0);
     }
 
     #[test]

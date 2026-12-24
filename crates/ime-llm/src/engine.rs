@@ -25,6 +25,7 @@
 
 use crate::backend::{BackendLimits, BatchItem, CancelFlag, DecodeOutcome, GenerateOptions, LmBackend};
 use crate::text;
+use ime_ai::CandidateScores;
 use crate::tree::PrefixTree;
 
 /// 可暂停区段的守卫：创建时进入，析构时离开
@@ -426,65 +427,65 @@ impl<B: LmBackend> ScoringEngine<B> {
 
     /// 批量打分：几个候选相同的开头只解码一次，以前算过的直接用
     pub fn score<S: AsRef<str>>(&mut self, context: &str, candidates: &[S]) -> Result<Vec<f64>, LlmError> {
-        let started = Instant::now();
-        self.stats = ScoreStats { candidates: candidates.len(), ..ScoreStats::default() };
-        if candidates.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.check_cancel()?;
-        let seqs = self.tokenize_candidates(context, candidates)?;
-        self.stats.tokenize_us = started.elapsed().as_micros() as u64;
-        let result = self.score_tokens(&seqs);
-        self.stats.total_us = started.elapsed().as_micros() as u64;
-        result
+        self.score_for_choice(context, candidates, false).map(|scores| scores.log_likelihood)
     }
 
-    /// 单遍批量打分 + 句末 `"。"` 闭合对数概率增量：
-    /// 在同一次批解码中同时返回 `(scores, eos_deltas)`，其中 `scores[i]` 与 [`Self::score`] 逐位等价，
-    /// `eos_deltas[i] = log P("。" | prefix + candidates[i])`（供与三元模型做联合打分，仅每候选多解 1 个 token）。
-    pub fn score_with_eos<S: AsRef<str>>(
+    /// 选词用的打分：[`Self::score`] 的对数似然，加上每个候选的词元数；`sentence_end` 为 `true` 时在同一次批解码里
+    /// 多算句末闭合分 `log P("。" | prefix + candidates[i])`（每个候选只多解 1 个 token，已经以句末标点结尾的不算，记 0）。
+    pub fn score_for_choice<S: AsRef<str>>(
         &mut self,
         context: &str,
         candidates: &[S],
-    ) -> Result<(Vec<f64>, Vec<f64>), LlmError> {
+        sentence_end: bool,
+    ) -> Result<CandidateScores, LlmError> {
         let started = Instant::now();
         self.stats = ScoreStats { candidates: candidates.len(), ..ScoreStats::default() };
         if candidates.is_empty() {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(CandidateScores::default());
         }
         self.check_cancel()?;
-        let prefix = text::lm_scoring_prefix_inprocess(context);
-        let mut seqs = Vec::with_capacity(candidates.len());
-        let mut eos_tails = Vec::with_capacity(candidates.len());
-        for c in candidates {
-            let cand_str = c.as_ref();
-            let base_tokens = self.backend.tokenize(&text::lm_scoring_text(&prefix, cand_str))?;
-            if base_tokens.is_empty() {
-                return Err(LlmError::Tokenize("分词结果为空序列".to_string()));
-            }
-            let already_closed = cand_str
-                .trim_end()
-                .chars()
-                .next_back()
-                .is_some_and(|ch| matches!(ch, '。' | '！' | '？' | '.' | '!' | '?'));
-            let tail = if already_closed || cand_str.trim().is_empty() {
-                Vec::new()
-            } else {
-                let with_period = format!("{cand_str}。");
-                let eos_tokens = self.backend.tokenize(&text::lm_scoring_text(&prefix, &with_period))?;
-                if eos_tokens.len() > base_tokens.len() && eos_tokens[..base_tokens.len()] == base_tokens[..] {
-                    eos_tokens[base_tokens.len()..].to_vec()
-                } else {
-                    Vec::new()
-                }
-            };
-            seqs.push(base_tokens);
-            eos_tails.push(tail);
-        }
+        let seqs = self.tokenize_candidates(context, candidates)?;
+        let tails = if sentence_end {
+            self.tokenize_sentence_ends(context, candidates, &seqs)?
+        } else {
+            vec![Vec::new(); seqs.len()]
+        };
         self.stats.tokenize_us = started.elapsed().as_micros() as u64;
-        let result = self.score_tokens_with_eos(&seqs, &eos_tails);
+        let result = self.score_tokens_with_eos(&seqs, &tails);
         self.stats.total_us = started.elapsed().as_micros() as u64;
-        result
+        let (log_likelihood, ends) = result?;
+        let common = self.stats.common_prefix_tokens;
+        Ok(CandidateScores {
+            log_likelihood,
+            sentence_end: sentence_end.then_some(ends),
+            token_counts: Some(seqs.iter().map(|s| s.len().saturating_sub(common)).collect()),
+        })
+    }
+
+    /// 每个候选后面写上「。」时多出来的 token。已经以句末标点结尾的、空的，和加上「。」会改变前面切法的，返回空
+    fn tokenize_sentence_ends<S: AsRef<str>>(
+        &mut self,
+        context: &str,
+        candidates: &[S],
+        seqs: &[Vec<i32>],
+    ) -> Result<Vec<Vec<i32>>, LlmError> {
+        let prefix = text::lm_scoring_prefix_inprocess(context);
+        let mut tails = Vec::with_capacity(candidates.len());
+        for (candidate, seq) in candidates.iter().zip(seqs) {
+            let candidate = candidate.as_ref();
+            let last = candidate.trim_end().chars().next_back();
+            let closed = last.is_none_or(|ch| matches!(ch, '。' | '！' | '？' | '.' | '!' | '?'));
+            let mut tail = Vec::new();
+            if !closed {
+                let with_period = format!("{candidate}。");
+                let tokens = self.backend.tokenize(&text::lm_scoring_text(&prefix, &with_period))?;
+                if let Some(rest) = tokens.strip_prefix(seq.as_slice()) {
+                    tail = rest.to_vec();
+                }
+            }
+            tails.push(tail);
+        }
+        Ok(tails)
     }
 
     /// 参考实现：每个候选都清空 KV、从头单独解码。结果应与 [`Self::score`] 在数值误差内一致，仅用于校验与对比
@@ -509,12 +510,8 @@ impl<B: LmBackend> ScoringEngine<B> {
     /// 得 `-inf`，前提是至少有一个候选有可打分的 token。这样的候选没有任何 token 参与比较，若记 0 分，
     /// 它会高于所有其它候选（对数概率之和恒不大于 0）而必然胜出，与上文无关；`-inf` 表示「不能选它」。
     /// 只有一个候选、或所有候选完全相同时没有可比较的 token，全部返回 0。
-    pub fn score_tokens(&mut self, seqs: &[Vec<i32>]) -> Result<Vec<f64>, LlmError> {
-        let empty_tails: Vec<Vec<i32>> = vec![Vec::new(); seqs.len()];
-        let (scores, _) = self.score_tokens_with_eos(seqs, &empty_tails)?;
-        Ok(scores)
-    }
-
+    ///
+    /// `eos_tails[i]` 是第 `i` 个候选后面的句末 token，它们的对数概率单独累加，返回 `(得分, 句末增量)`。
     pub fn score_tokens_with_eos(
         &mut self,
         seqs: &[Vec<i32>],
@@ -1154,10 +1151,11 @@ mod tests {
         assert_eq!(engine.score_naive("上文", &["候选", "候选"]).unwrap(), vec![0.0, 0.0]);
 
         // 首个 token 就不同时 shared 取 1：只有一个 token 的候选同样没有可打分的 token
-        let scores = engine.score_tokens(&[vec![1, 2, 3], vec![9, 2, 3], vec![5]]).unwrap();
+        let seqs = [vec![1, 2, 3], vec![9, 2, 3], vec![5]];
+        let (scores, _) = engine.score_tokens_with_eos(&seqs, &vec![Vec::new(); 3]).unwrap();
         assert!(scores[0].is_finite() && scores[1].is_finite());
         assert_eq!(scores[2], f64::NEG_INFINITY);
-        assert_eq!(engine.score_tokens_naive(&[vec![1, 2, 3], vec![9, 2, 3], vec![5]]).unwrap()[2], f64::NEG_INFINITY);
+        assert_eq!(engine.score_tokens_naive(&seqs).unwrap()[2], f64::NEG_INFINITY);
     }
 
     #[test]
@@ -1845,15 +1843,19 @@ mod tests {
     }
 
     #[test]
-    fn score_with_eos_matches_naive_period_delta_and_reuses_cache() {
+    fn sentence_ends_match_the_naive_period_delta_and_reuse_the_cache() {
         let mut engine = engine_with(FakeBackend::new(limits(256, 3, 4)));
         let cands = ["去公园玩", "去公元万", "去公园", "去", "去公园。"];
         let ctx = "周末天气不错，我们";
-        let (scores, eos) = engine.score_with_eos(ctx, &cands).unwrap();
+        let CandidateScores { log_likelihood: scores, sentence_end, token_counts } =
+            engine.score_for_choice(ctx, &cands, true).unwrap();
+        let eos = sentence_end.unwrap();
         assert_clean_state(&engine);
 
         let ref_base = reference(&engine, ctx, &cands);
         assert_scores_eq(&scores, &ref_base);
+        // 词元数从第一处分歧算起（这些候选都以「去」开头）
+        assert_eq!(token_counts.unwrap(), [3, 3, 2, 0, 3]);
 
         // 逐条验证 eos_deltas[i] 与单独追加 `"。"` 后的精确对数概率差完全一致
         let prefix = text::lm_scoring_prefix_inprocess(ctx);
@@ -1876,7 +1878,9 @@ mod tests {
 
         // 紧接着用相同上文再算另一组候选：仍能复用公共前缀 KV 且结果精确
         let cands2 = ["大陆在售", "大路在手"];
-        let (scores2, eos2) = engine.score_with_eos(ctx, &cands2).unwrap();
+        let CandidateScores { log_likelihood: scores2, sentence_end, .. } =
+            engine.score_for_choice(ctx, &cands2, true).unwrap();
+        let eos2 = sentence_end.unwrap();
         assert_clean_state(&engine);
         assert!(engine.stats().reused_tokens > 0);
         assert_scores_eq(&scores2, &reference(&engine, ctx, &cands2));

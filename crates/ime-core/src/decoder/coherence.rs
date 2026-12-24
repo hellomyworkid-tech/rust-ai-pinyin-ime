@@ -103,7 +103,7 @@ pub(super) fn apply_topic_predicate_coherence(ctx: &DecodeContext<'_>, candidate
                         if !mids.is_empty()
                             && !is_de_mod
                             && !is_locative_pp
-                            && !mids.iter().all(|mid| is_prepredicate_bridge_segment(mid))
+                            && !(i + 1..j).all(|k| is_bridge_at(cand, k))
                         {
                             // 介词处所短语前缀（如 `[在]` 或 `[在, 高速]`），继续向后等待处所名词收尾
                             if starts_locative_pp && mids.len() <= 2 {
@@ -190,10 +190,7 @@ pub(super) fn apply_topic_predicate_coherence(ctx: &DecodeContext<'_>, candidate
             }
             // (2) 跨光标前分句末尾话题与当前输入首个实词谓语的相干性（如 `私立好像都要 | zhuxiao`、`账号需要 | zhuxiao`）
             if !ctx_topics.is_empty() && !segs.is_empty() {
-                if let Some(target_idx) = segs
-                    .iter()
-                    .position(|s| !is_prepredicate_bridge_segment(s.as_str()))
-                {
+                if let Some(target_idx) = (0..segs.len()).find(|&k| !is_bridge_at(cand, k)) {
                     let b = segs[target_idx].as_str();
                     if !b.is_ascii()
                         && b.chars().count() >= 2
@@ -302,6 +299,15 @@ pub(super) fn apply_topic_predicate_coherence(ctx: &DecodeContext<'_>, candidate
         }
     }
 
+}
+
+/// 第 `i` 个分词能不能连接前面的话题和后面的谓语。「得」「地」读 de 时是补语、状语的标记，前面是动词、形容词或副词，
+/// 不是话题（「最新｜得｜信息」「正确｜得｜拼音」）；读 dei 的「得」才是情态词。
+#[inline]
+fn is_bridge_at(cand: &Candidate, i: usize) -> bool {
+    let is_particle = matches!(cand.segments[i].as_str(), "得" | "地")
+        && cand.segment_spans.get(i).is_some_and(|sp| sp.code_key == "de");
+    !is_particle && is_prepredicate_bridge_segment(cand.segments[i].as_str())
 }
 
 /// 拆解 3 字「情态/否定/副词单字 + 2 字谓词」融合块（如 `要住校` -> `住校`、`不住校` -> `住校`），

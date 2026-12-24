@@ -147,6 +147,10 @@ pub struct Candidate {
     /// L1 解码路径上获得的句尾构式或间接跨词桥接推测奖励（如跨谓前成分的二跳省略中心语，与直接证据分通道独立受限融合）
     #[serde(skip)]
     pub l1_inferred_colloc_bonus: f32,
+    /// `l1_colloc_bonus` 里由句式规则加上的那部分（离合词拆开「游了半小时｜泳」、谓语前的状语「先｜编译」等，都经词库核实），
+    /// 比「相邻两个词常一起出现」可靠得多，裁决时单独计权
+    #[serde(skip)]
+    pub l1_grammar_evidence: f32,
     /// L1 路径上因使用极端不对称多音词次要读音（如 `bian'yi` → 「便宜」）产生的贝叶斯发射先验罚分（自然对数刻度，供 L2 重排扣除）
     #[serde(skip)]
     pub l1_reading_penalty: f32,
@@ -160,6 +164,8 @@ pub(super) struct BeamState {
     pub(super) edges: Vec<Rc<LatticeEdge>>,
     pub(super) cost: f32,
     pub(super) colloc_bonus: f32,
+    /// `colloc_bonus` 里由句式规则加上的部分，见 [`Candidate::l1_grammar_evidence`]
+    pub(super) grammar_evidence: f32,
 }
 
 impl BeamState {
@@ -351,6 +357,7 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
         edges: Vec::new(),
         cost: 0.0,
         colloc_bonus: 0.0,
+        grammar_evidence: 0.0,
     });
     beam_best_cost[0] = 0.0;
 
@@ -552,6 +559,7 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                         edges: next_edges,
                         cost: new_cost,
                         colloc_bonus: state.colloc_bonus,
+                        grammar_evidence: state.grammar_evidence,
                     });
                 }
                 continue;
@@ -778,6 +786,7 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                         edges: next_edges,
                         cost: state.cost,
                         colloc_bonus: state.colloc_bonus,
+                        grammar_evidence: state.grammar_evidence,
                     });
                 }
                 continue;
@@ -1249,6 +1258,7 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                     edges: next_edges,
                     cost: new_cost,
                     colloc_bonus: state.colloc_bonus + step_colloc,
+                    grammar_evidence: state.grammar_evidence + trans.direct_evidence,
                 });
             }
         }

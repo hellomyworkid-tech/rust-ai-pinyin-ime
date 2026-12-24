@@ -7,10 +7,9 @@ use crate::lattice::{BilingualLattice, EdgeKind, LatticeEdge};
 use ime_lexicon::CompiledLexicon;
 use std::rc::Rc;
 
-/// 「并 / 先 / 刚 / 已… + 动作动词」（如「先+编译」）计入直接搭配证据的分值。
-/// 有上文时，超出死区（`ime-ai` 的 `L1_DIRECT_COLLOC_DEADZONE_WITH_CONTEXT` = 1.10）的 0.60 折算成 3.36 nat：
-/// 挡得住模型的词频偏好（「那我们｜还是先编译」落后「变异」1.5～2.5 nat），也让得过明确的上文
-/// （「病毒｜还是先变异」领先 4.5 nat）。两个常量要一起调
+/// 「并 / 先 / 刚 / 已… + 动作动词」（如「先+编译」）计入句式证据的分值。有上文时在 `ime-ai` 的总分里折成 3.4 nat
+/// （乘 `STRUCTURE_EVIDENCE_WEIGHT_WITH_CONTEXT` = 2.0）：挡得住模型的词频偏好（「那我们｜还是先编译」落后「变异」1.5～2.5 nat），
+/// 也让得过明确的上文（「病毒｜还是先变异」领先 4.5 nat）。两个常量要一起调
 const PREVERB_ACTION_EVIDENCE: f32 = 1.70;
 
 /// 计算相邻两词块（`prev_word` -> `edge`）的构词法与量词-名词搭配奖励，供整句 Beam Search 与逐段分步选词共同复用
