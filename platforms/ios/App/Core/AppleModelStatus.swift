@@ -2,7 +2,7 @@ import Foundation
 import FoundationModels
 
 /// Apple 端侧模型（FoundationModels）此刻能不能用，以及给用户看的解释。
-enum AppleModelStatus: Equatable {
+enum AppleModelStatus: String, Equatable {
     case available
     /// 这台设备不支持 Apple 智能
     case deviceNotEligible
@@ -57,6 +57,31 @@ enum AppleModelStatus: Equatable {
         case .unknown:
             return "系统没有给出明确的状态。键盘每次出现时会再检查一次；不可用时改用已下载并选中的本地模型，没有就按词频和规则选词。"
         }
+    }
+
+    /// 选了 Apple 端侧模型、它却用不上时的提醒：首页「AI 选词路线」的标题和说明。
+    /// 能用时是 nil；`unknown` 也是 nil：刚打开 App、还没查完时就是它，不能先闪一下「不可用」。
+    /// `hasLocalModel`：有没有本地模型可以顶上（和键盘的回退规则一致）
+    func routeNotice(hasLocalModel: Bool) -> (title: String, detail: String)? {
+        let title: String
+        let reason: String
+        switch self {
+        case .available, .unknown:
+            return nil
+        case .deviceNotEligible:
+            title = "Apple 端侧模型不可用"
+            reason = "这台设备或所在地区暂不支持。"
+        case .appleIntelligenceNotEnabled:
+            title = "Apple 端侧模型不可用"
+            reason = "Apple 智能还没有打开，可到系统设置里打开。"
+        case .modelNotReady:
+            title = "Apple 端侧模型准备中"
+            reason = "系统正在准备模型，就绪后自动启用。"
+        }
+        let fallback = hasLocalModel
+            ? "键盘会改用已下载的本地模型。"
+            : "键盘只按词频和规则选词，建议改用本地模型。"
+        return (title, reason + fallback)
     }
 
     /// 语音输入页「AI 整理语音结果」开关下的状态说明（结合本地模型与离线规则回退链）。

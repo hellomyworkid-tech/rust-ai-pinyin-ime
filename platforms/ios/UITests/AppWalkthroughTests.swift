@@ -138,6 +138,22 @@ final class AppWalkthroughTests: XCTestCase {
         shot("07-about-bottom")
     }
 
+    /// 选了 Apple 端侧模型、它却用不上：首页要写明，不能只有一行不起眼的字
+    func testHomePointsOutUnavailableAppleModel() {
+        for (status, expected) in [("deviceNotEligible", "不可用"), ("appleIntelligenceNotEnabled", "不可用"),
+                                   ("modelNotReady", "准备中"), ("available", "（可用）")] {
+            launch(["SIM_APPLE_MODEL": status])
+            tab("AI 选词")
+            tapMode("apple")
+            shot("08-ai-apple-\(status)")
+            tab("首页")
+            let row = element("homeAIRouteStatus")
+            scrollTo(row)
+            XCTAssertTrue(row.label.contains(expected), row.label)
+            shot("08-home-apple-\(status)")
+        }
+    }
+
     func testDownloadPauseResumeFinishDelete() {
         launch(["SIM_DOWNLOAD_SECONDS": "5"])
         tab("AI 选词")

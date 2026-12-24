@@ -251,13 +251,22 @@ private struct AIRouteSection: View {
         return downloads.updatableIDs.contains(id)
     }
 
+    /// 选了 Apple 端侧模型、它却用不上时的提醒，见 `AppleModelStatus.routeNotice`
+    private var appleNotice: (title: String, detail: String)? {
+        guard settings.settings.aiMode == .apple else { return nil }
+        // 和键盘的回退规则一致：选过本地模型就只用那一个，没选过才用任意一个下载好的
+        let hasFallback = settings.settings.localModelID == nil ? hasDownloadedLocalModel : selectedLocalReady
+        return apple.status.routeNotice(hasLocalModel: hasFallback)
+    }
+
     private var currentRouteLabel: String {
         switch settings.settings.aiMode {
         case .local:
             guard selectedLocalReady else { return "本地模型（待下载）" }
             return selectedLocalHasUpdate ? "本地模型（已就绪，有新版）" : "本地模型（已就绪）"
         case .apple:
-            return apple.status.isAvailable ? "Apple 端侧模型（可用）" : "Apple 端侧模型（当前设备不可用）"
+            if let appleNotice { return appleNotice.title }
+            return apple.status.isAvailable ? "Apple 端侧模型（可用）" : "Apple 端侧模型"
         case .off:
             return "已关闭（仅词库与规则）"
         }
@@ -266,16 +275,18 @@ private struct AIRouteSection: View {
     var body: some View {
         Section {
             HStack(spacing: 10) {
-                Image(systemName: "sparkles")
-                    .foregroundStyle(Color.accentColor)
+                Image(systemName: appleNotice == nil ? "sparkles" : "exclamationmark.triangle.fill")
+                    .foregroundStyle(appleNotice == nil ? Color.accentColor : apple.status.tint)
                 VStack(alignment: .leading, spacing: 2) {
                     Text("当前：\(currentRouteLabel)")
                         .font(.subheadline.weight(.semibold))
-                    Text("选词更准优先选本地模型，想省内存免下载可选 Apple 模型。")
+                        .foregroundStyle(appleNotice == nil ? Color.primary : apple.status.tint)
+                    Text(appleNotice?.detail ?? "选词更准优先选本地模型，想省内存免下载可选 Apple 模型。")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
             }
+            .accessibilityElement(children: .combine)
             .accessibilityIdentifier("homeAIRouteStatus")
 
             routeOption(

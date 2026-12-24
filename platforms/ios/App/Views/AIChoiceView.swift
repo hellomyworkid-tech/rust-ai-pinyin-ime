@@ -76,6 +76,17 @@ struct AIChoiceView: View {
 
 // MARK: - Apple 端侧模型
 
+extension AppleModelStatus {
+    /// 状态的颜色：用不了是红色；系统还在准备、或者说不清，过一会儿可能就好，是橙色
+    var tint: Color {
+        switch self {
+        case .available: return .green
+        case .deviceNotEligible, .appleIntelligenceNotEnabled: return .red
+        case .modelNotReady, .unknown: return .orange
+        }
+    }
+}
+
 private struct AppleModelSection: View {
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var apple: AppleModelMonitor
@@ -86,8 +97,10 @@ private struct AppleModelSection: View {
             HStack(spacing: 12) {
                 Image(systemName: apple.status.isAvailable ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
                     .font(.title2)
-                    .foregroundStyle(apple.status.isAvailable ? Color.green : Color.orange)
-                Text(apple.status.title).font(.headline)
+                    .foregroundStyle(apple.status.tint)
+                Text(apple.status.title)
+                    .font(.headline)
+                    .foregroundStyle(apple.status.isAvailable ? Color.primary : apple.status.tint)
             }
             Text(apple.status.explanation).font(.subheadline)
             if apple.status == .appleIntelligenceNotEnabled {

@@ -102,7 +102,8 @@ App/
   只按词频选词，要在「AI 选词」页里点一次「使用」（App Group 里有同名的真模型时则照常可用）。
   在这个模式下删掉选中的假模型，也会改掉真设置里的选择；
   环境变量 `SIM_DOWNLOAD_SECONDS`、`SIM_DOWNLOAD_FAIL=<模型 id>`、`SIM_DOWNLOAD_SHORT=<模型 id>`、
-  `SIM_EXPENSIVE=1`（按蜂窝网络处理）、`SIM_FREE_BYTES=<字节>`（假装剩余空间）、`SIM_EARLIER_MODEL=1`（先放好旧版模型文件，用来走一遍更新）。
+  `SIM_EXPENSIVE=1`（按蜂窝网络处理）、`SIM_FREE_BYTES=<字节>`（假装剩余空间）、`SIM_EARLIER_MODEL=1`（先放好旧版模型文件，用来走一遍更新）、
+  `SIM_APPLE_MODEL=<状态>`（假装 Apple 端侧模型是 `deviceNotEligible`、`appleIntelligenceNotEnabled`、`modelNotReady` 或 `available`）。
   启动参数 `-hostTest` 显示键盘冒烟测试用的宿主（几个类型不同的输入框），由 `HostTestSetup` 准备设置，见「测试」。
 
 ## AI 选词的三种方式

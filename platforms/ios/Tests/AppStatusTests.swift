@@ -34,6 +34,22 @@ final class AppStatusTests: XCTestCase {
         }
     }
 
+    /// 首页的提醒：用不了、还在准备要说清原因和键盘现在用什么；能用或还没查完时不提醒
+    func testHomeNoticeOnlyWhenTheAppleModelCannotBeUsed() throws {
+        for hasLocal in [false, true] {
+            XCTAssertNil(AppleModelStatus.available.routeNotice(hasLocalModel: hasLocal))
+            XCTAssertNil(AppleModelStatus.unknown.routeNotice(hasLocalModel: hasLocal), "刚打开 App 还没查完，不能先闪一下不可用")
+            let blocked = try [AppleModelStatus.deviceNotEligible, .appleIntelligenceNotEnabled]
+                .map { try XCTUnwrap($0.routeNotice(hasLocalModel: hasLocal)) }
+            let waiting = try XCTUnwrap(AppleModelStatus.modelNotReady.routeNotice(hasLocalModel: hasLocal))
+            XCTAssertTrue(blocked.allSatisfy { $0.title.contains("不可用") })
+            XCTAssertFalse(waiting.title.contains("不可用"), "正在准备是暂时的")
+            let details = blocked.map(\.detail) + [waiting.detail]
+            XCTAssertEqual(Set(details).count, details.count, "每种原因要有不同的说明")
+            XCTAssertTrue(details.allSatisfy { $0.contains(hasLocal ? "已下载的本地模型" : "只按词频和规则") })
+        }
+    }
+
     /// 说不清状态时的解释要和键盘的实际做法一致：每次出现时检查一次，用不了就改用下载好的本地模型
     func testUnknownStatusDescribesWhatTheKeyboardActuallyDoes() {
         let text = AppleModelStatus.unknown.explanation

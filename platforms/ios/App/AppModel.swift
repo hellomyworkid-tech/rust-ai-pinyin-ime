@@ -118,6 +118,8 @@ final class AppModel: ObservableObject {
         let skipsLexicon = keyboardBundlesFullLexicon && !arguments.contains("-forceLexiconDownload")
             && LexiconCatalog.installedLexiconURL() == nil
             && LexiconCatalog.installedTrigramLMURL() == nil
+        let apple = AppleModelStatus(rawValue: env["SIM_APPLE_MODEL"] ?? "")
+            .map { status in AppleModelMonitor(read: { status }) } ?? .live()
         #else
         let network = NetworkMonitor()
         let freeSpace: () -> Int64 = { StorageCheck.availableBytes() }
@@ -126,11 +128,12 @@ final class AppModel: ObservableObject {
         let release = LexiconCatalog.current
         let trigramRelease = LexiconCatalog.currentTrigramLM
         let skipsLexicon = false
+        let apple = AppleModelMonitor.live()
         #endif
         let model = AppModel(settings: SettingsStore(), downloads: downloads,
                              lexicon: lexiconDownloads([release, trigramRelease], network: network, freeSpace: freeSpace),
                              voiceASRDownloads: voiceASRDownloads,
-                             apple: .live(), voice: .live(), keyboard: KeyboardInstallMonitor(), network: network,
+                             apple: apple, voice: .live(), keyboard: KeyboardInstallMonitor(), network: network,
                              skipsLexiconAutoDownload: skipsLexicon)
         // 自动下载词库由 AIPinyinApp 的 .task 和回到前台时触发（ensureLexicon 会等传输层查完后台任务）
         return model
