@@ -12,9 +12,9 @@ use std::sync::OnceLock;
 
 /// 表情候选的标签
 pub const EMOJI_TAG: &str = "[表情]";
-/// 英文词库里的词的标签（ime_core 的解码器给纯英文候选打的标签）。英文只跟在这种候选后面：
-/// 原样的字母串、中英混输不跟
-const ENGLISH_TAG: &str = "[英文]";
+/// 英文词库里的词的标签（ime_core 的解码器给纯英文候选打的标签；后一个是固定在第 2 位的）。
+/// 英文只跟在这种候选后面：原样的字母串、中英混输不跟
+const ENGLISH_TAGS: [&str; 2] = ["[英文]", "[黄金英文位]"];
 /// 只看前几个词候选（第一页靠前的位置）
 const SCAN_WORDS: usize = 6;
 /// 每个词后面最多跟几个表情
@@ -60,7 +60,7 @@ pub fn insert_emoji_candidates(candidates: &mut Vec<Candidate>, input_len: usize
         if candidate.consumed_len != input_len
             || is_fuzzy_or_misread
             || matches!(candidate.tag.as_str(), "[联想补全]" | "[记忆联想]")
-            || (english && candidate.tag != ENGLISH_TAG)
+            || (english && !ENGLISH_TAGS.contains(&candidate.tag.as_str()))
         {
             i += 1;
             continue;
@@ -159,7 +159,7 @@ mod tests {
     }
 
     fn english(text: &str, consumed_len: usize) -> Candidate {
-        Candidate { tag: ENGLISH_TAG.to_string(), ..word(text, consumed_len) }
+        Candidate { tag: ENGLISH_TAGS[0].to_string(), ..word(text, consumed_len) }
     }
 
     #[test]

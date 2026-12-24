@@ -1738,19 +1738,19 @@ pub(super) fn apply_post_ranking_policies(
 
     // 黄金第二候选位（Guaranteed 2nd Slot）：
     // 若整个输入串（3~12字母）恰好命中高频英文词表（如 `api`, `data`, `main`, `nice`, `bug`, `app`, `ssh`, `ssd`, `bilibili`）
-    // 且第一候选为中文，则强制将该英文词提升至至多第 2 候选位（下标 1）
+    // 且第一候选为中文，则强制将该英文词提升至至多第 2 候选位（下标 1）。本来就在第 2 位的也打上标签：
+    // 后面大模型换首选、移动其他整句时，凭标签让它留在第 2 位
     if config.golden_second_slot_english && (3..=12).contains(&n) && candidates.len() >= 2 {
         let lower_key = lattice.input.to_ascii_lowercase();
         if let Some(eng_word) = crate::supplement::best_english_exact_text(lexicon, &lower_key) {
             if candidates[0].text != eng_word {
                 if let Some(pos) = candidates.iter().position(|c| c.text == eng_word) {
+                    let mut item = candidates.remove(pos);
+                    item.tag = "[黄金英文位]".to_string();
                     if pos > 1 {
-                        let top_score = candidates[0].final_score;
-                        let mut item = candidates.remove(pos);
-                        item.tag = "[黄金英文位]".to_string();
-                        item.final_score = top_score - 0.08;
-                        candidates.insert(1, item);
+                        item.final_score = candidates[0].final_score - 0.08;
                     }
+                    candidates.insert(1, item);
                 }
             }
         }

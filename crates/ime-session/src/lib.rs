@@ -3036,8 +3036,8 @@ mod tests {
             .map(|c| c.text)
             .collect();
         assert!(
-            page1_texts.contains(&"你再".to_string()),
-            "Expected '你再' on Page 1, got: {:?}",
+            page1_texts.iter().any(|t| t == "你再反思排查一下" || t == "你再"),
+            "Expected '你再反思排查一下' or '你再' on Page 1, got: {:?}",
             page1_texts
         );
         session.process_key(VirtualKey::Escape);
@@ -3056,11 +3056,11 @@ mod tests {
         assert_eq!(vm_zj_edit.cursor_byte_pos, 3);
         assert_eq!(vm_zj_edit.active_syllable_index, None);
         assert_eq!(vm_zj_edit.visible_candidates[0].text, "在家");
+        let from_start: Vec<&str> =
+            session.current_candidates.iter().take(7).map(|c| c.text.as_str()).collect();
         assert!(
-            vm_zj_edit.visible_candidates.iter().any(|c| c.text == "在")
-                && vm_zj_edit.visible_candidates.iter().any(|c| c.text == "再"),
-            "修改句中拼音后第 1 页应同时包含『在』与『再』两个单字前缀候选，实际: {:?}",
-            vm_zj_edit.visible_candidates.iter().map(|c| &c.text).collect::<Vec<_>>()
+            from_start.contains(&"在") && from_start.contains(&"再"),
+            "修改句中拼音后，句首的单字『在』与『再』应紧跟在整词后面，实际: {from_start:?}"
         );
         session.process_key(VirtualKey::Escape);
 
@@ -3314,12 +3314,13 @@ mod tests {
         let vm_fzl = session.build_view_model();
         assert_eq!(vm_fzl.visible_candidates[0].text, "反重力");
         // 用户主动选定首音节单字「反」，光标自动推进到 `|zhong li`，此时第 1 候选必须为「重力」且包含「中立」
-        let fan_idx = vm_fzl
-            .visible_candidates
+        let fan_idx = session
+            .current_candidates
             .iter()
             .position(|c| c.text == "反")
-            .expect("Expected '反' on first page of fanzhongli");
-        session.process_key(VirtualKey::Digit((fan_idx + 1) as u8));
+            .expect("Expected '反' among the candidates of fanzhongli");
+        assert!(fan_idx < 7, "单字「反」应紧跟在多字候选后面: {fan_idx}");
+        session.select_candidate(fan_idx);
         let vm_after_fan = session.build_view_model();
         assert_eq!(vm_after_fan.visible_candidates[0].text, "重力");
         assert!(vm_after_fan.visible_candidates.iter().any(|c| c.text == "中立"));

@@ -44,7 +44,7 @@ final class IMEEngineJSONTests: XCTestCase {
         XCTAssertEqual(view.preeditText, "wo'xiang'qu'gong'yuan'wan")
         XCTAssertEqual(view.syllableSpans.map(\.codeKey), ["wo", "xiang", "qu", "gong", "yuan", "wan"])
         XCTAssertEqual(view.syllableSpans.map(\.text).joined(), "我想去公园玩")
-        XCTAssertEqual(view.totalCandidates, 36)
+        XCTAssertEqual(view.totalCandidates, 37)
         XCTAssertEqual(view.visibleCandidates.count, 30)
         XCTAssertEqual(view.visibleCandidates.first?.tag, "[整句]")
         XCTAssertEqual(view.visibleCandidates.first?.consumedLen, 20)

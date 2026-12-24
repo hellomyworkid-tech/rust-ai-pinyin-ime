@@ -371,14 +371,16 @@ impl DualModeAiOrchestrator {
         });
     }
 
-    /// 把大模型选中的候选提到首位并打上 `[{来源} 优选]` 标签（候选已在首位时只打标签）
-    fn promote_llm_pick(report: &mut AiRerankReport, best_word: &str, short_tag: &str) {
+    /// 把大模型选中的候选提到首位并打上 `[{来源} 优选]` 标签（候选已在首位时只打标签），返回被换下来的首选
+    fn promote_llm_pick(report: &mut AiRerankReport, best_word: &str, short_tag: &str) -> Option<String> {
+        let mut replaced = None;
         if let Some(pos) = report.candidates.iter().position(|c| c.text == best_word) {
             let tag = format!("[{short_tag} 优选]");
             if pos > 0 {
                 let mut picked = report.candidates.remove(pos);
                 picked.ai_boosted = true;
                 picked.tag = tag;
+                replaced = Some(report.candidates[0].text.clone());
                 report.candidates.insert(0, picked);
                 report.top_changed = true;
                 let top_text = report.candidates[0].text.clone();
@@ -390,6 +392,7 @@ impl DualModeAiOrchestrator {
                 report.candidates[0].tag = tag;
             }
         }
+        replaced
     }
 
     /// 注册当后台大模型完成选词仲裁时的 UI 唤醒回调（例如向候选窗发送 `PostMessageW` 触发重绘）
@@ -542,7 +545,10 @@ impl DualModeAiOrchestrator {
             && pinyin_input.len() >= 2
             && report.candidates.len() >= 2;
 
-        let mut llm_backups: Vec<String> = Vec::new();
+        let pinned = Self::pinned_after_top(&report.candidates);
+        // 首选以外的整句，好的在前；和被模型换下来的首选
+        let mut runner_ups: Vec<String> = Vec::new();
+        let mut replaced_top: Option<String> = None;
         if let Some(cache_prefix) = self.inprocess.active_cache_prefix() {
             // 已安装进程内打分器 / 宿主选词器：不走 HTTP。
             // 即使本次击键不需要大模型结果也要走一遍，上一次击键留下的在途工作才会被取消。
@@ -604,12 +610,8 @@ impl DualModeAiOrchestrator {
             if let Some(hit) = cached_hit {
                 // 与 HTTP 路径相同：缓存词必须仍在本次的候选池内才采纳（键里已有候选池指纹，这里是第二道保险）
                 if pool.iter().any(|c| c.text == hit.best) {
-                    Self::promote_llm_pick(&mut report, &hit.best, &hit.short_tag);
-                    for bk in hit.backups {
-                        if bk != hit.best && pool.iter().any(|c| c.text == bk) {
-                            llm_backups.push(bk);
-                        }
-                    }
+                    replaced_top = Self::promote_llm_pick(&mut report, &hit.best, &hit.short_tag);
+                    runner_ups = hit.backups;
                 }
             }
         } else if llm_wanted {
@@ -633,7 +635,7 @@ impl DualModeAiOrchestrator {
                     // 仅当缓存词属于合理候选池时才采纳，防止历史脏缓存把生造拼凑词置顶
                     let is_plausible_pick = plausible.iter().any(|c| c.text == hit.best);
                     if is_plausible_pick {
-                        Self::promote_llm_pick(&mut report, &hit.best, &hit.short_tag);
+                        replaced_top = Self::promote_llm_pick(&mut report, &hit.best, &hit.short_tag);
                     }
                 } else {
                     // 异步投递给后台线程推理（仅传递过滤后的合理候选池）
@@ -657,141 +659,105 @@ impl DualModeAiOrchestrator {
             Self::sync_promoted_prefixes(&mut report.candidates);
         }
 
-        // 在完成端侧 AI 与大模型候选池提取后，剔除未入选的 `[整句备选]`，
-        // 同时保留最多 **2 条** 高置信备选整句（含首选共 3 条整句，按大模型分 / 规则分排序展示在候选栏前五位）：
-        // - 解决审计 4.3「开本地模型后正确整句（如 `daluzaishou` → 大陆在售）已进候选池却从候选栏消失」的问题；
-        // - 优先跳过仅「他/她/它」单字代词差异的重复项，把宝贵的整句槽位留给真正不同的实词整句。
-        if report.candidates.len() > 1 {
-            const MAX_BACKUP_FULL_SENTENCES: usize = 2;
-            let top_text = report.candidates[0].text.clone();
-            let top_len = report.candidates[0].consumed_len;
-
-            let mut chosen_texts: Vec<String> = vec![top_text.clone()];
-            let mut existing_visible_backups = 0usize;
-            for c in report.candidates.iter().take(5).skip(1) {
-                if !matches!(c.tag.as_str(), "[整句备选]" | "[三元备选]" | "[重码整句]")
-                    && c.consumed_len == top_len
-                    && !c.text.is_ascii()
-                    && !c.tag.starts_with("[纠错")
-                    && !chosen_texts.contains(&c.text)
-                {
-                    chosen_texts.push(c.text.clone());
-                    existing_visible_backups += 1;
-                }
-            }
-
-            let mut backup_cands: Vec<(Candidate, bool)> = Vec::new();
-            let mut deferred_pronoun_cands: Vec<(Candidate, bool)> = Vec::new();
-            let needed = MAX_BACKUP_FULL_SENTENCES.saturating_sub(existing_visible_backups);
-
-            if needed > 0 {
-                // 优先按大模型后验分顺序挑取备选整句
-                for bk_text in &llm_backups {
-                    if backup_cands.len() >= needed {
-                        break;
-                    }
-                    if chosen_texts.contains(bk_text) {
-                        continue;
-                    }
-                    if let Some(cand) = Self::pick_llm_runner_up_backup(&report.candidates, Some(bk_text)) {
-                        if Self::is_pronoun_only_clone(&top_text, &cand.text) {
-                            deferred_pronoun_cands.push((cand, true));
-                        } else {
-                            chosen_texts.push(cand.text.clone());
-                            backup_cands.push((cand, true));
-                        }
-                    }
-                }
-                // 其次补充「同前缀末词对比」高置信 `[整句备选]`（如 手机里吗 vs 手机立马、他怎么发火 vs 他怎么发货）
-                if backup_cands.len() < needed {
-                    for cand in Self::pick_tail_contrast_backups(&report.candidates, needed - backup_cands.len(), &chosen_texts) {
-                        if Self::is_pronoun_only_clone(&top_text, &cand.text) {
-                            deferred_pronoun_cands.push((cand, true));
-                        } else {
-                            chosen_texts.push(cand.text.clone());
-                            backup_cands.push((cand, true));
-                        }
-                    }
-                }
-                // 若仍不足，再按 L1 代价/三元分补足高置信 `[整句备选]`（无模型或 LLM 备选不足时同样保留第 2、3 名整句）
-                if backup_cands.len() < needed {
-                    for cand in Self::pick_l1_full_sentence_backups(&report.candidates, needed - backup_cands.len(), &chosen_texts) {
-                        if Self::is_pronoun_only_clone(&top_text, &cand.text) {
-                            deferred_pronoun_cands.push((cand, false));
-                        } else {
-                            chosen_texts.push(cand.text.clone());
-                            backup_cands.push((cand, false));
-                        }
-                    }
-                }
-                // 若非代词备选不足，才用被延后的代词亚军补位
-                for (cand, is_priority) in deferred_pronoun_cands {
-                    if backup_cands.len() >= needed {
-                        break;
-                    }
-                    if !chosen_texts.contains(&cand.text) {
-                        chosen_texts.push(cand.text.clone());
-                        backup_cands.push((cand, is_priority));
-                    }
-                }
-            }
-
-            let mut idx = 0usize;
-            report.candidates.retain(|c| {
-                let is_first = idx == 0;
-                idx += 1;
-                is_first || !matches!(c.tag.as_str(), "[整句备选]" | "[三元备选]")
-            });
-
-            // 将保留下来的备选整句依次插入前 5 位（大模型优选与同前缀末词对比稳放下标 ≤ 3, 4；
-            // 纯 L1/三元通用兜底不挤掉长句第 4 位的高频多字前缀词）
-            let mut inserted = 0usize;
-            for (mut alt, is_priority) in backup_cands {
-                let already_in_top5 = report
-                    .candidates
-                    .iter()
-                    .take(5)
-                    .any(|c| c.text == alt.text);
-                if already_in_top5 {
-                    continue;
-                }
-                if let Some(existing_pos) =
-                    report.candidates.iter().position(|c| c.text == alt.text)
-                {
-                    alt = report.candidates.remove(existing_pos);
-                }
-                if matches!(alt.tag.as_str(), "[整句备选]" | "[三元备选]") {
-                    alt.tag = "[整句]".to_string();
-                }
-                let first_single_or_fuzzy = report
-                    .candidates
-                    .iter()
-                    .enumerate()
-                    .skip(1)
-                    .find(|(_, c)| {
-                        (c.consumed_len < alt.consumed_len
-                            && !c.text.is_ascii()
-                            && c.text.chars().count() == 1)
-                            || c.tag.starts_with("[纠错")
-                    })
-                    .map(|(i, _)| i)
-                    .unwrap_or(report.candidates.len());
-                let max_slot = (3 + inserted).min(4);
-                let insert_at = if is_priority {
-                    first_single_or_fuzzy
-                        .min(max_slot)
-                        .min(report.candidates.len())
-                } else {
-                    first_single_or_fuzzy
-                        .min(if inserted == 0 { 4 } else { 5 })
-                        .min(report.candidates.len())
-                };
-                report.candidates.insert(insert_at, alt);
-                inserted += 1;
+        if runner_ups.is_empty() {
+            runner_ups = Self::runner_ups_without_model(&report.candidates, has_context, user_memory);
+            // 宿主选词器和云端模型只答一句，没有给其余的打分：被换下来的那句最有可能
+            if let Some(text) = replaced_top {
+                runner_ups.retain(|t| *t != text);
+                runner_ups.insert(0, text);
             }
         }
+        Self::place_runner_ups(&mut report.candidates, &pinned, &runner_ups);
 
         report
+    }
+
+    /// 没有模型的分数时的第二、三名：同一个候选池、同一个总分公式（[`total_scores`]），只是缺了模型那几项。
+    /// 用在每次按键的第一帧、没有开模型、以及宿主选词器和云端模型只答了一句的时候。
+    ///
+    /// 词库里的整词排在拼出来的前面：没有模型把关，三元模型又不认识不少整词，
+    /// 「一机器」「一极其」的分会比「已集齐」高
+    fn runner_ups_without_model(
+        candidates: &[Candidate],
+        has_context: bool,
+        user_memory: &dyn Fn(&str) -> UserMemory,
+    ) -> Vec<String> {
+        let pool = select_scoring_pool(candidates);
+        let signals: Vec<CandidateSignals> =
+            pool.iter().map(|c| CandidateSignals::new(c, user_memory(&c.text))).collect();
+        let no_model = CandidateScores { log_likelihood: vec![0.0; pool.len()], ..Default::default() };
+        let totals = total_scores(&no_model, &signals, has_context);
+        let is_composed = |i: usize| pool[i].segments.len() > 1 || signals[i].is_supplement;
+        let mut order: Vec<usize> = (1..pool.len()).collect();
+        order.sort_by(|&a, &b| is_composed(a).cmp(&is_composed(b)).then(totals[b].total_cmp(&totals[a])));
+        let texts: Vec<String> = pool.iter().map(|c| c.text.clone()).collect();
+        inprocess::pick_runner_ups(&texts, &totals, 0, &order)
+    }
+
+    /// 第 2 位已经定好给谁的候选：敲的正好是英文词（`sale`、`mine`）、紧跟首选的联想短语；
+    /// 首选本身是英文时也算，模型把它换成中文（`banana` → 芭娜娜）后它就到第 2 位。要在模型换首选之前记下来
+    fn pinned_after_top(candidates: &[Candidate]) -> Vec<String> {
+        let top_english = candidates.first().filter(|c| c.text.is_ascii());
+        let shown = || candidates.iter().skip(1).filter(|c| !Self::is_spare_sentence(c));
+        let is_exact_english = |c: &&Candidate| c.tag == "[黄金英文位]";
+        let is_completion = |c: &&Candidate| matches!(c.tag.as_str(), "[联想补全]" | "[记忆联想]");
+        let exact_english = shown().filter(is_exact_english);
+        let completions = shown().filter(|c| !is_exact_english(c)).take_while(is_completion);
+        top_english.into_iter().chain(exact_english).chain(completions).map(|c| c.text.clone()).collect()
+    }
+
+    /// 只供打分用的整句：没有选上就不显示
+    fn is_spare_sentence(c: &Candidate) -> bool {
+        matches!(c.tag.as_str(), "[整句备选]" | "[三元备选]")
+    }
+
+    /// 排候选栏的前几位：首选、第二名的整句、一个前缀词、第三名的整句，后面保持原来的顺序。
+    /// `runner_ups` 是第二、三名，好的在前；`pinned`（[`Self::pinned_after_top`]）紧跟首选，排在它们前面。
+    /// 没选上的 `[整句备选]` / `[三元备选]` 只供打分用，从列表里去掉。
+    ///
+    /// 首选错了，最可能对的是第二名，所以紧跟首选；第三名对的次数只有第二名的五分之一，让一个前缀词排在它前面。
+    /// 以前第 2、3 位都是前缀词。6,103 句里前两位就有答案的，从 5,252 句到 5,482 句（关掉模型 4,563 → 5,032）；
+    /// 选到答案要多点的次数，每百句从 63.4 到 60.9（关掉模型 106.5 → 97.0）。
+    fn place_runner_ups(candidates: &mut Vec<Candidate>, pinned: &[String], runner_ups: &[String]) {
+        let Some(top) = candidates.first() else {
+            return;
+        };
+        let top_len = top.consumed_len;
+        // 单字按字频排，英文照敲的显示，两三个字母时多半还没敲完，选定了句首的正在选后面的词：这些都不动
+        let applies = top_len >= 4
+            && !top.text.is_ascii()
+            && top.text.chars().count() > 1
+            && !Self::has_locked_prefix(candidates, top_len);
+        let mut take = |text: &String| {
+            let pos = candidates.iter().skip(1).position(|c| c.text == *text && c.consumed_len == top_len)?;
+            let mut picked = candidates.remove(pos + 1);
+            if Self::is_spare_sentence(&picked) {
+                picked.tag = "[整句]".to_string();
+            }
+            Some(picked)
+        };
+        let (mut front, mut chosen) = (Vec::new(), Vec::new());
+        if applies {
+            front.extend(pinned.iter().filter_map(&mut take));
+            chosen.extend(runner_ups.iter().take(2).filter_map(&mut take));
+        }
+        let mut is_top = true;
+        candidates.retain(|c| std::mem::take(&mut is_top) || !Self::is_spare_sentence(c));
+
+        let mut chosen = chosen.into_iter();
+        front.extend(chosen.next());
+        let mut at = 1 + front.len();
+        candidates.splice(1..1, front);
+        if let Some(third) = chosen.next() {
+            // 有前缀词就让它先。猜用户打错字的候选本来在第 3 位（见 `apply_post_ranking_policies`），
+            // 第三名是拼出来的也让它先：真打错了只能靠它；第三名是词库里的词就不让，拼音没打错时词有用得多
+            let is_word = third.segments.len() <= 1;
+            let goes_first = |c: &Candidate| {
+                (c.consumed_len < top_len && c.text.chars().count() > 1) || (c.tag.starts_with("[纠错") && !is_word)
+            };
+            at += usize::from(candidates.get(at).is_some_and(goes_first));
+            candidates.insert(at.min(candidates.len()), third);
+        }
     }
 
     /// 当 AI 置顶了新的多段整句时，确保其递进前缀（前 N-1 段）与首段词排在旧首选同跨度前缀之前
@@ -903,195 +869,12 @@ impl DualModeAiOrchestrator {
         }
     }
 
-    fn is_pronoun_only_clone(top: &str, other: &str) -> bool {
-        let mut t_iter = top.chars();
-        let mut r_iter = other.chars();
-        let mut diff_count = 0usize;
-        loop {
-            match (t_iter.next(), r_iter.next()) {
-                (Some(a), Some(b)) => {
-                    if a != b {
-                        diff_count += 1;
-                        if !(matches!(a, '他' | '她' | '它') && matches!(b, '他' | '她' | '它')) {
-                            return false;
-                        }
-                    }
-                }
-                (None, None) => return diff_count > 0,
-                _ => return false,
-            }
-        }
-    }
-
     fn has_locked_prefix(candidates: &[Candidate], top_len: usize) -> bool {
         candidates.iter().any(|c| {
             c.consumed_len < top_len
                 && c.tag == "[前缀选词]"
                 && c.segment_spans.first().is_some_and(|s| s.start > 0)
         })
-    }
-
-    /// 从已打分候选列表中提取端侧大模型选出的近分备选整句（跳过已锁定句首前缀、纯英文及纠错项）
-    fn pick_llm_runner_up_backup(
-        candidates: &[Candidate],
-        runner_up_text: Option<&str>,
-    ) -> Option<Candidate> {
-        let ru_text = runner_up_text?;
-        let top = candidates.first()?;
-        if top.consumed_len < 4 || top.text.is_ascii() || ru_text == top.text {
-            return None;
-        }
-        if Self::has_locked_prefix(candidates, top.consumed_len) {
-            return None;
-        }
-        candidates
-            .iter()
-            .skip(1)
-            .find(|c| {
-                c.text == ru_text
-                    && c.consumed_len == top.consumed_len
-                    && !c.text.is_ascii()
-                    && !c.tag.starts_with("[纠错")
-            })
-            .cloned()
-    }
-
-    /// 挑选至多 `limit` 条「前半句与当前首选完全相同、仅末尾中文词同音不同」的高置信 `[整句备选]`
-    fn pick_tail_contrast_backups(
-        candidates: &[Candidate],
-        limit: usize,
-        exclude: &[String],
-    ) -> Vec<Candidate> {
-        if limit == 0 {
-            return Vec::new();
-        }
-        let Some(top) = candidates.first() else {
-            return Vec::new();
-        };
-        if top.consumed_len < 4 || top.text.is_ascii() || top.tag.starts_with("[纠错") {
-            return Vec::new();
-        }
-        if Self::has_locked_prefix(candidates, top.consumed_len) {
-            return Vec::new();
-        }
-        let ref_l1_cost = candidates
-            .iter()
-            .filter(|c| c.consumed_len == top.consumed_len && !c.tag.starts_with("[纠错"))
-            .map(|c| c.l1_cost)
-            .fold(top.l1_cost, f32::min);
-
-        let matches_tail_contrast = |c: &Candidate| -> bool {
-            if c.consumed_len != top.consumed_len || c.text.is_ascii() || c.text == top.text {
-                return false;
-            }
-            if !top.syllable_spans.is_empty() && c.syllable_spans.len() != top.syllable_spans.len() {
-                return false;
-            }
-            if c.segment_spans.len() < 2 {
-                return false;
-            }
-            let Some(last_seg) = c.segment_spans.last() else {
-                return false;
-            };
-            if last_seg.end != top.consumed_len || last_seg.text.is_ascii() {
-                return false;
-            }
-            let last_code_letters = last_seg.code_key.bytes().filter(|&b| b != b'\'').count();
-            if last_code_letters != last_seg.end.saturating_sub(last_seg.start) {
-                return false;
-            }
-            let Some(prefix) = c.text.strip_suffix(last_seg.text.as_str()) else {
-                return false;
-            };
-            if prefix.chars().count() < 2 || !top.text.starts_with(prefix) {
-                return false;
-            }
-            let top_tail = &top.text[prefix.len()..];
-            let last_chars = last_seg.text.chars().count();
-            let top_tail_chars = top_tail.chars().count();
-            top_tail != last_seg.text
-                && ((last_chars >= 2 && top_tail_chars >= 2)
-                    || (last_chars == 1 && top_tail_chars == 1 && c.l1_cost <= ref_l1_cost + 2.5))
-        };
-
-        let mut matched: Vec<Candidate> = candidates
-            .iter()
-            .skip(1)
-            .filter(|c| {
-                matches!(c.tag.as_str(), "[整句备选]" | "[三元备选]" | "[重码整句]")
-                    && c.l1_cost <= ref_l1_cost + 4.8
-                    && !exclude.contains(&c.text)
-                    && matches_tail_contrast(c)
-            })
-            .cloned()
-            .collect();
-        matched.sort_by(|a, b| a.l1_cost.total_cmp(&b.l1_cost));
-        matched.truncate(limit);
-        matched
-    }
-
-    /// 当大模型未启用或返回备选不足时，按 L1 代价补足高置信 `[整句备选]`，防止正确整句在候选栏中完全消失
-    fn pick_l1_full_sentence_backups(
-        candidates: &[Candidate],
-        limit: usize,
-        exclude: &[String],
-    ) -> Vec<Candidate> {
-        if limit == 0 {
-            return Vec::new();
-        }
-        let Some(top) = candidates.first() else {
-            return Vec::new();
-        };
-        if top.consumed_len < 4 || top.text.is_ascii() || top.tag.starts_with("[纠错") {
-            return Vec::new();
-        }
-        if Self::has_locked_prefix(candidates, top.consumed_len) {
-            return Vec::new();
-        }
-        let ref_l1_cost = candidates
-            .iter()
-            .filter(|c| c.consumed_len == top.consumed_len && !c.tag.starts_with("[纠错"))
-            .map(|c| c.l1_cost)
-            .fold(top.l1_cost, f32::min);
-        let best_tri = candidates
-            .iter()
-            .filter(|c| c.consumed_len == top.consumed_len && !c.tag.starts_with("[纠错"))
-            .filter_map(|c| c.trigram_score)
-            .filter(|s| s.is_finite())
-            .fold(f32::NEG_INFINITY, f32::max);
-        let has_tri = best_tri.is_finite();
-        let mut matched: Vec<Candidate> = candidates
-            .iter()
-            .skip(1)
-            .filter(|c| {
-                if !matches!(c.tag.as_str(), "[整句备选]" | "[三元备选]" | "[重码整句]")
-                    || c.consumed_len != top.consumed_len
-                    || c.text.is_ascii()
-                    || c.tag.starts_with("[纠错")
-                    || exclude.contains(&c.text)
-                {
-                    return false;
-                }
-                let l1_close = c.l1_cost <= ref_l1_cost + 2.5;
-                let tri_close = has_tri
-                    && c.trigram_score
-                        .is_some_and(|ts| ts.is_finite() && ts >= best_tri - 3.0);
-                l1_close || tri_close
-            })
-            .cloned()
-            .collect();
-        if has_tri {
-            matched.sort_by(|a, b| {
-                b.trigram_score
-                    .unwrap_or(f32::NEG_INFINITY)
-                    .total_cmp(&a.trigram_score.unwrap_or(f32::NEG_INFINITY))
-                    .then_with(|| a.l1_cost.total_cmp(&b.l1_cost))
-            });
-        } else {
-            matched.sort_by(|a, b| a.l1_cost.total_cmp(&b.l1_cost));
-        }
-        matched.truncate(limit);
-        matched
     }
 }
 
@@ -1254,10 +1037,10 @@ mod tests {
     fn test_ai_flip_keeps_original_top_sentence_as_alternative() {
         let mut ai = DualModeAiOrchestrator::default();
         // L1 首选「现在在研究一下」被端侧语法 AI 推翻为「现在再研究一下」后，原首选整句仍应保留可选
-        let mut backup = synthetic_cand("现在再研究一下", 90.0, &["现在", "再", "研究", "一下"]);
-        backup.tag = "[整句备选]".to_string();
-        let mut noise = synthetic_cand("现在载研究一下", 89.0, &["现在", "载", "研究", "一下"]);
-        noise.tag = "[整句备选]".to_string();
+        let spare = |adverb: &str, score: f32| Candidate {
+            tag: "[整句备选]".to_string(),
+            ..synthetic_cand(&format!("现在{adverb}研究一下"), score, &["现在", adverb, "研究", "一下"])
+        };
         let mut prefix = synthetic_cand("现在", 80.0, &["现在"]);
         prefix.consumed_len = 6;
         let r = ai.rerank(
@@ -1266,16 +1049,151 @@ mod tests {
             AppScene::General,
             vec![
                 synthetic_cand("现在在研究一下", 99.0, &["现在", "在", "研究", "一下"]),
-                backup,
-                noise,
+                spare("再", 90.0),
+                spare("仔", 87.0),
+                spare("载", 88.0),
                 prefix,
             ],
         );
-        let texts: Vec<&str> = r.candidates.iter().map(|c| c.text.as_str()).collect();
-        assert_eq!(texts[0], "现在再研究一下");
-        assert!(texts.contains(&"现在在研究一下"), "被 AI 换下的原首选整句必须保留: {texts:?}");
-        assert!(!texts.contains(&"现在载研究一下"), "未夺冠的整句备选应被剔除: {texts:?}");
-        assert!(texts.contains(&"现在"));
+        // 前缀词排在第二名和第三名之间；第四名以后的整句备选只供打分用，不显示
+        assert_eq!(texts(&r.candidates), ["现在再研究一下", "现在在研究一下", "现在", "现在载研究一下"]);
+    }
+
+    fn texts(candidates: &[Candidate]) -> Vec<&str> {
+        candidates.iter().map(|c| c.text.as_str()).collect()
+    }
+
+    /// 覆盖 `len` 个字母、带标签的候选
+    fn tagged(text: &str, len: usize, cost: f32, tag: &str) -> Candidate {
+        Candidate { consumed_len: len, l1_cost: cost, tag: tag.to_string(), ..synthetic_cand(text, 90.0, &[text]) }
+    }
+
+    /// 按 `rerank_with_user_priors` 的次序走一遍：记下规则定好的位置，模型换首选（`pick`），再排第二、三名
+    fn placed(mut list: Vec<Candidate>, pick: Option<&str>, runner_ups: &[&str]) -> String {
+        let pinned = DualModeAiOrchestrator::pinned_after_top(&list);
+        if let Some(pos) = list.iter().position(|c| Some(c.text.as_str()) == pick) {
+            let picked = list.remove(pos);
+            list.insert(0, picked);
+        }
+        let runner_ups: Vec<String> = runner_ups.iter().map(|t| t.to_string()).collect();
+        DualModeAiOrchestrator::place_runner_ups(&mut list, &pinned, &runner_ups);
+        assert!(list.iter().all(|c| !DualModeAiOrchestrator::is_spare_sentence(c)));
+        texts(&list).join(" ")
+    }
+
+    #[test]
+    fn english_and_completions_keep_second_place() {
+        let list = |english_tag: &str| {
+            vec![
+                tagged("你了", 4, 3.0, "[整句]"),
+                tagged("尼乐", 4, 3.0, "[整句备选]"),
+                tagged("Nile", 4, 3.1, english_tag),
+                tagged("腻了", 4, 6.0, "[词库]"),
+                tagged("拟了", 4, 7.0, "[词库]"),
+                tagged("你", 2, 2.0, "[前缀选词]"),
+            ]
+        };
+        // 模型换了首选也一样
+        assert_eq!(placed(list("[黄金英文位]"), None, &["拟了", "腻了"]), "你了 Nile 拟了 腻了 你");
+        assert_eq!(placed(list("[黄金英文位]"), Some("腻了"), &["你了", "拟了"]), "腻了 Nile 你了 拟了 你");
+        // 不是英文词的照敲字母、续写出来的长词没有这个位置
+        assert_eq!(placed(list("[英文]"), None, &["拟了", "腻了"]), "你了 拟了 腻了 Nile 你");
+
+        // 首选是英文，模型换成了中文
+        let banana = vec![
+            tagged("banana", 6, 1.0, "[英文]"),
+            tagged("bananas", 6, 2.0, "[英文]"),
+            tagged("巴纳纳", 6, 6.0, "[词库]"),
+            tagged("芭娜娜", 6, 6.1, "[词库]"),
+        ];
+        assert_eq!(placed(banana, Some("芭娜娜"), &["巴纳纳"]), "芭娜娜 banana 巴纳纳 bananas");
+
+        let phrase = vec![
+            tagged("这单", 6, 3.0, "[整句]"),
+            tagged("这单生意", 6, 3.5, "[联想补全]"),
+            tagged("这蛋", 6, 6.0, "[整句备选]"),
+            tagged("这", 3, 2.0, "[前缀选词]"),
+        ];
+        assert_eq!(placed(phrase, None, &["这蛋"]), "这单 这单生意 这蛋 这");
+    }
+
+    /// 猜用户打错字的候选：排在词库里的词后面、拼出来的前面；单字前缀词不隔开第二名和第三名
+    #[test]
+    fn corrections_go_between_words_and_composed_runner_ups() {
+        let composed = Candidate {
+            segments: vec!["在".to_string(), "嘉".to_string()],
+            ..tagged("在嘉", 6, 6.0, "[整句备选]")
+        };
+        let list = vec![
+            tagged("在家", 6, 3.0, "[词库]"),
+            tagged("再加", 6, 5.0, "[词库]"),
+            tagged("这家", 6, 5.0, "[纠错 zhe'jia]"),
+            composed,
+            tagged("再嫁", 6, 6.0, "[整句备选]"),
+            tagged("在", 3, 1.0, "[前缀选词]"),
+        ];
+        assert_eq!(placed(list.clone(), None, &["再嫁", "再加"]), "在家 再嫁 再加 这家 在");
+        assert_eq!(placed(list.clone(), None, &["再加", "在嘉"]), "在家 再加 这家 在嘉 在");
+        let without_correction = list.into_iter().filter(|c| c.text != "这家").collect();
+        assert_eq!(placed(without_correction, None, &["再加", "在嘉"]), "在家 再加 在嘉 在");
+    }
+
+    /// 不是整句的列表保持原来的顺序，只去掉不显示的整句备选
+    #[test]
+    fn runner_ups_stay_put_in_lists_that_are_not_sentences() {
+        let check = |list: Vec<Candidate>, runner_up: &str, want: &[&str]| {
+            assert_eq!(placed(list, None, &[runner_up]), want.join(" "));
+        };
+        // 单字按字频
+        check(vec![tagged("双", 6, 1.0, ""), tagged("霜", 6, 2.0, ""), tagged("爽", 6, 3.0, "")], "爽", &["双", "霜", "爽"]);
+        // 照原样敲出来的英文
+        check(vec![tagged("docker", 6, 1.0, ""), tagged("多克", 6, 9.0, ""), tagged("多课", 6, 9.5, "")], "多课", &["docker", "多克", "多课"]);
+        // 只敲了三个字母
+        check(vec![tagged("你啊", 3, 1.0, ""), tagged("你阿", 3, 2.0, ""), tagged("泥阿", 3, 3.0, "[整句备选]")], "你阿", &["你啊", "你阿"]);
+        // 句首已经选定，列表里是后面的词
+        let mut rest = tagged("偶尔", 9, 3.0, "[前缀选词]");
+        rest.segment_spans = vec![ime_core::decoder::SegmentSpan {
+            start: 5,
+            end: 9,
+            text: "偶尔".to_string(),
+            code_key: "ou'er".to_string(),
+        }];
+        check(
+            vec![tagged("胃部偶尔不适", 14, 1.0, ""), rest, tagged("胃部偶尔不是", 14, 2.0, "")],
+            "胃部偶尔不是",
+            &["胃部偶尔不适", "偶尔", "胃部偶尔不是"],
+        );
+        check(Vec::new(), "空", &[]);
+    }
+
+    /// 没有模型时，第二、三名由同一个总分公式排（缺模型那几项）：三元分、读音罚分、个人记忆都算数
+    #[test]
+    fn runner_ups_without_a_model_use_the_same_total() {
+        let with_trigram = |text: &str, cost: f32, trigram: f32| Candidate {
+            trigram_score: Some(trigram),
+            ..tagged(text, 12, cost, "[整句备选]")
+        };
+        let mut top = with_trigram("去冲绳旅游", 10.0, -14.0);
+        top.tag = "[整句]".to_string();
+        let list = vec![top, with_trigram("去充盛旅游", 10.5, -17.0), with_trigram("去虫声旅游", 11.0, -16.0), with_trigram("去重生旅游", 11.5, -15.0)];
+        let rank = |memory: &dyn Fn(&str) -> UserMemory| DualModeAiOrchestrator::runner_ups_without_model(&list, false, memory);
+        assert_eq!(rank(&|_| UserMemory::default()), ["去重生旅游", "去虫声旅游"]);
+        let taught = |text: &str| UserMemory { boost: if text == "去虫声旅游" { 6.5 } else { 0.0 }, explicit: true };
+        assert_eq!(rank(&taught)[0], "去虫声旅游");
+
+        // 词库里的整词排在拼出来的前面，哪怕三元模型不认识它
+        let composed = |text: &str, cost: f32, trigram: f32, parts: &[&str]| Candidate {
+            trigram_score: Some(trigram),
+            segments: parts.iter().map(|p| p.to_string()).collect(),
+            ..tagged(text, 6, cost, "[整句备选]")
+        };
+        let list = vec![
+            composed("以极其", 10.0, -9.0, &["以", "极其"]),
+            composed("一机器", 10.8, -8.0, &["一", "机器"]),
+            tagged("已集齐", 6, 11.1, "[词库]"),
+        ];
+        let order = DualModeAiOrchestrator::runner_ups_without_model(&list, false, &|_| UserMemory::default());
+        assert_eq!(order, ["已集齐", "一机器"]);
     }
 
     #[test]

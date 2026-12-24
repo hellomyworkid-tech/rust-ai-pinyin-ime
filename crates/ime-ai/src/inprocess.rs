@@ -691,29 +691,51 @@ pub fn total_scores(scores: &CandidateScores, signals: &[CandidateSignals], has_
         .collect()
 }
 
-/// 备选整句的总分最多比首选低多少（nat）
-const LLM_BACKUP_MAX_GAP: f64 = 8.5;
-/// 最多留几条备选整句（外层候选栏再去掉只差代词的重码，从中挑至多 2 条展示，含首选共 3 条整句）
-const LLM_BACKUP_MAX_COUNT: usize = 3;
+/// 第三名的总分最多比首选低多少（nat），再低就不显示。落后这么多的第三名，2,351 次里只对了 4 次
+const THIRD_PLACE_MAX_GAP: f64 = 8.5;
 
-/// 按总分选首选：返回最高分的下标，和可以留作备选的下标（分数从高到低）。
-/// 并列时靠前的优先；`-inf` 的候选既不会当选也不会做备选；没有一个有分数、或含 NaN 时保持当前首选。
+/// 按总分选首选：返回最高分的下标，和其余候选的下标（分数从高到低）。
+/// 并列时靠前的优先；`-inf` 的候选既不会当选，也不在其余候选里；没有一个有分数、或含 NaN 时保持当前首选。
 pub fn choose_by_total(totals: &[f64]) -> (usize, Vec<usize>) {
     if totals.iter().any(|t| t.is_nan()) {
         return (0, Vec::new());
     }
     let mut order: Vec<usize> = (0..totals.len()).filter(|&i| totals[i] > f64::NEG_INFINITY).collect();
-    order.sort_by(|&a, &b| totals[b].total_cmp(&totals[a]));
-    let Some(&best) = order.first() else {
+    if order.is_empty() {
         return (0, Vec::new());
+    }
+    order.sort_by(|&a, &b| totals[b].total_cmp(&totals[a]));
+    let best = order.remove(0);
+    (best, order)
+}
+
+/// 挑出候选栏里首选以外的两条整句：第二名和第三名。`order` 是除首选 `best` 外的候选，好的在前。
+///
+/// - 第二名落后再多也要：第 2 位总是整句，模型的结果到来前后，候选栏的样子才不会变来变去；
+/// - 第三名落后太多就不要，位置让给前缀词；
+/// - 「他」「她」「它」同音，换着来能占满两个位置。所以两条备选除了人称还得有别的不同；
+///   内容和首选不同的，人称跟首选一样（首选「他怎么发货」，备选是「它怎么发货」和「他怎么发火」）；
+/// - 英文词和照敲的字母不算，它们的位置另有规定。
+pub(crate) fn pick_runner_ups(pool: &[String], totals: &[f64], best: usize, order: &[usize]) -> Vec<String> {
+    let order: Vec<usize> = order.iter().copied().filter(|&i| !pool[i].is_ascii()).collect();
+    let Some(&first) = order.first() else {
+        return Vec::new();
     };
-    let backups = order[1..]
+    // 「他」「她」「它」看成同一个字，剩下的就是内容
+    let contents: Vec<String> = pool.iter().map(|t| t.replace(['她', '它'], "他")).collect();
+    let person = |i: usize| pool[i].chars().filter(|c| matches!(c, '他' | '她' | '它'));
+    let in_same_person = |i: usize, among: &[usize]| {
+        let same = |&k: &usize| contents[k] == contents[i] && person(k).eq(person(best));
+        if contents[i] == contents[best] { i } else { among.iter().copied().find(same).unwrap_or(i) }
+    };
+    let second = in_same_person(first, &order);
+    let near: Vec<usize> = order
         .iter()
         .copied()
-        .filter(|&i| totals[best] - totals[i] <= LLM_BACKUP_MAX_GAP)
-        .take(LLM_BACKUP_MAX_COUNT)
+        .filter(|&i| contents[i] != contents[second] && totals[best] - totals[i] <= THIRD_PLACE_MAX_GAP)
         .collect();
-    (best, backups)
+    let third = near.first().map(|&i| in_same_person(i, &near));
+    std::iter::once(second).chain(third).map(|i| pool[i].clone()).collect()
 }
 
 /// 去掉全部空白字符（比较候选文本时忽略中英混排的显示用空格）
@@ -856,7 +878,8 @@ struct InProcessState {
     scoring_next_words: Option<(u64, String)>,
 }
 
-/// 大模型仲裁缓存项：同时记录首选冠军与按模型后验分排序的近分备选整句（最多 3 条，供外层候选栏挑出 2 条展示，零额外模型调用）
+/// 大模型裁决的缓存项：首选，和紧随其后的第二、三名（[`pick_runner_ups`]）。
+/// 宿主选词器和云端模型只答首选，`backups` 为空
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct CachedLlmPick {
     pub(crate) best: String,
@@ -1214,7 +1237,7 @@ impl InProcessShared {
                 let has_context = !eff_ctx.trim().is_empty();
                 let totals = total_scores(&scores, &job.signals, has_context);
                 let (pick, backups) = choose_by_total(&totals);
-                let backups = backups.into_iter().map(|i| job.pool[i].clone()).collect();
+                let backups = pick_runner_ups(&job.pool, &totals, pick, &backups);
                 // 即使这次任务已经被更新的击键取代（取消来得太晚），结果对它自己的缓存键仍然正确：
                 // 照常入缓存，只是不触发刷新
                 notify = self.store(
@@ -1826,16 +1849,39 @@ mod tests {
     }
 
     #[test]
-    fn the_highest_total_wins_and_close_ones_are_kept_as_backups() {
+    fn the_highest_total_wins_and_the_rest_follow_in_order() {
         // 直接取最高分，哪怕只高一点；并列时靠前的优先
         assert_eq!(choose_by_total(&[-5.0, -4.9, -9.0]), (1, vec![0, 2]));
         assert_eq!(choose_by_total(&[-3.0, -3.0]), (0, vec![1]));
-        // 备选按分数从高到低，至多 3 条，落后太多的不留
-        assert_eq!(choose_by_total(&[-9.0, -2.0, -4.0, -3.0, -5.0]), (1, vec![3, 2, 4]));
-        assert_eq!(choose_by_total(&[-2.0, -2.0 - LLM_BACKUP_MAX_GAP - 0.1, -4.0]), (0, vec![2]));
+        // 其余的按分数从高到低，落后再多也排在里面
+        assert_eq!(choose_by_total(&[-9.0, -2.0, -4.0, -3.0, -50.0]), (1, vec![3, 2, 0, 4]));
         // 异常输入保持首选
         assert_eq!(choose_by_total(&[]), (0, vec![]));
         assert_eq!(choose_by_total(&[-1.0, f64::NAN, 5.0]), (0, vec![]));
+    }
+
+    #[test]
+    fn second_place_is_always_filled_and_third_place_must_be_worth_it() {
+        let picked = |pool: &[&str], totals: &[f64]| {
+            let pool: Vec<String> = pool.iter().map(|t| t.to_string()).collect();
+            let (best, order) = choose_by_total(totals);
+            pick_runner_ups(&pool, totals, best, &order)
+        };
+        // 第二名落后再多也留着，第三名落后太多就不要
+        let pool = ["去冲绳玩", "去重生玩", "去充盛玩"];
+        assert_eq!(picked(&pool, &[-10.0, -14.0, -12.0]), ["去充盛玩", "去重生玩"]);
+        assert_eq!(picked(&pool, &[-10.0, -10.0 - THIRD_PLACE_MAX_GAP - 0.1, -12.0]), ["去充盛玩"]);
+        assert_eq!(picked(&pool, &[-10.0, -50.0, -40.0]), ["去充盛玩"]);
+        assert!(picked(&pool[..1], &[-10.0]).is_empty());
+        assert_eq!(picked(&["擦呢", "cane", "蚕蛾"], &[-10.0, -11.0, -12.0]), ["蚕蛾"]);
+
+        // 只差「他」「她」「它」的至多占一个位置，不论排在第几；内容不同的，人称跟首选一样
+        let pool = ["他怎么发货", "它怎么发货", "她怎么发货", "它怎么发火", "他怎么发火"];
+        assert_eq!(picked(&pool, &[-10.0, -11.0, -12.0, -13.0, -14.0]), ["它怎么发货", "他怎么发火"]);
+        assert_eq!(picked(&pool, &[-10.0, -13.0, -12.0, -11.0, -14.0]), ["他怎么发火", "她怎么发货"]);
+        assert_eq!(picked(&pool, &[-14.0, -13.0, -12.0, -10.0, -11.0]), ["他怎么发火", "它怎么发货"]);
+        // 候选池里没有人称一样的，就按总分
+        assert_eq!(picked(&pool[..4], &[-10.0, -11.0, -12.0, -13.0]), ["它怎么发货", "它怎么发火"]);
     }
 
     /// 两个候选的模型分一样，前一个的总分比后一个高多少（保留四位小数）

@@ -404,8 +404,9 @@ fn engine_with_input(letters: &str) -> ImeEngine {
 
 /// 评审给出的复现：在已选定的多音节片段里再次改选，解码器给不出任何候选
 fn compose_with_zero_candidates(engine: &ImeEngine) {
-    type_letters(engine, "shyuan");
-    assert_eq!(json(&engine.select_candidate(1))["action"], "update");
+    let typed = type_letters(engine, "shyuan");
+    let prefix = typed["view"]["visible_candidates"].as_array().unwrap().iter().position(|c| c["text"] == "时候");
+    assert_eq!(json(&engine.select_candidate(prefix.expect("前缀词「时候」")))["action"], "update");
     type_letters(engine, "hao");
     assert_eq!(json(&engine.tap_syllable(1))["action"], "update");
     let stuck = json(&engine.select_candidate(1));
@@ -2253,13 +2254,21 @@ fn english_brands_morphology_mixed_sentences_and_raw_fallback_work() {
     for (py, first_want, second_want) in [
         ("bilibili", "哔哩哔哩", "Bilibili"),
         ("ssd", "深深的", "SSD"),
+        ("nile", "你了", "Nile"),
     ] {
         let out = type_letters(&engine, py);
         let cands = out["view"]["visible_candidates"].as_array().unwrap();
         assert_eq!(cands[0]["text"], first_want, "{py} #1");
         assert_eq!(cands[1]["text"], second_want, "{py} #2");
+        assert_eq!(cands[1]["tag"], "[黄金英文位]", "{py} #2");
         engine.reset();
     }
+
+    // 没敲完的拼音不是英文词：照敲的字母排在第二名的整句后面
+    let out = type_letters(&engine, "youxuandesh");
+    let cands = out["view"]["visible_candidates"].as_array().unwrap();
+    let typed = cands.iter().position(|c| c["text"] == "youxuandesh").expect("照敲的字母也要有");
+    assert!(typed >= 2, "照敲的字母不该占第 2 位");
 }
 
 #[test]

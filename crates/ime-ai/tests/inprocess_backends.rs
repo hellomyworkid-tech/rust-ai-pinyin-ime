@@ -742,9 +742,10 @@ fn chooser_request_delivery_cache_and_notify() {
     notified.recv_timeout(WAIT).expect("采纳答复后应触发刷新回调");
 
     let second = rerank(&mut ai, "shiyan", CONTEXT);
-    assert_eq!(second[0].text, "誓言");
     assert_eq!(second[0].tag, "[系统AI 优选]");
     assert!(second[0].ai_boosted);
+    // 宿主只答了一句，其余的没有分数：被换下的首选紧跟在后面，再往后按规则的先后
+    assert_eq!(texts(&second), ["誓言", "实验", "试验", "食盐", "式样", "是"]);
 
     // 缓存命中：不再向宿主发请求；同一编号重复答复被忽略
     assert!(events.recv_timeout(QUIET).is_err());
@@ -945,11 +946,13 @@ fn scorer_takes_priority_over_chooser() {
 #[test]
 fn cached_pick_for_another_pool_is_not_a_hit() {
     let (mut ai, notified) = enabled_orchestrator();
-    let (scorer, started) = FakeScorer::new("誓言", false, true);
+    // 打分器放行才出结果：要查「还在等」，它不能抢先算完
+    let (scorer, started) = FakeScorer::new("誓言", true, true);
     ai.set_candidate_scorer(Some(scorer.clone()));
 
     rerank(&mut ai, "shiyan", CONTEXT);
     assert_eq!(started.recv_timeout(WAIT).unwrap().1, SHIYAN_POOL);
+    scorer.release(1);
     notified.recv_timeout(WAIT).unwrap();
     assert_eq!(rerank(&mut ai, "shiyan", CONTEXT)[0].text, "誓言");
 
@@ -960,6 +963,7 @@ fn cached_pick_for_another_pool_is_not_a_hit() {
     assert_eq!(other[0].text, "食盐");
     assert!(ai.inprocess_result_pending(), "新的候选池应当重新请求");
     assert_eq!(started.recv_timeout(WAIT).unwrap().1, OTHER_POOL);
+    scorer.release(1);
     notified.recv_timeout(WAIT).unwrap();
     let other = ai.rerank("shiyan", CONTEXT, AppScene::General, shiyan_candidates_other_pool()).candidates;
     assert_eq!(other[0].text, "试验");
@@ -972,6 +976,7 @@ fn cached_pick_for_another_pool_is_not_a_hit() {
 
     // 按拼音清理时，两个池的结果一起清掉
     ai.invalidate_cache_for_pinyin("shiyan");
+    scorer.release(2);
     assert_eq!(rerank(&mut ai, "shiyan", CONTEXT)[0].text, "实验");
     notified.recv_timeout(WAIT).unwrap();
     assert_eq!(scorer.calls(), 3);
@@ -1214,6 +1219,21 @@ fn nan_or_all_negative_infinity_scores_count_as_a_failed_scoring() {
     }
 }
 
+/// 第 2、3 名按总分排，被换下的首选没有特殊待遇：总分把它排在最后，它就在后面
+#[test]
+fn runner_ups_follow_the_scores_not_the_replaced_top() {
+    let (mut ai, notified) = enabled_orchestrator();
+    ai.set_candidate_scorer(Some(table_scorer(vec![("实验", -30.0), ("试验", -16.0), ("食盐", -12.0), ("誓言", -10.0)])));
+
+    // 模型的结果还没到：按规则的先后（这里只有代价），首选不变
+    let before = rerank(&mut ai, "shiyan", CONTEXT);
+    assert_eq!(texts(&before), ["实验", "试验", "食盐", "誓言", "式样", "是"]);
+
+    notified.recv_timeout(WAIT).unwrap();
+    let after = rerank(&mut ai, "shiyan", CONTEXT);
+    assert_eq!(texts(&after), ["誓言", "食盐", "试验", "实验", "式样", "是"]);
+}
+
 #[test]
 fn single_negative_infinity_candidate_never_wins() {
     let ninf = f64::NEG_INFINITY;
@@ -1232,7 +1252,8 @@ fn single_negative_infinity_candidate_never_wins() {
     notified.recv_timeout(WAIT).unwrap();
     let after = rerank(&mut ai, "shiyan", CONTEXT);
     assert_eq!(after[0].text, "试验");
-    assert_eq!(after[1].text, "实验", "被换下的原首选仍然可选");
+    assert_eq!(after[1].text, "誓言", "总分第二名");
+    assert!(texts(&after).contains(&"实验"), "被换下的原首选仍然可选");
 
     // 只有首选打得出分：确认首选
     let (mut ai, notified) = enabled_orchestrator();
