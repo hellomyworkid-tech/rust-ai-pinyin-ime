@@ -1844,6 +1844,12 @@ impl ImeCoreEngine {
         self.mark_user_dict_dirty();
     }
 
+    /// 记住用户敲这些键时改过的整句，不分上文（见 `UserDict::record_sentence_choice`）
+    pub fn learn_sentence_choice(&mut self, keys: &str, text: &str, segments: Vec<(usize, usize, usize)>) {
+        self.user_dict.record_sentence_choice(keys, text, segments);
+        self.mark_user_dict_dirty();
+    }
+
     /// 仅学习「上一个词 -> 本词」的个人搭配习惯（句中单字改选时使用）
     pub fn learn_bigram(&mut self, prev_word: &str, text: &str) {
         self.user_dict.record_bigram(prev_word, text);

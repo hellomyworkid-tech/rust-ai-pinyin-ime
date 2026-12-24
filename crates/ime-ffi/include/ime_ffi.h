@@ -148,7 +148,7 @@ void ime_engine_hold_ai(ime_engine *engine, bool held);
 //             "in_ing":true,"en_eng":true,"an_ang":true,"typo_correction":true},
 //    "page_size":30,
 //    "scene":"General",          General | CodeEditor | Chat | Academic | Document
-//    "context_memory":true,      用户在某段上文下主动改选过的词，下次同样的上文直接排首位（默认开）
+//    "context_memory":true,      记住用户改选过的词（同样的上文）和 5 个字以上的整句（不分上文），下次排首位（默认开）
 //    "emoji":true,               常用词候选（中文词，和英文词库里的 ok、lol 等）后面跟上对应的表情
 //                                （默认开；表情候选的 tag 是 "[表情]"，选中只上屏表情）
 //    "memory_blocks_model":false, 个人记忆首选是否连本地模型也不问（默认否：记忆与模型分数一起裁决）

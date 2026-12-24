@@ -562,6 +562,16 @@ const CORRECTION_PENALTY: f64 = 2.0;
 /// 同音异境的会话模拟第 2 轮起仍然全对（只有旧文件第 3 轮错 1 句）。
 ///
 /// 模型判断错误、需要用户纠正、而且上文末尾完全相同的地方，另由上文相关的纠正记忆（`UserDict::record_context_choice`）记住。
+///
+/// 改过的整句（`UserDict::record_sentence_choice`）换了上文再打，用同样的先验：改过一次相当于 4.9 nat。
+/// 同一句换了上文，和同音的另一句出现在自己的上文里，两头都量过（全键盘，Qwen2.5-0.5B）：
+///
+/// | 先验（nat） | 0（没有记忆） | 1.5 | 2.3 | 3.8 | **4.9** | 6.8 |
+/// |---|---|---|---|---|---|---|
+/// | 改过的 7 个字以上的句子，换了上文仍排首位（共 203） | 65 | 117 | 136 | 169 | **182** | 193 |
+/// | 改过一句之后，同音的另一句在自己的上文里排首位（共 30） | 28 | 25 | 24 | 23 | **21** | 15 |
+///
+/// 只差「他」「她」「它」的不在这 30 句里，`ime-session` 给它们的先验少 3 nat，见那里的 `OTHER_PERSON_BOOST_GAP`。
 pub const USER_PRIOR_WEIGHT: f64 = 0.25;
 
 /// 主动改选过（没要首选、点了这个词）的词，个人记忆强度再乘的倍数：最多相当于 9 nat 的先验。
@@ -721,8 +731,7 @@ pub(crate) fn pick_runner_ups(pool: &[String], totals: &[f64], best: usize, orde
     let Some(&first) = order.first() else {
         return Vec::new();
     };
-    // 「他」「她」「它」看成同一个字，剩下的就是内容
-    let contents: Vec<String> = pool.iter().map(|t| t.replace(['她', '它'], "他")).collect();
+    let contents: Vec<String> = pool.iter().map(|t| ignoring_person(t)).collect();
     let person = |i: usize| pool[i].chars().filter(|c| matches!(c, '他' | '她' | '它'));
     let in_same_person = |i: usize, among: &[usize]| {
         let same = |&k: &usize| contents[k] == contents[i] && person(k).eq(person(best));
@@ -736,6 +745,11 @@ pub(crate) fn pick_runner_ups(pool: &[String], totals: &[f64], best: usize, orde
         .collect();
     let third = near.first().map(|&i| in_same_person(i, &near));
     std::iter::once(second).chain(third).map(|i| pool[i].clone()).collect()
+}
+
+/// 「他」「她」「它」看成同一个字，剩下的就是内容。三个字同音，指谁要看上文
+pub fn ignoring_person(text: &str) -> String {
+    text.replace(['她', '它'], "他")
 }
 
 /// 去掉全部空白字符（比较候选文本时忽略中英混排的显示用空格）

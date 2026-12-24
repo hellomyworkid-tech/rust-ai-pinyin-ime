@@ -1239,6 +1239,45 @@ fn explicit_override_is_remembered_for_the_same_context() {
     assert_eq!(top("我对天发誓这是我的").1, "[记忆·上文]");
 }
 
+/// 空输入框里改过的长句：键盘重新打开（换一个引擎）再打，它排在首位；全键盘和九宫格各记各的
+#[test]
+fn a_corrected_sentence_is_remembered_after_the_keyboard_reopens() {
+    let dir = std::env::temp_dir().join(format!("ime-ffi-sentence-{}", std::process::id()));
+    let path = dir.join("user_dict.json");
+    let _ = std::fs::remove_dir_all(&dir);
+    for (t9, keys) in [(false, "womenxiacizaitaolunshiyan"), (true, "9663694224924826586744926")] {
+        let open = || {
+            let engine = ImeEngine::open(&lexicon_path(), Some(&path)).expect("open");
+            engine.configure(&format!(r#"{{"t9_mode":{t9}}}"#)).unwrap();
+            engine
+        };
+        let first = |engine: &ImeEngine| -> (String, String) {
+            let view = type_letters(engine, keys)["view"].clone();
+            engine.reset();
+            let first = &view["visible_candidates"][0];
+            (first["text"].as_str().unwrap().to_string(), first["tag"].as_str().unwrap().to_string())
+        };
+        let engine = open();
+        let shown = first(&engine).0;
+        let length = shown.chars().count();
+        // 点选候选里另一个一样长的整句
+        let candidates = type_letters(&engine, keys)["view"]["visible_candidates"].as_array().unwrap().clone();
+        let index = candidates
+            .iter()
+            .position(|c| c["text"] != shown.as_str() && c["text"].as_str().unwrap().chars().count() == length)
+            .expect("候选里应有另一个整句");
+        let chosen = candidates[index]["text"].as_str().unwrap().to_string();
+        assert_eq!(json(&engine.select_candidate(index))["text"], chosen.as_str());
+        drop(engine);
+
+        let engine = open();
+        assert_eq!(first(&engine), (chosen, "[记忆·整句]".to_string()));
+        engine.configure(r#"{"context_memory":false}"#).unwrap();
+        assert_ne!(first(&engine).1, "[记忆·整句]");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// 真模型的测试一个一个跑：各自都要加载一份模型，同时跑的话 phys_footprint 的读数互相干扰
 static REAL_MODEL_TESTS: Mutex<()> = Mutex::new(());
 

@@ -169,7 +169,7 @@ struct SettingsIn {
     fuzzy: Option<FuzzyIn>,
     page_size: Option<usize>,
     scene: Option<AppScene>,
-    /// 上文相关的纠正记忆（默认开）
+    /// 纠正记忆：记住用户改选过的词和整句（默认开），见 `KeySession::context_memory_enabled`
     context_memory: Option<bool>,
     /// 个人记忆首选是否连本地模型也挡住（默认否；评测对照用）
     memory_blocks_model: Option<bool>,
@@ -399,7 +399,7 @@ impl ImeEngine {
         session.set_page_size(DEFAULT_PAGE_SIZE);
         // 触屏键盘没有 Tab 键，续写建议目前也没有界面
         session.ghost_text_enabled = false;
-        // 用户在某段上文下主动改选过的词，下次同样的上文直接排首位（Windows 版默认不开，这里打开）
+        // 用户改选过的词，下次同样的上文直接排首位；改过的长句换了上文也记得（Windows 版默认不开，这里打开）
         session.context_memory_enabled = true;
         // 像系统键盘那样，常用词候选后面跟上对应的表情（打 mao，「猫」后面是 🐈 🐱）
         session.emoji_candidates_enabled = true;

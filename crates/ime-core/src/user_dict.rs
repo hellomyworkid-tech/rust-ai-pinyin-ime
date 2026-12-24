@@ -36,6 +36,21 @@ impl FileStamp {
     }
 }
 
+/// 主动改选一次，记忆强度加多少
+const EXPLICIT_PICK_BOOST: f32 = 6.5;
+/// 记忆强度的上限
+const MAX_BOOST: f32 = 12.0;
+
+/// 记录超过上限时丢掉较旧的一半，`seq` 取出每条的全局序号
+fn drop_older_half<T>(records: &mut HashMap<String, T>, max: usize, seq: impl Fn(&T) -> u64) {
+    if records.len() > max {
+        let mut seqs: Vec<u64> = records.values().map(&seq).collect();
+        seqs.sort_unstable();
+        let cutoff = seqs[seqs.len() / 2];
+        records.retain(|_, r| seq(r) >= cutoff);
+    }
+}
+
 /// 临时文件名里的计数器：同一进程里的几个写入方（几个引擎、测试里的几个线程）也各用各的临时文件
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -140,6 +155,39 @@ pub struct ContextChoice {
     pub seq: u64,
 }
 
+/// 用户改过的一个整句，见 [`UserDict::sentence_choices`]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SentenceChoice {
+    pub text: String,
+    /// 当时的分段：在按键串里的起点、终点，和字数（不算显示用的空格）。候选里没有这一句时照它拼回来
+    pub segments: Vec<(usize, usize, usize)>,
+    /// 连续几次都改成这一句
+    pub count: u32,
+    /// 记录时的全局序号，越大越新（淘汰时先丢旧的）
+    pub seq: u64,
+}
+
+impl SentenceChoice {
+    /// 记忆强度，和主动改选过同样次数的词一样；不随时间减弱，因为只在敲完全相同的键时才用得上
+    pub fn boost(&self) -> f32 {
+        (self.count as f32 * EXPLICIT_PICK_BOOST).min(MAX_BOOST)
+    }
+
+    /// 每一段都锁定成当时的字：起点 -> (终点, 文字)。分段和文字对不上时是 `None`
+    pub fn pins(&self) -> Option<HashMap<usize, (usize, String)>> {
+        let mut chars = self.text.chars().filter(|c| !c.is_whitespace());
+        let mut pins = HashMap::new();
+        for &(start, end, count) in &self.segments {
+            let text: String = chars.by_ref().take(count).collect();
+            if start >= end || count == 0 || text.chars().count() != count {
+                return None;
+            }
+            pins.insert(start, (end, text));
+        }
+        (chars.next().is_none() && !pins.is_empty()).then_some(pins)
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UserDict {
     /// 键：`code_key \t text` -> 个人词频记录
@@ -157,6 +205,10 @@ pub struct UserDict {
     /// 与 `records` 的区别：只在同样的上文末尾 + 同样的编码下生效，不影响别的上文
     #[serde(default)]
     pub context_choices: HashMap<String, ContextChoice>,
+    /// 键：敲的键（全键盘是字母，九宫格是数字，连同分隔符）-> 用户改过的整句，不分上文。
+    /// `records` 不收长句，`context_choices` 只认同样的上文；没有这一份，空输入框里改过的长句再打一遍还是错的
+    #[serde(default)]
+    pub sentence_choices: HashMap<String, SentenceChoice>,
     /// 内存派生索引：完整拼音 T9 数字串 -> `records` 键列表（O(1) 召回，避免逐键全表扫描与重复转码）
     #[serde(skip)]
     t9_index: HashMap<String, Vec<String>>,
@@ -177,6 +229,7 @@ impl UserDict {
             decay_lambda: 0.000_001_1, // 约 7 天半衰期
             next_seq: 1,
             context_choices: HashMap::new(),
+            sentence_choices: HashMap::new(),
             t9_index: HashMap::new(),
             bigram_by_prev: HashMap::new(),
             version: 0,
@@ -260,12 +313,39 @@ impl UserDict {
             },
         );
         self.version = self.version.wrapping_add(1);
-        if self.context_choices.len() > Self::MAX_CONTEXT_CHOICES {
-            let mut seqs: Vec<u64> = self.context_choices.values().map(|c| c.seq).collect();
-            seqs.sort_unstable();
-            let cutoff = seqs[seqs.len() / 2];
-            self.context_choices.retain(|_, c| c.seq >= cutoff);
+        drop_older_half(&mut self.context_choices, Self::MAX_CONTEXT_CHOICES, |c| c.seq);
+    }
+
+    /// 几个字以上算整句。更短的是词，由 `records` 记
+    pub const SENTENCE_CHOICE_MIN_CHARS: usize = 5;
+    /// 整句记忆的条数上限，超出时丢掉较旧的一半
+    pub const MAX_SENTENCE_CHOICES: usize = 1000;
+
+    /// 记住「敲这些键时，用户没要显示的首选，定下来的是 `text`」。改成别的会覆盖旧记录。
+    /// 太短的、英文、残片都不记。`segments` 见 [`SentenceChoice::segments`]
+    pub fn record_sentence_choice(&mut self, keys: &str, text: &str, segments: Vec<(usize, usize, usize)>) {
+        let length = text.chars().filter(|c| !c.is_whitespace()).count();
+        if length < Self::SENTENCE_CHOICE_MIN_CHARS || text.is_ascii() || Self::is_polluted_entry(keys, text) {
+            return;
         }
+        let earlier = self.sentence_choices.get(keys).filter(|c| c.text == text).map_or(0, |c| c.count);
+        self.next_seq = self.next_seq.wrapping_add(1);
+        self.sentence_choices.insert(
+            keys.to_string(),
+            SentenceChoice {
+                text: text.to_string(),
+                segments,
+                count: earlier.saturating_add(1),
+                seq: self.next_seq,
+            },
+        );
+        self.version = self.version.wrapping_add(1);
+        drop_older_half(&mut self.sentence_choices, Self::MAX_SENTENCE_CHOICES, |c| c.seq);
+    }
+
+    /// 用户敲这些键时改过的整句
+    pub fn sentence_choice(&self, keys: &str) -> Option<&SentenceChoice> {
+        self.sentence_choices.get(keys)
     }
 
     /// 用户曾在这段上文下为这个编码改选的词
@@ -518,9 +598,9 @@ impl UserDict {
 
         let elapsed = now_secs.saturating_sub(rec.last_updated_secs) as f32;
         let decayed = rec.dynamic_score * (-self.decay_lambda * elapsed).exp();
-        // 主动改选（没要首选、或分段选出与原句不同的词）给予更高单次权重（+6.5），使用户改选的字词句立即晋升首选
-        let delta = if is_explicit_override { 6.5 } else { 2.8 };
-        rec.dynamic_score = (decayed + delta).min(12.0);
+        // 主动改选（没要首选、或分段选出与原句不同的词）给予更高单次权重，使用户改选的字词句立即晋升首选
+        let delta = if is_explicit_override { EXPLICIT_PICK_BOOST } else { 2.8 };
+        rec.dynamic_score = (decayed + delta).min(MAX_BOOST);
         rec.last_updated_secs = now_secs;
         rec.commit_count += 1;
         rec.last_seq = cur_seq;
@@ -1243,6 +1323,78 @@ mod tests {
         let old: UserDict = serde_json::from_value(value).unwrap();
         assert!(old.context_choices.is_empty());
         assert_eq!(old.records.len(), 1);
+    }
+
+    #[test]
+    fn test_sentence_choice_ignores_context_and_can_be_pieced_together_again() {
+        let mut udict = UserDict::new();
+        let keys = "womenxiacizaijian";
+        udict.record_sentence_choice(keys, "我们下次再见", vec![(0, 5, 2), (5, 10, 2), (10, 17, 2)]);
+        // 和主动改选过一次的词一样重
+        udict.record_commit_ex("xiaci", "下次", None, true);
+        let choice = udict.sentence_choice(keys).unwrap();
+        assert_eq!((choice.text.as_str(), choice.count), ("我们下次再见", 1));
+        assert!((choice.boost() - udict.user_boost("xiaci", "下次")).abs() < 0.01);
+        let mut pins: Vec<_> = choice.pins().unwrap().into_iter().collect();
+        pins.sort();
+        let pin = |start, end, text: &str| (start, (end, text.to_string()));
+        assert_eq!(pins, [pin(0, 5, "我们"), pin(5, 10, "下次"), pin(10, 17, "再见")]);
+        // 不进词表：不参与联想、简拼和语音词表
+        assert_eq!(udict.records.len(), 1);
+        assert_eq!(udict.sentence_choice("womenxiacizai"), None);
+
+        // 又改成这一句：更牢，但有上限；改成别的：覆盖，从头算
+        for _ in 0..3 {
+            udict.record_sentence_choice(keys, "我们下次再见", vec![(0, 17, 6)]);
+        }
+        let choice = udict.sentence_choice(keys).unwrap();
+        assert_eq!((choice.count, choice.boost()), (4, 12.0));
+        udict.record_sentence_choice(keys, "我们下次在建", vec![(0, 17, 6)]);
+        assert_eq!(udict.sentence_choice(keys).unwrap().count, 1);
+        assert_eq!(udict.sentence_choices.len(), 1);
+    }
+
+    #[test]
+    fn test_sentence_choice_keeps_only_whole_sentences() {
+        let mut udict = UserDict::new();
+        udict.record_sentence_choice("wenzhaiji", "文摘集", vec![(0, 9, 3)]);
+        udict.record_sentence_choice("goodmorning", "good morning", vec![(0, 11, 11)]);
+        udict.record_sentence_choice("keyiyouhuadedif", "可以优化的地 f", vec![(0, 15, 7)]);
+        assert!(udict.sentence_choices.is_empty());
+        // 九宫格按数字记；中英混排的空格不算字数
+        udict.record_sentence_choice("9426426648", "这个 APP 好用", vec![(0, 4, 2), (4, 7, 3), (7, 10, 2)]);
+        let pins = udict.sentence_choice("9426426648").unwrap().pins().unwrap();
+        assert_eq!(pins[&4], (7, "APP".to_string()));
+        assert_eq!(pins[&7], (10, "好用".to_string()));
+
+        // 分段和文字对不上（文件被改坏）：不拼
+        let broken = |segments| SentenceChoice { text: "我们下次再见".into(), segments, count: 1, seq: 1 };
+        assert_eq!(broken(vec![(0, 5, 2)]).pins(), None);
+        assert_eq!(broken(vec![(0, 5, 2), (5, 17, 9)]).pins(), None);
+        assert_eq!(broken(vec![(5, 5, 6)]).pins(), None);
+        assert_eq!(broken(vec![]).pins(), None);
+    }
+
+    #[test]
+    fn test_sentence_choices_are_bounded_and_survive_a_json_round_trip() {
+        let mut udict = UserDict::new();
+        let total = UserDict::MAX_SENTENCE_CHOICES + 10;
+        for i in 0..total {
+            udict.record_sentence_choice(&format!("9426{i:06}"), "我们下次再见", vec![(0, 10, 6)]);
+        }
+        assert!(udict.sentence_choices.len() <= UserDict::MAX_SENTENCE_CHOICES);
+        assert!(udict.sentence_choices.len() >= UserDict::MAX_SENTENCE_CHOICES / 2);
+        assert!(udict.sentence_choice(&format!("9426{:06}", total - 1)).is_some());
+        assert!(udict.sentence_choice("9426000000").is_none());
+
+        let json = serde_json::to_string(&udict).unwrap();
+        let loaded: UserDict = serde_json::from_str(&json).unwrap();
+        assert_eq!(loaded.sentence_choices, udict.sentence_choices);
+        // 旧版本写出的文件里没有这个字段
+        let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        value.as_object_mut().unwrap().remove("sentence_choices");
+        let old: UserDict = serde_json::from_value(value).unwrap();
+        assert!(old.sentence_choices.is_empty());
     }
 
     #[test]

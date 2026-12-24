@@ -8,10 +8,11 @@
 //! 3. **候选框视图模型 (`CandidateWindowViewModel`)**：分页候选、Preedit 拼音串与 AI 语境提示标签。
 //! 4. **触屏键盘入口**：按下标选词、设置页大小、由宿主注入光标前文本、直接设置场景、取消组合与查询组合状态。
 
+use ime_ai::inprocess::ignoring_person;
 use ime_ai::{DualModeAiOrchestrator, OpenAiCompatibleConfig, UserMemory};
 
 pub mod emoji;
-use ime_core::user_dict::UserWordRecord;
+use ime_core::user_dict::{SentenceChoice, UserWordRecord};
 use ime_core::{AppScene, Candidate, FuzzyPinyinConfig, ImeCoreEngine, SegmentSpan, T9SyllableOption};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -301,6 +302,16 @@ fn user_memory(
         .fold(direct, |best, m| if m.prior() > best.prior() { m } else { best })
 }
 
+/// 和改过的整句只差在「他」「她」「它」的句子，记忆强度比那一句少多少（折算成先验是 3 nat）。
+///
+/// 内容一样、只是指谁不同，上文说得清楚时该听上文的。改过一句之后（Qwen2.5-0.5B，全键盘）：
+///
+/// | 差距（nat） | 0 | 1 | 2 | **3** | 只有改过的那句有记忆 |
+/// |---|---|---|---|---|---|
+/// | 上文看不出是谁，首选还是改过的那句（共 65） | 18 | 36 | 51 | **58** | 64 |
+/// | 上文说明是另一个人，首选换成另一句（共 13） | 11 | 11 | 9 | **8** | 2 |
+const OTHER_PERSON_BOOST_GAP: f32 = 4.0;
+
 /// 去掉全部空白字符（比较整句与词块时忽略中英混排的显示用空格）
 fn strip_whitespace(text: &str) -> String {
     text.chars().filter(|c| !c.is_whitespace()).collect()
@@ -350,8 +361,10 @@ pub struct KeySession {
     pub last_syllable_spans: Vec<SegmentSpan>,
     /// 是否启用 AI Ghost Text 续写（按 Tab 采纳）。全局版默认关闭，避免在真实应用中劫持 Tab 键
     pub ghost_text_enabled: bool,
-    /// 是否启用「上文相关的纠正记忆」：用户在某段上文下没要首选、改选了别的整词时，记住这次选择，
-    /// 以后在同样的上文末尾输入同样的拼音就直接把它排在首位（标签 `[记忆·上文]`，大模型不再改动它）。
+    /// 是否启用纠正记忆：用户没要首选、改成了别的词或整句（点选的，或者一段段拼出来的）时，记住这次选择。
+    /// - 以后在同样的上文末尾输入同样的拼音，直接把它排在首位（标签 `[记忆·上文]`，大模型不再改动它）；
+    /// - 5 个字以上的整句换了上文也排在首位（标签 `[记忆·整句]`）：没有上文时就是它，有上文时大模型把这份记忆当先验再裁决。
+    ///
     /// 默认关闭（Windows 版行为不变），iOS 键盘打开
     pub context_memory_enabled: bool,
     /// 是否在常用词候选后面跟上对应的表情（见 [`emoji`]）。默认关闭（Windows 版行为不变），iOS 键盘打开
@@ -1831,6 +1844,30 @@ impl KeySession {
         out
     }
 
+    /// 用户改过的整句不在候选里（当时是一段段拼出来的）：照当时的分段把每一段都锁定，再解码一次拼回来。
+    /// 九宫格下用户锁定了音节时不拼，免得越过锁定的读音
+    fn rebuild_corrected_sentence(&self, choice: &SentenceChoice, context: &str) -> Option<Candidate> {
+        if !self.t9_locked_syllables.is_empty() {
+            return None;
+        }
+        let pins = choice.pins()?;
+        let decoded = if self.is_t9_composing() {
+            self.core.decode_t9_with_pins_anchors_and_touches(
+                &self.input_buffer,
+                self.active_scene,
+                context,
+                &pins,
+                &self.t9_locked_syllables,
+                &self.t9_soft_anchors,
+                &self.t9_touch_hints,
+            )
+        } else {
+            self.core.decode_with_pins(&self.input_buffer, self.active_scene, context, &pins)
+        };
+        let n = self.input_buffer.len();
+        decoded.candidates.into_iter().find(|c| c.consumed_len == n && c.text == choice.text)
+    }
+
     pub fn recompute_candidates(&mut self) {
         self.cursor_pos = self.cursor_pos.min(self.input_buffer.len());
         let context: &str = self
@@ -1874,9 +1911,17 @@ impl KeySession {
         };
         let code = top_pinyin_owned.as_str();
         let mut l1_candidates = l1.candidates;
+        // 用户敲这些键时改过的整句
+        let mut corrected: Option<&SentenceChoice> = None;
         if self.context_memory_enabled && self.pinned_segments.is_empty() {
             let n = self.input_buffer.len();
-            if is_t9 {
+            corrected = user_dict.sentence_choice(&self.input_buffer);
+            let position_of = |list: &[Candidate], text: &str| list.iter().position(|c| c.consumed_len == n && c.text == text);
+            if let Some(choice) = corrected.filter(|choice| position_of(&l1_candidates, &choice.text).is_none()) {
+                l1_candidates.extend(self.rebuild_corrected_sentence(choice, context));
+            }
+            // 用户曾在同样的上文末尾为这串拼音改选过：直接把那个词放到首位
+            let same_context = if is_t9 {
                 // 九宫格下按各合法全长候选自身的拼音读音（如 `zhedan` / `nadan` / `xiantianqi`）匹配上文纠正记忆：
                 // 1) 仅从已通过当前显式分词与音节锁定校验的 `l1_candidates` 中挑选，绝不越过锁定音节；
                 // 2) 若多条异读候选都曾在该上文改选过，取全局序号 `seq` 最新的一条晋升首位。
@@ -1902,27 +1947,22 @@ impl KeySession {
                         }
                     }
                 }
-                if let Some((pos, _)) = best_ctx_hit {
-                    let mut item = l1_candidates.remove(pos);
-                    item.tag = "[记忆·上文]".to_string();
-                    item.final_score = 150.0;
-                    let top_text = item.text.clone();
-                    l1_candidates.insert(0, item);
-                    l1_candidates.retain(|c| c.tag != "[联想补全]" || c.text.starts_with(&top_text));
-                }
-            } else if let Some(chosen) = user_dict.context_choice(context, code) {
-                // 全键盘：用户曾在同样的上文末尾为这串拼音改选过，直接把那个词放到首位
-                if let Some(pos) = l1_candidates
-                    .iter()
-                    .position(|c| c.consumed_len == n && c.text == chosen)
-                {
-                    let mut item = l1_candidates.remove(pos);
-                    item.tag = "[记忆·上文]".to_string();
-                    item.final_score = 150.0;
-                    let top_text = item.text.clone();
-                    l1_candidates.insert(0, item);
-                    l1_candidates.retain(|c| c.tag != "[联想补全]" || c.text.starts_with(&top_text));
-                }
+                best_ctx_hit.map(|(pos, _)| pos)
+            } else {
+                user_dict.context_choice(context, code).and_then(|text| position_of(&l1_candidates, text))
+            };
+            // 换了上文（或者根本没有上文）：整句照样先排首位。有上文时大模型会带着这份记忆再裁决一次
+            let hit = same_context.map(|pos| (pos, "[记忆·上文]")).or_else(|| {
+                let pos = position_of(&l1_candidates, &corrected?.text)?;
+                Some((pos, "[记忆·整句]"))
+            });
+            if let Some((pos, tag)) = hit {
+                let mut item = l1_candidates.remove(pos);
+                item.tag = tag.to_string();
+                item.final_score = 150.0;
+                let top_text = item.text.clone();
+                l1_candidates.insert(0, item);
+                l1_candidates.retain(|c| c.tag != "[联想补全]" || c.text.starts_with(&top_text));
             }
         }
         // T9 下为每个全长候选保留其自身规范化拼音读音，确保端侧大模型也能读到跨读音候选的真实个人记忆先验
@@ -1960,7 +2000,15 @@ impl KeySession {
                 v.extend(user_dict.prefix_matches(code));
                 v
             });
-            user_memory(user_dict, eff_code, text, recalled)
+            let word = user_memory(user_dict, eff_code, text, recalled);
+            let sentence = match corrected {
+                Some(choice) if choice.text == text => UserMemory { boost: choice.boost(), explicit: true },
+                Some(choice) if ignoring_person(&choice.text) == ignoring_person(text) => {
+                    UserMemory { boost: choice.boost() - OTHER_PERSON_BOOST_GAP, explicit: true }
+                }
+                _ => UserMemory::default(),
+            };
+            if sentence.prior() > word.prior() { sentence } else { word }
         };
         let l2 = self.ai.rerank_with_user_priors(
             code,
@@ -2319,6 +2367,9 @@ impl KeySession {
             self.core
                 .commit_candidate_ex(&full_syl_code, &full_text, None, changed_by_user);
         }
+        if changed_by_user {
+            self.learn_correction(&full_code, &full_text, &full_segments);
+        }
         if has_pins {
             for pair in full_segments.windows(2) {
                 self.core.learn_bigram(&pair[0].text, &pair[1].text);
@@ -2342,6 +2393,21 @@ impl KeySession {
             committed_text: full_text,
             ghost_text: ghost,
         }
+    }
+
+    /// 用户没要显示的首选，这串拼音定下来的是 `text`（点选的，或者一段段拼出来的）：
+    /// 记住在这段上文下是它；够长的整句另外不分上文记一份
+    fn learn_correction(&mut self, code: &str, text: &str, segments: &[SegmentSpan]) {
+        if !self.context_memory_enabled || code.is_empty() {
+            return;
+        }
+        let context = self.context_before_cursor().to_string();
+        self.core.learn_context_choice(&context, code, text);
+        let segments = segments
+            .iter()
+            .map(|s| (s.start, s.end, s.text.chars().filter(|c| !c.is_whitespace()).count()))
+            .collect();
+        self.core.learn_sentence_choice(&self.input_buffer, text, segments);
     }
 
     fn commit_candidate_at_visible_index(&mut self, visible_idx: usize) -> KeyAction {
@@ -2557,16 +2623,8 @@ impl KeySession {
             || (!self.pinned_segments.is_empty()
                 && strip_whitespace(&chosen.text) != strip_whitespace(&self.sentence_before_pins));
 
-        if self.context_memory_enabled
-            && !consumed_code.is_empty()
-            && global_idx > 0
-            && consumed == n
-            && self.pinned_segments.is_empty()
-        {
-            // 用户没要首选、改选了别的整词：记住在这段上文下选的是它
-            let context = self.context_before_cursor().to_string();
-            self.core
-                .learn_context_choice(&context, &consumed_code, &chosen.text);
+        if is_explicit && consumed == n {
+            self.learn_correction(&consumed_code, &chosen.text, &chosen.segment_spans);
         }
 
         self.ai.invalidate_cache_for_pinyin(&consumed_code);
@@ -3949,6 +4007,179 @@ mod tests {
         short.context_memory_enabled = true;
         correct_in(&mut short, "我", "shiyan", "誓言");
         assert!(short.core.user_dict.context_choices.is_empty());
+    }
+
+    /// 在 `context` 后面敲 `keys`，把整句 `want` 定下来：在候选里就直接点；不在就从左到右，每次点能接上的最长一段
+    fn settle_on(s: &mut KeySession, context: &str, keys: &str, want: &str) {
+        s.set_context_before_cursor(context);
+        type_str(s, keys);
+        let mut rest = want.to_string();
+        while s.is_composing() {
+            let whole = s.current_candidates.iter().position(|c| c.text == want && c.consumed_len == keys.len());
+            let next = whole.or_else(|| {
+                (0..s.current_candidates.len())
+                    .filter(|&i| rest.starts_with(&s.current_candidates[i].text))
+                    .max_by_key(|&i| s.current_candidates[i].text.len())
+            });
+            let index = next.unwrap_or_else(|| panic!("「{want}」还差「{rest}」，候选里没有能接上的"));
+            rest = rest.trim_start_matches(&s.current_candidates[index].text).to_string();
+            s.select_candidate(index);
+        }
+        assert!(s.committed_history.ends_with(want), "上屏的是 {}", s.committed_history);
+    }
+
+    /// 在 `context` 后面敲 `keys` 时的首选：文字和标签
+    fn top_after(s: &mut KeySession, context: &str, keys: &str) -> (String, String) {
+        s.set_context_before_cursor(context);
+        type_str(s, keys);
+        let top = s.current_candidates[0].clone();
+        s.cancel_composition();
+        (top.text, top.tag)
+    }
+
+    #[test]
+    fn test_a_corrected_sentence_comes_first_the_next_time() {
+        for (t9, keys) in [(false, "womenxiacizaitaolunshiyan"), (true, "9663694224924826586744926")] {
+            let mut s = new_test_session();
+            s.t9_mode = t9;
+            s.context_memory_enabled = true;
+            let shown = top_after(&mut s, "", keys).0;
+            // 点选列表里的另一句
+            type_str(&mut s, keys);
+            let picked = s
+                .current_candidates
+                .iter()
+                .find(|c| c.consumed_len == keys.len() && c.text != shown && c.text.chars().count() >= 7)
+                .unwrap_or_else(|| panic!("候选里应有另一个整句"))
+                .text
+                .clone();
+            s.cancel_composition();
+            settle_on(&mut s, "", keys, &picked);
+            let remembered = (picked.clone(), "[记忆·整句]".to_string());
+            assert_eq!(top_after(&mut s, "", keys), remembered);
+            // 换了上文也记得（这里没有装模型）；敲的键不同就不算
+            assert_eq!(top_after(&mut s, "你说得对，", keys), remembered);
+            assert_ne!(top_after(&mut s, "", &keys[..keys.len() - 1]).1, "[记忆·整句]");
+
+            // 一段段拼出列表里没有的一句：以后也排在首位，而且只算一次改动
+            let pieced = "我们下次再讨论誓言";
+            type_str(&mut s, keys);
+            assert!(s.current_candidates.iter().all(|c| c.text != pieced), "这一句要靠拼");
+            s.cancel_composition();
+            settle_on(&mut s, "", keys, pieced);
+            assert_eq!(top_after(&mut s, "", keys), (pieced.to_string(), "[记忆·整句]".to_string()));
+            assert_eq!(s.core.user_dict.sentence_choices.len(), 1);
+            assert_eq!(s.core.user_dict.sentence_choice(keys).unwrap().count, 1);
+            // 长句不进词表
+            assert!(s.core.user_dict.records.values().all(|r| r.text != pieced));
+
+            // 按空格接受它不算又改了一次；同样的上文另有记录时，以那条为准
+            type_str(&mut s, keys);
+            assert!(matches!(s.process_key(VirtualKey::Space), KeyAction::EatAndCommit { .. }));
+            assert_eq!(s.core.user_dict.sentence_choice(keys).unwrap().count, 1);
+            settle_on(&mut s, "你说得对，", keys, &picked);
+            settle_on(&mut s, "", keys, pieced);
+            assert_eq!(top_after(&mut s, "你说得对，", keys), (picked.clone(), "[记忆·上文]".to_string()));
+            assert_eq!(top_after(&mut s, "", keys).0, pieced);
+
+            // 关掉之后不用、也不记
+            s.context_memory_enabled = false;
+            assert_ne!(top_after(&mut s, "", keys).1, "[记忆·整句]");
+            settle_on(&mut s, "", keys, &picked);
+            assert_eq!(s.core.user_dict.sentence_choice(keys).unwrap().text, pieced);
+        }
+    }
+
+    #[test]
+    fn test_a_sentence_corrected_by_tapping_a_syllable_is_remembered() {
+        let keys = "tademingzijiaoyangjiaye";
+        for by_space in [false, true] {
+            let mut s = new_test_session();
+            s.touch_syllable_editing = true;
+            s.context_memory_enabled = true;
+            assert_ne!(top_after(&mut s, "", keys).1, "[记忆·整句]");
+            // 点中间的 jiao 改成「叫」，回到整句后按空格，或者点首选
+            type_str(&mut s, keys);
+            pick_on_syllable(&mut s, 4, "叫");
+            let wanted = s.current_candidates[0].text.clone();
+            let action = if by_space { s.process_key(VirtualKey::Space) } else { s.select_candidate(0) };
+            assert!(matches!(&action, KeyAction::EatAndCommit { committed_text, .. } if *committed_text == wanted));
+            assert_eq!(top_after(&mut s, "", keys), (wanted, "[记忆·整句]".to_string()));
+        }
+    }
+
+    #[test]
+    fn test_a_corrected_sentence_does_not_override_locked_syllables() {
+        let mut s = new_test_session();
+        s.t9_mode = true;
+        s.context_memory_enabled = true;
+        let keys = "9663694224924826586744926";
+        settle_on(&mut s, "", keys, "我们下次再讨论誓言");
+        type_str(&mut s, keys);
+        assert_eq!(s.current_candidates[0].text, "我们下次再讨论誓言");
+        // 用户把第一个音节锁定成 yo：改过的整句读音对不上，不能再出现
+        s.t9_locked_syllables.insert(0, (2, "yo".to_string()));
+        s.recompute_candidates();
+        assert!(s.current_candidates.iter().all(|c| c.text != "我们下次再讨论誓言"));
+    }
+
+    #[test]
+    fn test_the_model_weighs_a_corrected_sentence_against_the_context() {
+        let keys = "womenxiacizaitaolunshiyan";
+        let pieced = "我们下次再讨论誓言";
+        // 改过一次的整句相当于 4.9 nat：模型只高 3 nat 时保持不变，高 8 nat（上文明确支持另一句）时让模型换掉
+        for (lead, kept) in [(3.0, true), (8.0, false)] {
+            let mut s = new_test_session();
+            s.context_memory_enabled = true;
+            settle_on(&mut s, "", keys, pieced);
+            let scorer = std::sync::Arc::new(PreferSecond::leading_by(lead));
+            type_with_scorer(&mut s, &scorer, keys);
+            let pools = scorer.pools.lock().unwrap().clone();
+            assert!(pools.iter().any(|p| p[0] == pieced), "整句应当交给打分器一起裁决: {pools:?}");
+            assert_eq!(s.current_candidates[0].text == pieced, kept, "领先 {lead} nat：{}", s.current_candidates[0].text);
+            assert!(s.current_candidates[..2].iter().any(|c| c.text == pieced));
+        }
+    }
+
+    #[test]
+    fn test_a_clear_context_can_change_who_a_corrected_sentence_is_about() {
+        /// 假打分器：「他」那句比改过的「她」那句高 `lead` nat，其余很低
+        struct PreferHim {
+            lead: f64,
+        }
+        impl ime_ai::CandidateScorer for PreferHim {
+            fn model_id(&self) -> String {
+                "prefer-him".to_string()
+            }
+            fn score(&self, _context: &str, candidates: &[String]) -> Result<Vec<f64>, ime_ai::ScoreError> {
+                let score = |c: &String| match c.as_str() {
+                    "他今天没来上班" => -4.0,
+                    "她今天没来上班" => -4.0 - self.lead,
+                    _ => -20.0,
+                };
+                Ok(candidates.iter().map(score).collect())
+            }
+            fn cancel(&self) {}
+        }
+        let keys = "tajintianmeilaishangban";
+        for (lead, kept) in [(1.5, true), (4.5, false)] {
+            let mut s = new_test_session();
+            s.context_memory_enabled = true;
+            settle_on(&mut s, "", keys, "她今天没来上班");
+            s.ai.set_candidate_scorer(Some(std::sync::Arc::new(PreferHim { lead })));
+            s.ai.cloud_client.config.enabled = true;
+            s.set_context_before_cursor("王先生生病了，");
+            type_str(&mut s, keys);
+            assert_eq!(s.current_candidates[0].text, "她今天没来上班", "模型的结果到来之前，先显示改过的那句");
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while s.ai.inprocess_result_pending() {
+                assert!(std::time::Instant::now() < deadline, "打分一直没有结束");
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            s.refresh_candidates();
+            let first = s.current_candidates[0].text.as_str();
+            assert_eq!(first, if kept { "她今天没来上班" } else { "他今天没来上班" }, "领先 {lead} nat");
+        }
     }
 
     #[test]

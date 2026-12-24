@@ -213,7 +213,7 @@ private struct PinyinSettingsTab: View {
 
                 GroupBox("个人记忆与自学习") {
                     VStack(alignment: .leading, spacing: 10) {
-                        Toggle("上文语境纠错记忆（在同一上文下记住您的主动改选）", isOn: $settings.input.contextMemory)
+                        Toggle("纠错记忆（记住您改选过的词和整句）", isOn: $settings.input.contextMemory)
                         HStack {
                             Text("已学习个人词条：\(runtime.userDictCount) 条")
                                 .foregroundStyle(.secondary)
@@ -250,7 +250,7 @@ private struct PinyinSettingsTab: View {
                 runtime.clearUserDictionary()
             }
         } message: {
-            Text("清空后将移除所有已学习的个人词频与上文改选记忆，无法恢复。")
+            Text("清空后将移除所有已学习的个人词频与改选记忆，无法恢复。")
         }
     }
 }
