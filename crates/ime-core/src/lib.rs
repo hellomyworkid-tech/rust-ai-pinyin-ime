@@ -813,15 +813,7 @@ impl ImeCoreEngine {
                 }
             };
 
-        let rule0_has_explicit_user_choice = candidates[0]
-            .segment_spans
-            .iter()
-            .filter(|sp| sp.start >= pin_end)
-            .any(|sp| {
-                let raw_slice = input.get(sp.start..sp.end).unwrap_or("");
-                self.user_dict.explicit_choice_count(raw_slice, &sp.text) > 0
-                    || self.user_dict.explicit_choice_count(&sp.code_key, &sp.text) > 0
-            });
+        let rule0_has_explicit_user_choice = self.uses_explicit_user_choice(input, &candidates[0], pin_end);
         let rule0_uses_supplement_word = self.uses_word_unknown_to_trigram(&candidates[0], pin_end);
 
         let rule0_l1_cost = candidates[0].l1_cost;
@@ -881,6 +873,17 @@ impl ImeCoreEngine {
             })
             .collect();
         candidates.extend(supplements);
+    }
+
+    /// `from` 之后的分段里有没有用户主动改选过的词。句子里的小写英文词不算：它们的记忆在句子里本来就不加分
+    /// （见 [`decoder::edge_user_boost`]），规则选中它不是因为用户选过
+    fn uses_explicit_user_choice(&self, input: &str, c: &Candidate, from: usize) -> bool {
+        c.segment_spans.iter().filter(|sp| sp.start >= from).any(|sp| {
+            let raw = input.get(sp.start..sp.end).unwrap_or("");
+            (raw.len() == input.len() || !decoder::is_lowercase_english(&sp.text))
+                && (self.user_dict.explicit_choice_count(raw, &sp.text) > 0
+                    || self.user_dict.explicit_choice_count(&sp.code_key, &sp.text) > 0)
+        })
     }
 
     /// 候选里有没有三元模型看不到的词：它只沿主词库检索，补充词（「公户」「接娃」）和个人词库里自造的词都不在其中。
@@ -998,12 +1001,7 @@ impl ImeCoreEngine {
             let clean_input: String = input.bytes().filter(|&b| b != b'\'').map(|b| b as char).collect();
             let whole_exp = self.user_dict.explicit_choice_count(&clean_input, &r0.text) > 0
                 || self.user_dict.explicit_choice_count(input, &r0.text) > 0;
-            whole_exp
-                || r0.segment_spans.iter().any(|sp| {
-                    let raw_slice = input.get(sp.start..sp.end).unwrap_or("");
-                    self.user_dict.explicit_choice_count(raw_slice, &sp.text) > 0
-                        || self.user_dict.explicit_choice_count(&sp.code_key, &sp.text) > 0
-                })
+            whole_exp || self.uses_explicit_user_choice(input, r0, 0)
         };
 
         // 规则首选用了三元模型看不到的词时，首帧不应盲目覆盖
@@ -1475,16 +1473,11 @@ impl ImeCoreEngine {
                 0.0
             };
             let is_t9 = input.bytes().any(|b| matches!(b, b'2'..=b'9'));
-            let code_exceeds = e.code_key.bytes().filter(|&b| b != b'\'').count() > raw.len();
-            let lookup_edge_code = is_t9 || code_exceeds;
-            let code_boost = if lookup_edge_code {
-                self.user_dict.user_boost(&e.code_key, &e.text)
-            } else {
-                0.0
-            };
-            let raw_u_boost = self.user_dict.user_boost(raw, &e.text).max(code_boost);
-            let u_boost = if e.start == 0 && e.end == n {
-                raw_u_boost.min(6.0)
+            let is_whole = e.start == 0 && e.end == n;
+            let (raw_u_boost, lookup_edge_code) =
+                crate::decoder::edge_user_boost(&self.user_dict, e, raw, is_whole, is_t9);
+            let u_boost = if is_whole {
+                raw_u_boost.min(crate::decoder::WHOLE_WORD_MEMORY_MAX)
             } else {
                 crate::decoder::in_sentence_user_boost(
                     &self.user_dict,
@@ -1833,14 +1826,37 @@ impl ImeCoreEngine {
         prev_word: Option<&str>,
         is_explicit_override: bool,
     ) {
-        self.user_dict
-            .record_commit_ex(input_code, text, prev_word, is_explicit_override);
+        if self.is_ordinary_english_word(input_code, text) {
+            // 普通英文词只在用户主动选了它之后才记：没选过的本来就排在该在的位置，
+            // 而句子里顺带用到的 like、can 记多了会压过同样拼写的「立刻」「残」
+            if is_explicit_override || self.user_dict.commit_count(input_code, text) > 0 {
+                self.user_dict.record_typed_word(text, prev_word, is_explicit_override);
+            }
+        } else {
+            self.user_dict
+                .record_commit_ex(input_code, text, prev_word, is_explicit_override);
+        }
         self.mark_user_dict_dirty();
+    }
+
+    /// 上屏的是普通英文词：照敲的（apple），或者只是首字母大写的（Apple），而且词库里有这个词。单个字母不算；
+    /// 词库里本来就这么写的专名（Steam、GitHub）也不算，照专名记
+    fn is_ordinary_english_word(&self, input_code: &str, text: &str) -> bool {
+        let lower = text.to_ascii_lowercase();
+        text.len() >= 2
+            && UserDict::is_typed_letters(input_code, &lower)
+            && text[1..] == lower[1..]
+            && crate::supplement::has_english_entry(&self.lexicon, &lower)
+            && (text == lower || !crate::supplement::has_english_text(&self.lexicon, text))
     }
 
     /// 记住用户在这段上文下为 `input_code` 主动改选了 `text`（上文相关的纠正记忆，见 `UserDict::record_context_choice`）
     pub fn learn_context_choice(&mut self, context: &str, input_code: &str, text: &str) {
-        self.user_dict.record_context_choice(context, input_code, text);
+        if self.is_ordinary_english_word(input_code, text) {
+            self.user_dict.record_typed_word_context_choice(context, text);
+        } else {
+            self.user_dict.record_context_choice(context, input_code, text);
+        }
         self.mark_user_dict_dirty();
     }
 

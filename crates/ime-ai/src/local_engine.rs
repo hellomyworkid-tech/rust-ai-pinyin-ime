@@ -393,8 +393,15 @@ impl OnDeviceAiEngine {
         let mut rule_boosted_texts: std::collections::HashSet<String> =
             std::collections::HashSet::new();
 
-        for cand in &mut candidates {
-            if matches!(cand.tag.as_str(), "[联想补全]" | "[记忆联想]" | "[三元备选]") {
+        // 敲的已经是完整的英文词时，上文再像也不让猜的长词越过它（敲 git 出 GitHub、敲 type 出 TypeScript）
+        let typed_english_word =
+            candidates.iter().position(|c| c.consumed_len == max_len && c.english_word_len() == Some(max_len));
+
+        for (i, cand) in candidates.iter_mut().enumerate() {
+            if matches!(cand.tag.as_str(), "[联想补全]" | "[记忆联想]" | "[三元备选]")
+                || (typed_english_word.is_some_and(|typed| typed < i)
+                    && cand.english_word_len().is_some_and(|len| len > max_len))
+            {
                 continue;
             }
             let mut ai_bonus = 0.0f32;

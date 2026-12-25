@@ -516,7 +516,7 @@ impl DualModeAiOrchestrator {
             // 比较的是记忆强度本身（不乘主动改选的倍数），门槛的含义见 `CONTESTED_MEMORY_MIN`
             let recent = |memory: UserMemory| memory.boost.is_finite() && memory.boost >= CONTESTED_MEMORY_MIN;
             let contested = || {
-                select_scoring_pool(&report.candidates)
+                select_scoring_pool(&report.candidates, Self::top_memory_boost(&report.candidates, user_memory))
                     .iter()
                     .filter(|c| recent(user_memory(&c.text)))
                     .count()
@@ -555,7 +555,7 @@ impl DualModeAiOrchestrator {
             let mut request = None;
             let mut pool = Vec::new();
             if llm_wanted {
-                pool = select_scoring_pool(&report.candidates);
+                pool = select_scoring_pool(&report.candidates, Self::top_memory_boost(&report.candidates, user_memory));
                 // 无实质上文且 L1 首选为非纠错多段承接分句（首段为单字纯连词，如「并+编译+好」）时，
                 // 引导语（[`LM_SCORE_PROMPT_PREFIX`]）后面直接接孤立的承接连词，天然吃亏好几 nat（句首位置偏置，BOS bias），
                 // 导致无语境下生造名词块（如 `病变一号`、`病痛不好`）误胜；
@@ -682,7 +682,7 @@ impl DualModeAiOrchestrator {
         has_context: bool,
         user_memory: &dyn Fn(&str) -> UserMemory,
     ) -> Vec<String> {
-        let pool = select_scoring_pool(candidates);
+        let pool = select_scoring_pool(candidates, Self::top_memory_boost(candidates, user_memory));
         let signals: Vec<CandidateSignals> =
             pool.iter().map(|c| CandidateSignals::new(c, user_memory(&c.text))).collect();
         let no_model = CandidateScores { log_likelihood: vec![0.0; pool.len()], ..Default::default() };
@@ -692,6 +692,11 @@ impl DualModeAiOrchestrator {
         order.sort_by(|&a, &b| is_composed(a).cmp(&is_composed(b)).then(totals[b].total_cmp(&totals[a])));
         let texts: Vec<String> = pool.iter().map(|c| c.text.clone()).collect();
         inprocess::pick_runner_ups(&texts, &totals, 0, &order)
+    }
+
+    /// 首选靠个人记忆排在第一时，它的记忆强度，否则为 0（[`select_scoring_pool`] 用）
+    fn top_memory_boost(candidates: &[Candidate], user_memory: &dyn Fn(&str) -> UserMemory) -> f32 {
+        candidates.first().filter(|c| c.tag.starts_with("[记忆")).map_or(0.0, |c| user_memory(&c.text).boost)
     }
 
     /// 第 2 位已经定好给谁的候选：敲的正好是英文词（`sale`、`mine`）、紧跟首选的联想短语；
@@ -1533,7 +1538,7 @@ mod tests {
             make("泥洼", &["泥洼"], 14.3, "[词库]"),
             make("你娃", &["你", "娃"], 15.8, "[整句]"),
         ];
-        let inproc_rare = inprocess::select_scoring_pool(&rare_cands);
+        let inproc_rare = inprocess::select_scoring_pool(&rare_cands, 0.0);
         assert_eq!(inproc_rare.len(), 2, "rare word should allow 2-seg into inprocess pool");
         let http_rare = OpenAiCompatibleClient::filter_plausible_candidates(&rare_cands);
         assert_eq!(http_rare.len(), 2, "rare word should allow 2-seg into http pool");
@@ -1543,7 +1548,7 @@ mod tests {
             make("选词", &["选词"], 10.2, "[词库]"),
             make("玄此", &["玄", "此"], 12.1, "[整句备选]"),
         ];
-        let inproc_common = inprocess::select_scoring_pool(&common_cands);
+        let inproc_common = inprocess::select_scoring_pool(&common_cands, 0.0);
         assert_eq!(inproc_common.len(), 1, "common word must still block 2-seg noise");
         let http_common = OpenAiCompatibleClient::filter_plausible_candidates(&common_cands);
         assert_eq!(http_common.len(), 1, "common word must still block 2-seg noise in http pool");

@@ -60,6 +60,8 @@ pub(super) struct DecodeContext<'a> {
     pub(super) context_tail: Vec<String>,
     pub(super) has_exact_whole_word: bool,
     pub(super) has_common_exact_whole_word: bool,
+    /// 敲的整串字母正好是一个英文词（`apple`）。这时更长的英文词（AppleWatch）只是猜测，不能排在它前面
+    pub(super) typed_english_word: bool,
 }
 
 /// 当前焦点应用程序所属场景（由 L3 系统感知层或用户设定）
@@ -157,6 +159,13 @@ pub struct Candidate {
     /// 可选的零拷贝三元语言模型对数概率得分（$\log_{10} P(W \mid \text{ctx})$ 含多音词读音先验），供首帧兜底与端侧大模型联合打分
     #[serde(skip)]
     pub trigram_score: Option<f32>,
+}
+
+impl Candidate {
+    /// 候选是单独一个英文词时，它的完整拼写有几个字母：和敲的一样多是敲全的词，更多是猜的长词（`apple` → AppleWatch）
+    pub fn english_word_len(&self) -> Option<usize> {
+        (self.segments.len() == 1 && self.text.is_ascii()).then_some(self.preedit.len())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -278,6 +287,12 @@ impl BilingualDecoder {
                         && e.base_cost < 13.0
                 })
             });
+        let typed_english_word = !is_t9
+            && pinned_segments.is_empty()
+            && lattice
+                .edges_from
+                .first()
+                .is_some_and(|edges| edges.iter().any(|e| e.end == n && e.kind == EdgeKind::EnglishWord));
         let ctx = DecodeContext {
             lattice,
             lexicon,
@@ -293,6 +308,7 @@ impl BilingualDecoder {
             context_tail,
             has_exact_whole_word,
             has_common_exact_whole_word,
+            typed_english_word,
         };
 
         let full_states = run_beam_search(&ctx);
@@ -595,7 +611,14 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                         // 晶格图仅注入与简拼长度一致的精确简拼词（如 `wzj -> 文摘集`）；
                         // 更长词组的简拼前缀联想（如 `ssm -> 是什么印章`、`wzj -> 文摘集合`）交由末尾以 `[记忆联想]` 温和补位，绝不抢占首位或破坏音节切分
                         .filter(|r| r.text.is_ascii() || r.text.chars().count() == norm_slice.len())
-                        .chain(user_dict.top_prefix_records(raw_slice))
+                        // 敲的已经是完整的英文词：以前用过的更长的词（敲 `git`，用过 GitHub）不当成敲的这个词，
+                        // 由 `apply_post_ranking_policies` 放在后面
+                        .chain(
+                            user_dict
+                                .top_prefix_records(raw_slice)
+                                .into_iter()
+                                .filter(|r| !(ctx.typed_english_word && r.text.is_ascii())),
+                        )
                     {
                         if !user_recs.iter().any(|r| r.text == jrec.text) {
                             user_recs.push(jrec);
@@ -605,7 +628,8 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                 if user_recs.is_empty() {
                     continue;
                 }
-                for urec in user_recs.into_iter().take(4) {
+                // 普通英文词只管敲全的那串字母，由 `apply_post_ranking_policies` 排到首位
+                for urec in user_recs.into_iter().filter(|r| !r.typed_word).take(4) {
                     let char_cnt = urec.text.chars().count();
                     let matched_code_key = (!urec.text.is_ascii() && char_cnt >= 2)
                         .then(|| {
@@ -816,18 +840,8 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
             // 3) 若整串本身已是词库中的精确词组（`has_exact_whole_word`，如 `zenmehuishi` -> `怎么回事`），
             //    同样严格限制内部局部子词块的历史词频加成；任何子词块扣减后的基础代价设有正数下界（`>= 1.2`）。
             let raw_input_slice = &lattice.input[edge.start..edge.end];
-            let code_exceeds_raw =
-                edge.code_key.bytes().filter(|&b| b != b'\'').count() > raw_input_slice.len();
-            let lookup_edge_code = is_t9 || code_exceeds_raw;
-            let code_boost = if lookup_edge_code {
-                user_dict.user_boost(&edge.code_key, &edge.text)
-            } else {
-                0.0
-            };
-            let raw_boost = user_dict
-                .user_boost(raw_input_slice, &edge.text)
-                .max(code_boost);
             let edge_is_whole = edge.start == 0 && edge.end == n;
+            let (raw_boost, lookup_edge_code) = edge_user_boost(user_dict, edge, raw_input_slice, edge_is_whole, is_t9);
             if edge_is_whole {
                 // T9 模式下区分单次语境改选与多次跨语境习惯：
                 // 同一上文由 session 层的 `[记忆·上文]` 立即置顶；不同上文下仅给温和词频加权，不让单次改选强抢高频词
@@ -842,9 +856,9 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                     0.6
                 } else if is_t9 && !context_tail.is_empty() {
                     let exp_cnt = user_dict.explicit_choice_count(&edge.code_key, &edge.text);
-                    if exp_cnt >= 2 { 6.0 } else { 4.2 }
+                    if exp_cnt >= 2 { WHOLE_WORD_MEMORY_MAX } else { 4.2 }
                 } else {
-                    6.0
+                    WHOLE_WORD_MEMORY_MAX
                 };
                 let user_boost = raw_boost.min(whole_cap);
                 edge_step_cost = (edge_step_cost - user_boost).max(0.15);
@@ -1335,6 +1349,40 @@ fn t9_soft_anchor_penalty(
     penalty
 }
 
+/// 候选正好是敲的整串字母时，个人记忆最多让它便宜多少
+pub const WHOLE_WORD_MEMORY_MAX: f32 = 6.0;
+
+/// 小写的英文词（women）。中文、大写开头的专名、带数字符号的都不是
+#[inline]
+pub(crate) fn is_lowercase_english(text: &str) -> bool {
+    text.bytes().all(|b| b.is_ascii_lowercase())
+}
+
+/// 个人记忆给一个词的加分，还没按它在句子里的位置封顶；第二个返回值是有没有按词自己的完整拼写查
+/// （九宫格敲的是数字，没敲全的补全敲的只是前几个字母）。解码器、候选池与前缀选词共用。
+///
+/// 小写英文词的记忆只在它就是敲的整串字母时算数，它和拼音长得一样，放宽就会带歪别的输入：
+/// 选过 women，`womenqu` 仍然是「我们去」；选过 shouting，`shout` 仍然先出「手套」
+#[inline]
+pub(crate) fn edge_user_boost(
+    user_dict: &UserDict,
+    edge: &LatticeEdge,
+    raw_input_slice: &str,
+    is_whole: bool,
+    is_t9: bool,
+) -> (f32, bool) {
+    let is_completion = edge.code_key.bytes().filter(|&b| b != b'\'').count() > raw_input_slice.len();
+    let lookup_edge_code = is_t9 || is_completion;
+    if is_lowercase_english(&edge.text) && (!is_whole || is_completion) {
+        return (0.0, lookup_edge_code);
+    }
+    let mut boost = user_dict.user_boost(raw_input_slice, &edge.text);
+    if lookup_edge_code {
+        boost = boost.max(user_dict.user_boost(&edge.code_key, &edge.text));
+    }
+    (boost, lookup_edge_code)
+}
+
 /// 句内子词块（非整串精确匹配）的个人学习加分（全工程唯一实现，供解码器、候选池与前缀选词共用）：
 /// - 主动改选按次数递增封顶：1 次 ≤ 2.0、2 次 ≤ 3.0、≥ 3 次 ≤ 4.0（防止偶选一次同音词如「海事」「事件」在后续句子里长期压过常用词「还是」「时间」）；
 /// - 仅按空格被动接受首选（`explicit_choice_count == 0`）：1 次为 0，≥ 2 次给予温和上限 0.65。
@@ -1347,6 +1395,9 @@ pub(crate) fn in_sentence_user_boost(
     lookup_edge_code: bool,
     raw_boost: f32,
 ) -> f32 {
+    if raw_boost <= 0.0 {
+        return 0.0;
+    }
     let exp_cnt = user_dict.explicit_choice_count(raw_input_slice, text).max(
         if lookup_edge_code {
             user_dict.explicit_choice_count(code_key, text)

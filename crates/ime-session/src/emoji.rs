@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 /// 表情候选的标签
 pub const EMOJI_TAG: &str = "[表情]";
 /// 英文词库里的词的标签（ime_core 的解码器给纯英文候选打的标签；后一个是固定在第 2 位的）。
-/// 英文只跟在这种候选后面：原样的字母串、中英混输不跟
+/// 英文只跟在这种候选和用户选过的词（`[记忆…]`）后面：原样的字母串、中英混输不跟
 const ENGLISH_TAGS: [&str; 2] = ["[英文]", "[黄金英文位]"];
 /// 只看前几个词候选（第一页靠前的位置）
 const SCAN_WORDS: usize = 6;
@@ -60,7 +60,7 @@ pub fn insert_emoji_candidates(candidates: &mut Vec<Candidate>, input_len: usize
         if candidate.consumed_len != input_len
             || is_fuzzy_or_misread
             || matches!(candidate.tag.as_str(), "[联想补全]" | "[记忆联想]")
-            || (english && !ENGLISH_TAGS.contains(&candidate.tag.as_str()))
+            || (english && !ENGLISH_TAGS.contains(&candidate.tag.as_str()) && !candidate.tag.starts_with("[记忆"))
         {
             i += 1;
             continue;
@@ -184,6 +184,10 @@ mod tests {
         let mut lol = vec![english("LOL", 3)];
         insert_emoji_candidates(&mut lol, 3);
         assert_eq!(lol[1].text, "😂");
+        // 用户选过、排到首位的词标签变成了 `[记忆·N次]`，表情还在
+        let mut remembered = vec![Candidate { tag: "[记忆·1次]".to_string(), ..english("ok", 2) }];
+        insert_emoji_candidates(&mut remembered, 2);
+        assert_eq!(remembered[1].text, "👌");
     }
 
     #[test]

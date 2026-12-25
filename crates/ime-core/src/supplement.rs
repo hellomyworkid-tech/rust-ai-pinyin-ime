@@ -391,6 +391,17 @@ pub fn has_english_entry(lexicon: &ime_lexicon::CompiledLexicon, lower_key: &str
             .is_empty()
 }
 
+/// 词库或补充词表里有没有写法（连同大小写）完全一样的英文词
+pub fn has_english_text(lexicon: &ime_lexicon::CompiledLexicon, text: &str) -> bool {
+    let lower_key = text.to_ascii_lowercase();
+    lexicon.english_trie().exact_lookup(&lower_key).iter().any(|id| lexicon.entry(id).text() == text)
+        || SUPPLEMENT_INDEX
+            .english_trie
+            .exact_lookup(&lower_key)
+            .iter()
+            .any(|&id| english_supplement_entry(id).text == text)
+}
+
 #[inline]
 pub fn has_english_prefix(lexicon: &ime_lexicon::CompiledLexicon, lower_suffix: &str) -> bool {
     lexicon

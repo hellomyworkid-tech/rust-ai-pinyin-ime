@@ -286,7 +286,7 @@ fn main() {
         let local = rules
             .local_engine
             .rerank_candidates(&case.context, AppScene::General, decoded.candidates.clone());
-        let pool = select_scoring_pool(&local.candidates);
+        let pool = select_scoring_pool(&local.candidates, 0.0);
         let target_in_pool = pool.iter().any(|c| norm(&c.text) == norm(&case.target));
 
         let asked_at = Instant::now();
@@ -437,7 +437,7 @@ fn dump_pools(engine: &ImeCoreEngine, cases: &[Case]) {
         let local = rules
             .local_engine
             .rerank_candidates(&case.context, AppScene::General, decoded.candidates.clone());
-        let pool = select_scoring_pool(&local.candidates);
+        let pool = select_scoring_pool(&local.candidates, 0.0);
         let target = norm(&case.target);
         let top = top_text(&local.candidates);
         let ok = norm(&top) == target;
@@ -693,7 +693,7 @@ fn explore(engine: &ImeCoreEngine, scorer: &LlmScorer, cases: &[Case]) {
     let margins = [0.0, 0.5, 1.0, 1.2, 2.0, 2.3, 3.0];
     type PoolFn = Box<dyn Fn(&[Candidate]) -> Vec<Candidate>>;
     let policies: Vec<(&str, PoolFn)> = vec![
-        ("A 调度器实际使用的池（select_scoring_pool）", Box::new(|c| select_scoring_pool(c))),
+        ("A 调度器实际使用的池（select_scoring_pool）", Box::new(|c| select_scoring_pool(c, 0.0))),
         ("B 整句前8，不做其它过滤", Box::new(|c| full_cover(c, SCORING_POOL_MAX, false))),
         ("C 整句前8，剔除纠错候选", Box::new(|c| full_cover(c, SCORING_POOL_MAX, true))),
         ("D 按解码代价过滤，上限8", Box::new(|c| plausible_capped(c, SCORING_POOL_MAX))),
@@ -819,7 +819,7 @@ fn audit(engine: &ImeCoreEngine, scorer: &LlmScorer, path: &Path, limit: usize) 
         if top.tag.starts_with("[记忆") || (top.text.chars().count() <= 1 && !top.text.is_ascii()) {
             continue;
         }
-        let pool = select_scoring_pool(&local.candidates);
+        let pool = select_scoring_pool(&local.candidates, 0.0);
         if pool.len() < 2 {
             continue;
         }

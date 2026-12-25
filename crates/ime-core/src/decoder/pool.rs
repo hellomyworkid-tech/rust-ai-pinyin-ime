@@ -238,12 +238,90 @@ pub(super) fn collect_full_candidates(
         });
     }
 
+    if ctx.typed_english_word {
+        end_adjusted |= put_typed_word_before_completions(ctx, &mut candidates);
+    }
     if end_adjusted {
         candidates.sort_by(|a, b| a.l1_cost.total_cmp(&b.l1_cost));
     }
 
-
     (candidates, seen_surface)
+}
+
+/// 猜的长词至少比敲全的词贵多少
+const COMPLETION_BEHIND_TYPED_WORD: f32 = 0.5;
+
+/// 敲的已经是完整的英文词时，让它接替猜的长词（`apple` → AppleWatch）的位置，长词排到它后面。返回有没有改动。
+///
+/// 词库里两万个普通英文词没有词频，代价都是 15；品牌和技术词的代价是手工给的，只有 9 左右，补全只多罚 2 左右。
+/// 光比代价，AppleWatch 会压过敲全的 apple（同样的还有 home → HomePod、what → WhatsApp，一共 61 个词）。
+///
+/// 敲全的词拿到长词的代价，而不是只把长词往后挪：长词便宜，说明这串字母多半是英文，这一点不该丢掉，
+/// 否则 chat、link 会让位给「插图」「林肯」。这样英文和中文谁先谁后不变，变的只是英文里先出哪个。
+/// 改的是代价，不只是位置：大模型裁决时会用到它。用户为这串字母选过的长词不受限制
+fn put_typed_word_before_completions(ctx: &DecodeContext<'_>, candidates: &mut [Candidate]) -> bool {
+    let is_guess = |c: &Candidate| {
+        c.english_word_len().is_some_and(|len| len > ctx.n)
+            && ctx.user_dict.explicit_choice_count(&ctx.lattice.input, &c.text) == 0
+    };
+    let Some(typed) = candidates.iter().position(|c| c.english_word_len() == Some(ctx.n)) else {
+        return false;
+    };
+    let Some(best_guess) = candidates.iter().filter(|c| is_guess(c)).map(|c| c.l1_cost).reduce(f32::min) else {
+        return false;
+    };
+    let word_cost = candidates[typed].l1_cost.min(best_guess);
+    let floor = word_cost + COMPLETION_BEHIND_TYPED_WORD;
+    let mut changed = false;
+    for (i, c) in candidates.iter_mut().enumerate() {
+        let cost = if i == typed {
+            word_cost
+        } else if is_guess(c) {
+            c.l1_cost.max(floor)
+        } else {
+            continue;
+        };
+        if cost != c.l1_cost {
+            c.l1_cost = cost;
+            c.final_score = 100.0 - cost;
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// 覆盖整串输入的单个英文候选。`code` 是它的完整拼写（小写），补全的长词比敲的长
+fn whole_english_candidate(
+    ctx: &DecodeContext<'_>,
+    text: String,
+    code: String,
+    l1_cost: f32,
+    final_score: f32,
+) -> Candidate {
+    let span = |text: String| SegmentSpan {
+        start: 0,
+        end: ctx.n,
+        text,
+        code_key: code.clone(),
+    };
+    Candidate {
+        segments: vec![text.clone()],
+        segment_spans: vec![span(text.clone())],
+        syllable_spans: vec![span(ctx.lattice.input.clone())],
+        text,
+        preedit: code,
+        consumed_len: ctx.n,
+        l1_cost,
+        final_score,
+        ai_boosted: false,
+        tag: "[英文]".to_string(),
+        pronunciation_hint: None,
+        l1_colloc_bonus: 0.0,
+        l1_inferred_colloc_bonus: 0.0,
+        l1_grammar_evidence: 0.0,
+        l1_reading_penalty: 0.0,
+        trigram_score: None,
+    }
 }
 
 /// 计算从句首 0 起连续已手动锁定前缀之后的第一个未锁定字节位置
@@ -931,17 +1009,10 @@ pub(super) fn append_prefix_and_fallback_candidates(
         } else {
             0.0
         };
-        let code_exceeds = e.code_key.bytes().filter(|&b| b != b'\'').count() > raw.len();
-        let lookup_edge_code = is_t9 || code_exceeds;
-        let code_boost = if lookup_edge_code {
-            user_dict.user_boost(&e.code_key, &e.text)
-        } else {
-            0.0
-        };
-        let raw_u_boost = user_dict.user_boost(raw, &e.text).max(code_boost);
         let is_whole_seg = e.start == 0 && e.end == n;
+        let (raw_u_boost, lookup_edge_code) = super::edge_user_boost(user_dict, e, raw, is_whole_seg, is_t9);
         let u_boost = if is_whole_seg {
-            raw_u_boost.min(6.0)
+            raw_u_boost.min(super::WHOLE_WORD_MEMORY_MAX)
         } else {
             super::in_sentence_user_boost(
                 user_dict,
@@ -1788,37 +1859,32 @@ pub(super) fn apply_post_ranking_policies(
                 .unwrap_or(candidates.len())
                 .clamp(1, candidates.len());
             let raw_score = (min_beam_score - 0.95).min(89.2);
-            candidates.insert(
-                insert_pos,
-                Candidate {
-                    text: raw_text.clone(),
-                    preedit: lower_key.clone(),
-                    consumed_len: n,
-                    l1_cost: max_beam_cost + 0.4,
-                    final_score: raw_score,
-                    ai_boosted: false,
-                    tag: "[英文]".to_string(),
-                    pronunciation_hint: None,
-                    segments: vec![raw_text.clone()],
-                    segment_spans: vec![SegmentSpan {
-                        start: 0,
-                        end: n,
-                        text: raw_text,
-                        code_key: lower_key.clone(),
-                    }],
-                    syllable_spans: vec![SegmentSpan {
-                        start: 0,
-                        end: n,
-                        text: lattice.input.clone(),
-                        code_key: lower_key,
-                    }],
-                    l1_colloc_bonus: 0.0,
-                    l1_inferred_colloc_bonus: 0.0,
-                    l1_grammar_evidence: 0.0,
-                    l1_reading_penalty: 0.0,
-                    trigram_score: None,
-                },
-            );
+            let raw = whole_english_candidate(ctx, raw_text, lower_key, max_beam_cost + 0.4, raw_score);
+            candidates.insert(insert_pos, raw);
+        }
+    }
+    // 3) 照敲的小写英文词（`apple`）排在中文前面时，再给一个首字母大写的：词表里的普通词都是小写，看不出哪些也是专名
+    //    （Apple、Java），句首也要大写。已经有别的大小写写法的（iPhone）不用。
+    //    排在完整匹配的中文候选后面、猜的长词前面。
+    let typed_word = candidates
+        .iter()
+        .position(|c| !c.text.is_ascii() || c.text == lattice.input)
+        .filter(|&i| ctx.typed_english_word && n >= 3 && candidates[i].text == lattice.input);
+    if let Some(typed) = typed_word {
+        let has_other_case =
+            candidates.iter().any(|c| c.text != lattice.input && c.text.eq_ignore_ascii_case(&lattice.input));
+        if !has_other_case {
+            let mut capitalized = lattice.input.clone();
+            capitalized[..1].make_ascii_uppercase();
+            let before = typed
+                + candidates[typed + 1..]
+                    .iter()
+                    .take_while(|c| c.consumed_len == n && !c.text.is_ascii() && !is_fuzzy_cand(c))
+                    .count();
+            let cost = candidates[typed].l1_cost + COMPLETION_BEHIND_TYPED_WORD / 2.0;
+            let score = candidates[before].final_score - 0.01;
+            let item = whole_english_candidate(ctx, capitalized, lattice.input.clone(), cost, score);
+            candidates.insert(before + 1, item);
         }
     }
 
@@ -1879,7 +1945,13 @@ pub(super) fn apply_post_ranking_policies(
                 }
             }
         }
+        // 敲的已经是完整的英文词：以前用过的更长的词（敲 `git`，用过 GitHub）不晋升
+        let mut longer_words = Vec::new();
         for prec in user_dict.top_prefix_records(&lattice.input) {
+            if ctx.typed_english_word && prec.text.is_ascii() {
+                longer_words.push(prec);
+                continue;
+            }
             jianpin_set.insert(prec.text.clone());
             if !user_recs.iter().any(|r| r.text == prec.text) {
                 user_recs.push(prec);
@@ -1951,6 +2023,16 @@ pub(super) fn apply_post_ranking_policies(
                     }
                 }
             }
+        }
+        // 用过的更长的词跟在敲全的词后面；本来就在候选里的不动
+        if let (Some(typed), Some(longer)) = (
+            candidates.iter().position(|c| c.consumed_len == n && c.english_word_len() == Some(n)),
+            longer_words.into_iter().find(|r| !candidates.iter().any(|c| c.text == r.text)),
+        ) {
+            let cost = candidates[typed].l1_cost + COMPLETION_BEHIND_TYPED_WORD;
+            let score = candidates[typed].final_score - 0.01;
+            let item = whole_english_candidate(ctx, longer.text, longer.code_key, cost, score);
+            candidates.insert(typed + 1, item);
         }
         if let Some(assoc) = assoc_jp_recs
             .into_iter()

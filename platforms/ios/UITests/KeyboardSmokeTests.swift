@@ -425,6 +425,20 @@ final class KeyboardSmokeTests: XCTestCase {
         waitForText("👌")
     }
 
+    /// 打全的英文词排在猜的长词前面：打 apple，「apple」在「AppleWatch」左边。要完整词库，基础词库里没有 apple
+    func testTypedEnglishWordComesBeforeLongerGuess() {
+        focusAndWaitForKeyboard()
+        type("apple")
+        let word = app.buttons["apple"].firstMatch
+        let guess = app.buttons["AppleWatch"].firstMatch
+        XCTAssertTrue(word.waitForExistence(timeout: 3), "候选栏里没有「apple」")
+        XCTAssertTrue(guess.waitForExistence(timeout: 3), "候选栏里没有「AppleWatch」")
+        XCTAssertLessThan(word.frame.minX, guess.frame.minX)
+        screenshot("light-english-word")
+        word.tap()
+        waitForText("apple")
+    }
+
     /// 点「收起键盘」再点输入框，键盘照样能打字。2026-11-12 这里崩过：输入框正在消失时
     /// textDocumentProxy.documentIdentifier 是 nil，按非可选的 UUID 读就崩溃
     func testDismissAndRefocus() {

@@ -1324,6 +1324,14 @@ fn local_model_still_decides_by_context_after_memory_has_formed() {
     engine.configure(r#"{"memory_blocks_model":true}"#).unwrap();
     assert_eq!(top_after_model("对方发起了猛烈的", "gongshi"), "公式");
     engine.reset();
+    engine.configure(r#"{"memory_blocks_model":false}"#).unwrap();
+
+    // 选过一次的英文词也一样：没有上文、上文是英文时照选过的来，中文上文明确时仍出中文
+    pick(&engine, "went", "went");
+    assert_eq!(top_after_model("", "went"), "went");
+    assert_eq!(top_after_model("Yesterday I ", "went"), "went");
+    assert_eq!(top_after_model("他遇到的", "went"), "问题");
+    engine.reset();
 }
 
 #[test]
@@ -2308,6 +2316,109 @@ fn english_brands_morphology_mixed_sentences_and_raw_fallback_work() {
     let cands = out["view"]["visible_candidates"].as_array().unwrap();
     let typed = cands.iter().position(|c| c["text"] == "youxuandesh").expect("照敲的字母也要有");
     assert!(typed >= 2, "照敲的字母不该占第 2 位");
+}
+
+/// 候选栏里的文字，从首选开始
+fn texts(envelope: &Value) -> Vec<String> {
+    let list = envelope["view"]["visible_candidates"].as_array().unwrap();
+    list.iter().map(|c| c["text"].as_str().unwrap().to_string()).collect()
+}
+
+/// 在空输入框里敲 `letters`，点选 `text`
+fn pick(engine: &ImeEngine, letters: &str, text: &str) {
+    let list = texts(&type_letters(engine, letters));
+    let index = list.iter().position(|t| t == text).unwrap_or_else(|| panic!("{letters} 里没有 {text}：{list:?}"));
+    let committed = json(&engine.select_candidate(index));
+    assert_eq!(committed["text"], text, "{committed}");
+    engine.reset();
+    engine.set_context(Some(""));
+}
+
+/// 敲 `letters` 时的候选栏
+fn typed(engine: &ImeEngine, letters: &str) -> Vec<String> {
+    let list = texts(&type_letters(engine, letters));
+    engine.reset();
+    list
+}
+
+#[test]
+fn a_fully_typed_english_word_comes_before_longer_guesses() {
+    let engine = engine();
+    for (word, capitalized, longer) in [
+        ("apple", "Apple", "AppleWatch"),
+        ("home", "Home", "HomePod"),
+        ("what", "What", "WhatsApp"),
+        ("java", "Java", "JavaScript"),
+        // 和中文撞车的也一样：长词本来排在「插图」「林肯」前面，换成敲全的词后还在前面
+        ("chat", "Chat", "ChatGPT"),
+        ("link", "Link", "LinkedIn"),
+    ] {
+        assert_eq!(typed(&engine, word)[..3], [word, capitalized, longer], "{word}");
+    }
+    // 「戴 AppleWatch」是常见搭配，也不能越过敲全的词
+    engine.set_context(Some("他今天戴"));
+    assert_eq!(typed(&engine, "apple")[0], "apple");
+    engine.set_context(None);
+
+    // 没敲全的照旧补全；中文排第一的，英文还在第 2 位，不另外加首字母大写的
+    assert_eq!(typed(&engine, "iphon")[0], "iPhone");
+    assert_eq!(typed(&engine, "typesc")[0], "TypeScript");
+    let women = typed(&engine, "women");
+    assert_eq!(women[..2], ["我们", "women"]);
+    assert!(!women.contains(&"Women".to_string()), "{women:?}");
+    // 首字母大写的不挤掉完整匹配的中文
+    assert_eq!(typed(&engine, "nice")[..3], ["nice", "你测", "Nice"]);
+}
+
+#[test]
+fn picked_english_words_are_remembered() {
+    let engine = engine();
+    // 长词、首字母大写的、照敲的，选过哪个下次就先出哪个
+    for choice in ["AppleWatch", "Apple", "apple", "AppleWatch", "apple"] {
+        pick(&engine, "apple", choice);
+        assert_eq!(typed(&engine, "apple")[0], choice);
+    }
+    // 和中文撞车的词也记得住，也改得回来
+    assert_eq!(typed(&engine, "like")[..2], ["立刻", "like"]);
+    pick(&engine, "like", "like");
+    assert_eq!(typed(&engine, "like")[..2], ["like", "立刻"]);
+    pick(&engine, "like", "立刻");
+    assert_eq!(typed(&engine, "like")[0], "立刻");
+
+    // 只管敲全的那串字母：句子中间、没敲全的都不受影响，候选栏一个字都不变
+    let others = ["womenqu", "nic", "nicesuan", "shout", "peisage"];
+    let before = others.map(|letters| typed(&engine, letters));
+    for (letters, choice) in
+        [("women", "women"), ("nice", "Nice"), ("nice", "nice"), ("shouting", "shouting"), ("sage", "sage")]
+    {
+        pick(&engine, letters, choice);
+        assert_eq!(typed(&engine, letters)[0], choice);
+    }
+    assert_eq!(others.map(|letters| typed(&engine, letters)), before);
+    assert_eq!(before.map(|list| list[0].clone())[..4], ["我们去", "昵称", "你测算", "手套"]);
+
+    // 没敲完的拼音不是词，选了也不记
+    pick(&engine, "youxuandesh", "youxuandesh");
+    assert_ne!(typed(&engine, "youxuandesh")[0], "youxuandesh");
+}
+
+#[test]
+fn a_longer_word_used_before_stays_behind_the_typed_word() {
+    let engine = engine();
+    let commit_top = |letters: &str, text: &str| {
+        assert_eq!(top_text(&type_letters(&engine, letters)), text);
+        engine.key(IME_KEY_SPACE, 0);
+        engine.reset();
+    };
+    commit_top("github", "GitHub");
+    pick(&engine, "github", "github");
+    pick(&engine, "github", "GitHub");
+    // 没敲全时照旧直接出用过的词，敲全了 git 就先出 Git
+    assert_eq!(typed(&engine, "gith")[0], "GitHub");
+    assert_eq!(typed(&engine, "git")[..2], ["Git", "GitHub"]);
+    // 敲 git 时选过它，才让它排第一
+    pick(&engine, "git", "GitHub");
+    assert_eq!(typed(&engine, "git")[0], "GitHub");
 }
 
 #[test]

@@ -40,6 +40,7 @@
 //! - **刷新回调**只在「结果刚写入缓存，且最新一次击键等的正是这个键」时触发，每个结果至多一次。
 //!   打分器的结果在后台线程上触发，宿主选词器的结果在调用 [`ChooserHandle::deliver`] 的线程上触发。
 
+use ime_core::decoder::WHOLE_WORD_MEMORY_MAX;
 use ime_core::{Candidate, TRIGRAM_POOL_MAX_GAP};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -250,6 +251,10 @@ pub enum ChooserDelivery {
 ///    简拼展开（`菜谱<cai'pu>`、`失去了<shi'qu'le>`）与英文补全（`intelligent<intelligent>`）是在猜用户没敲出来的字母。
 ///    理由与第 3 条相同：模型只看得到上文之后哪个词更通顺，看不到用户敲的就是 c-p-u。
 ///    编码与输入等长的候选不受影响（`AI<ai>` 与 `爱<ai>`、`API<api>` 与 `阿批<a'pi>` 是真正的歧义，仍交给模型）。
+///    英文是因为用户选过才排到第一时，解码器本来更看好的中文也不剔除：`went` 本来先出「问题<wen'ti>」，
+///    选过一次 went 之后，「他遇到的」后面还是由模型在两者之间定，选过的那次按先验算。
+///    选过一次英文，再用 Qwen2.5-0.5B 测同一串字母（剔除 → 不剔除，括号里是没有这份记忆时）：
+///    上文该出中文的 349 句对 49 → 301（315），中文里夹这个英文词的 101 句对 96 → 88（54），整句英文 45 句都对（39）。
 ///
 /// 第 5 条只管「英文首选敲全了」这一种情况，其余的候选池与原来完全相同：
 /// - 首选本身就是简拼展开或补全时（`pc` → 赔偿、`mac` → 马车、`java` → JavaScript），池里的候选都是同一类猜测，
@@ -271,7 +276,9 @@ pub enum ChooserDelivery {
 /// 「菜谱」，`sql` → 失去了，`intel` → intelligent，`docker` → docker。`data/eval/english_cases.tsv`（68 个规则重排
 /// 本来就对的英文 / 中英混输用例）上，没有第 5 条与大小写去重时 Qwen2.5-0.5B 改错 13 个、Qwen3-0.6B 改错 6 个，
 /// 有了之后都是 0 个；其余用例集的候选池一个都没有变。
-pub fn select_scoring_pool(candidates: &[Candidate]) -> Vec<Candidate> {
+///
+/// `top_memory` 是当前首选的个人记忆强度（[`UserMemory::boost`]），首选不是靠个人记忆排在第一时为 0
+pub fn select_scoring_pool(candidates: &[Candidate], top_memory: f32) -> Vec<Candidate> {
     let max_len = candidates.iter().map(|c| c.consumed_len).max().unwrap_or(0);
     let mut top_is_exact_word = false;
     let mut top_code_letters = String::new();
@@ -331,6 +338,8 @@ pub fn select_scoring_pool(candidates: &[Candidate]) -> Vec<Candidate> {
                 && c_letters != top_code_letters;
             let is_context_supported_split =
                 c.segments.len() == 2 && c.l1_inferred_colloc_bonus > 0.0;
+            let beats_top_without_memory =
+                top_memory > 0.0 && c.l1_cost < top_cost + top_memory.min(WHOLE_WORD_MEMORY_MAX);
             let is_trigram_preferred_long_split = c.text.chars().count() >= 3
                 && match (c.trigram_score, top_trigram_score) {
                     _ if is_supplement => true,
@@ -344,7 +353,7 @@ pub fn select_scoring_pool(candidates: &[Candidate]) -> Vec<Candidate> {
                     && !is_diff_reading_same_len
                     && !is_context_supported_split
                     && !is_trigram_preferred_long_split)
-                || (top_is_typed_english && c_letters.len() > input_letter_len)
+                || (top_is_typed_english && c_letters.len() > input_letter_len && !beats_top_without_memory)
                 || (top_is_exact_bilingual && !c.text.bytes().any(|b| b.is_ascii_alphabetic()))
             {
                 continue;
@@ -1652,7 +1661,7 @@ mod tests {
         for i in 0..10 {
             list.push(cand(&format!("同音{i}"), 6, 30.0 + i as f32));
         }
-        let pool = select_scoring_pool(&list);
+        let pool = select_scoring_pool(&list, 0.0);
         assert_eq!(pool.len(), SCORING_POOL_MAX);
         assert_eq!(pool[0].text, "实验");
         assert_eq!(pool[1].text, "试验");
@@ -1716,9 +1725,9 @@ mod tests {
     #[test]
     fn pool_deduplicates_ignoring_display_spaces() {
         let list = vec![cand("AI 选词", 8, 1.0), cand("AI选词", 8, 1.5), cand("爱选词", 8, 2.0)];
-        let texts: Vec<String> = select_scoring_pool(&list).into_iter().map(|c| c.text).collect();
+        let texts: Vec<String> = select_scoring_pool(&list, 0.0).into_iter().map(|c| c.text).collect();
         assert_eq!(texts, ["AI 选词", "爱选词"]);
-        assert!(select_scoring_pool(&[]).is_empty());
+        assert!(select_scoring_pool(&[], 0.0).is_empty());
     }
 
     /// 带编码的候选：`preedit` 是解码器给出的编码展示串（音节之间 `'`，词之间空格）
@@ -1729,7 +1738,7 @@ mod tests {
     }
 
     fn pool_texts(list: &[Candidate]) -> Vec<String> {
-        select_scoring_pool(list).into_iter().map(|c| c.text).collect()
+        select_scoring_pool(list, 0.0).into_iter().map(|c| c.text).collect()
     }
 
     #[test]
@@ -1747,6 +1756,22 @@ mod tests {
         assert_eq!(pool_texts(&api), ["API", "阿批"]);
         let bug = [coded("bug", "bug", 3), coded("不过", "bu'guo", 3), coded("不够", "bu'gou", 3)];
         assert_eq!(pool_texts(&bug), ["bug"]);
+    }
+
+    #[test]
+    fn pool_keeps_likelier_chinese_when_the_english_top_owes_its_place_to_memory() {
+        let pool = |list: &[(&str, &str, f32)], memory: f32| {
+            let coded = |&(text, code, cost): &(&str, &str, f32)| Candidate { l1_cost: cost, ..coded(text, code, 4) };
+            let list: Vec<Candidate> = list.iter().map(coded).collect();
+            select_scoring_pool(&list, memory).into_iter().map(|c| c.text).collect::<Vec<_>>()
+        };
+        // `went` 本来先出「问题」；选过一次 went，代价从 13.95 减到 7.95，排到首位。「稳妥」本来就排在 went 后面
+        let went = [("went", "went", 7.95), ("问题", "wen'ti", 10.25), ("稳妥", "wen'tuo", 14.44)];
+        assert_eq!(pool(&went, 6.5), ["went", "问题"]);
+        assert_eq!(pool(&went, 0.0), ["went"]);
+        // java 本来就排第一（11.29），用得再多也不拿它和补全、简拼比
+        let java = [("java", "java", 5.29), ("JavaScript", "javascript", 11.79), ("加完", "jia'wan", 12.5)];
+        assert_eq!(pool(&java, 12.0), ["java"]);
     }
 
     #[test]

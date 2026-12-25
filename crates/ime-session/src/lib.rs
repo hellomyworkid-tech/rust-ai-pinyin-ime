@@ -4750,7 +4750,7 @@ mod tests {
         assert!(colloc_idx <= 3, "collocation index should be <= 3, got {colloc_idx}");
 
         // `[联想补全]` 严禁混入大模型同音打分池（防止空格被模型误改成未敲完的 4 字扩展词）
-        let pool = ime_ai::select_scoring_pool(&s.current_candidates);
+        let pool = ime_ai::select_scoring_pool(&s.current_candidates, 0.0);
         assert!(
             !pool.iter().any(|c| c.text == "这单生意"),
             "collocation completion must not enter LLM scoring pool: {pool:?}"

@@ -17,6 +17,13 @@ final class RustEngineTests: XCTestCase {
         return try RustEngine(lexiconURL: lexiconURL, userDictionaryURL: userDictionary)
     }
 
+    /// 没学过任何词的新引擎打这串字母的首选
+    private static func firstCandidate(_ letters: String) throws -> String? {
+        let fresh = try makeEngine()
+        for letter in letters { _ = fresh.handle(.character(letter)) }
+        return fresh.currentView().visibleCandidates.first?.text
+    }
+
     override func setUpWithError() throws {
         try super.setUpWithError()
         engine = try Self.makeEngine()
@@ -334,6 +341,34 @@ final class RustEngineTests: XCTestCase {
 
         engine = try Self.makeEngine(userDictionary: file)
         XCTAssertEqual(type("shiyan").visibleCandidates.first?.text, second, "重新打开后应当记得上次的选择")
+    }
+
+    /// 打全的英文词排在猜的长词前面；主动选过一次的英文词也记得住，存盘重开还在
+    func testPickedEnglishWordIsSavedAndReloaded() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("RustEngineTests-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("user_dict.json")
+
+        var learner: RustEngine? = try Self.makeEngine(userDictionary: file)
+        engine = learner
+        XCTAssertEqual(type("apple").visibleCandidates.prefix(3).map(\.text), ["apple", "Apple", "AppleWatch"])
+        guard case .commit = engine.selectCandidate(at: 1) else { return XCTFail("应当上屏") }
+        let like = type("like").visibleCandidates.map(\.text)
+        XCTAssertEqual(like.first, "立刻")
+        guard case .commit = engine.selectCandidate(at: try XCTUnwrap(like.firstIndex(of: "like"))) else {
+            return XCTFail("应当上屏")
+        }
+        // 释放时等写盘完成
+        engine = nil
+        learner = nil
+
+        engine = try Self.makeEngine(userDictionary: file)
+        XCTAssertEqual(type("apple").visibleCandidates.prefix(2).map(\.text), ["Apple", "apple"])
+        engine.reset()
+        XCTAssertEqual(type("like").visibleCandidates.first?.text, "like")
+        engine.reset()
+        XCTAssertEqual(type("liken").visibleCandidates.first?.text, try Self.firstCandidate("liken"), "只管打全的这串字母")
     }
 
     /// SW-5：另一个引擎（另一个键盘进程）写过个人词库后，reloadUserDictionaryIfChanged 读入它学到的词，

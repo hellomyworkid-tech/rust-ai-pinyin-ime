@@ -200,6 +200,7 @@ impl ImeCoreEngine {
             .values()
             .filter_map(|rec| {
                 if (rec.commit_count < 2 && rec.explicit_count == 0)
+                    || rec.typed_word
                     || UserDict::is_polluted_entry(&rec.code_key, &rec.text)
                 {
                     return None;

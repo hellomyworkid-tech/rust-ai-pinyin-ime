@@ -145,6 +145,18 @@ pub struct UserWordRecord {
     /// 精确区分同串多切分歧义词（如「反感」vs「方案」），旧版本词库缺省为 `None`
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub syllable_code: Option<String>,
+    /// 普通英文词：照敲的 apple，或者只是首字母大写的 Apple，记的时候查过词库里有这个词。
+    /// 只管敲全的那串字母：不在句子中间用，也不靠前几个字母召回，否则选过一次 Nice，`nic` 就不出「你才」了。
+    /// 光看文字分不清照敲的词和没敲完的拼音，没有这个标记的照敲字母一律当残片清掉（见 [`UserDict::is_polluted_entry`]）
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub typed_word: bool,
+}
+
+impl UserWordRecord {
+    /// 这条记录能不能用：不是残片，或者是查过词库的英文词
+    fn is_usable(&self) -> bool {
+        self.typed_word || !UserDict::is_polluted_entry(&self.code_key, &self.text)
+    }
 }
 
 /// 用户在某段上文下主动改选的结果（上文相关的纠正记忆）
@@ -298,9 +310,17 @@ impl UserDict {
 
     /// 记住「在这段上文下输入这个编码时，用户没要首选、改选了 `text`」。同一上文再次改选会覆盖旧记录
     pub fn record_context_choice(&mut self, context: &str, code_key: &str, text: &str) {
-        if Self::is_polluted_entry(code_key, text) {
-            return;
+        if !Self::is_polluted_entry(code_key, text) {
+            self.insert_context_choice(context, code_key, text);
         }
+    }
+
+    /// 同 [`Self::record_context_choice`]，用于普通英文词。调用方要先确认词库里有这个词
+    pub fn record_typed_word_context_choice(&mut self, context: &str, word: &str) {
+        self.insert_context_choice(context, word, word);
+    }
+
+    fn insert_context_choice(&mut self, context: &str, code_key: &str, text: &str) {
         let Some(key) = Self::context_choice_key(context, code_key) else {
             return;
         };
@@ -432,6 +452,14 @@ impl UserDict {
             .to_ascii_lowercase()
     }
 
+    /// 上屏的就是照敲的小写字母：可能是英文词（apple），也可能是没敲完的拼音（youxuandesh）
+    pub fn is_typed_letters(code_key: &str, text: &str) -> bool {
+        let text = text.trim();
+        !text.is_empty()
+            && text.bytes().all(|b| b.is_ascii_lowercase())
+            && text == Self::normalize_key(code_key)
+    }
+
     /// 判断候选词条是否为未完成拼音兜底碎片（如 `"可以优化的地 f"`、`"切换的 w 时候"`、`"z 也不对"`）
     /// 或原样小写回显（如 `"p" -> "p"`），此类碎片绝不能写入或召回自个人记忆词库
     pub fn is_polluted_entry(code_key: &str, text: &str) -> bool {
@@ -440,8 +468,9 @@ impl UserDict {
         if norm.is_empty() || trimmed.is_empty() {
             return true;
         }
-        // 原样纯小写字母（如敲 p 直接上屏 p）不应记入用户词频，防止压过正常汉字候选
-        if trimmed.bytes().all(|b| b.is_ascii_lowercase()) && trimmed == norm {
+        // 原样纯小写字母（如敲 p 直接上屏 p）不应记入用户词频，防止压过正常汉字候选。
+        // 词库里有的英文词另走 `record_typed_word`
+        if Self::is_typed_letters(code_key, text) {
             return true;
         }
         // 若包含中文（非 ASCII 字符），同时夹杂全小写 ASCII 字母片段（如「可以优化的地 f」「切换的 w 时候」），
@@ -495,12 +524,12 @@ impl UserDict {
     /// 清理词库中历史遗留的残片/污染词条，返回清理的条目数
     pub fn sanitize(&mut self) -> usize {
         let before = self.records.len();
-        self.records
-            .retain(|_, rec| !Self::is_polluted_entry(&rec.code_key, &rec.text));
+        self.records.retain(|_, rec| rec.is_usable());
         for (key, words) in self.custom_words.iter_mut() {
             words.retain(|w| {
-                !Self::is_polluted_entry(key, w)
-                    && self.records.contains_key(&format!("{key}\t{w}"))
+                self.records
+                    .get(&format!("{key}\t{w}"))
+                    .is_some_and(|rec| rec.typed_word || !Self::is_polluted_entry(key, w))
             });
         }
         self.custom_words.retain(|_, v| !v.is_empty());
@@ -575,9 +604,25 @@ impl UserDict {
         now_secs: u64,
         is_explicit_override: bool,
     ) {
-        if Self::is_polluted_entry(code_key, text) {
-            return;
+        if !Self::is_polluted_entry(code_key, text) {
+            self.record(code_key, text, prev_word, now_secs, is_explicit_override, false);
         }
+    }
+
+    /// 记录一次普通英文词上屏（敲 `apple` 选 apple 或 Apple）。调用方要先确认词库里有这个词
+    pub fn record_typed_word(&mut self, word: &str, prev_word: Option<&str>, is_explicit_override: bool) {
+        self.record(word, word, prev_word, Self::now_secs(), is_explicit_override, true);
+    }
+
+    fn record(
+        &mut self,
+        code_key: &str,
+        text: &str,
+        prev_word: Option<&str>,
+        now_secs: u64,
+        is_explicit_override: bool,
+        typed_word: bool,
+    ) {
         let normalized_key = Self::normalize_key(code_key);
         let explicit_syl_code = Self::parse_explicit_syllable_code(code_key, text);
         self.next_seq = self.next_seq.wrapping_add(1);
@@ -594,6 +639,7 @@ impl UserDict {
             last_seq: cur_seq,
             explicit_count: 0,
             syllable_code: explicit_syl_code.clone(),
+            typed_word,
         });
 
         let elapsed = now_secs.saturating_sub(rec.last_updated_secs) as f32;
@@ -784,7 +830,7 @@ impl UserDict {
         let fuzzy = crate::pinyin::FuzzyPinyinConfig::default();
         let mut matches: Vec<(f32, UserWordRecord)> = Vec::new();
         for rec in self.records.values() {
-            if Self::is_polluted_entry(&rec.code_key, &rec.text) {
+            if rec.typed_word || Self::is_polluted_entry(&rec.code_key, &rec.text) {
                 continue;
             }
             let rec_norm = Self::normalize_key(&rec.code_key);
@@ -826,11 +872,8 @@ impl UserDict {
         let mut out: Vec<UserWordRecord> = words
             .iter()
             .filter_map(|w| {
-                if Self::is_polluted_entry(&normalized_key, w) {
-                    return None;
-                }
-                let map_key = format!("{normalized_key}\t{w}");
-                self.records.get(&map_key).cloned()
+                let rec = self.records.get(&format!("{normalized_key}\t{w}"))?;
+                (rec.typed_word || !Self::is_polluted_entry(&normalized_key, w)).then(|| rec.clone())
             })
             .collect();
         out.sort_by(|a, b| {
@@ -876,12 +919,16 @@ impl UserDict {
     }
 
     pub fn user_boost_at(&self, code_key: &str, text: &str, now_secs: u64) -> f32 {
-        if self.records.is_empty() || Self::is_polluted_entry(code_key, text) {
+        if self.records.is_empty() {
             return 0.0;
         }
         let normalized_key = Self::normalize_key(code_key);
         let map_key = format!("{normalized_key}\t{text}");
-        if let Some(rec) = self.records.get(&map_key) {
+        if let Some(rec) = self
+            .records
+            .get(&map_key)
+            .filter(|rec| rec.typed_word || !Self::is_polluted_entry(code_key, text))
+        {
             let elapsed = now_secs.saturating_sub(rec.last_updated_secs) as f32;
             rec.dynamic_score * (-self.decay_lambda * elapsed).exp()
         } else {
@@ -1530,6 +1577,7 @@ mod tests {
                 last_seq: 99,
                 explicit_count: 1,
                 syllable_code: None,
+                typed_word: false,
             },
         );
         dirty
@@ -1541,6 +1589,34 @@ mod tests {
         assert!(!cleaned.records.contains_key("shishenm\t是什么印章"));
         assert!(cleaned.top_user_records("shishenm").is_empty());
         assert!(cleaned.records.contains_key("shishenmeyz\t是什么印章"));
+    }
+
+    #[test]
+    fn typed_english_words_survive_saving_but_raw_letters_do_not() {
+        let dir = TempDir::new("typed-words");
+        let path = dir.0.join("user_dict.json");
+        let mut dict = UserDict::new();
+        dict.record_typed_word("apple", None, true);
+        dict.record_commit_ex("apple", "AppleWatch", None, true);
+        // 没查过词库的照敲字母照旧不收，旧版本写进文件里的读入时清掉
+        dict.record_commit_ex("youxuandesh", "youxuandesh", None, true);
+        assert_eq!(dict.commit_count("youxuandesh", "youxuandesh"), 0);
+        let mut stale = dict.records["apple\tapple"].clone();
+        (stale.text, stale.code_key, stale.typed_word) = ("p".into(), "p".into(), false);
+        dict.records.insert("p\tp".to_string(), stale);
+        dict.custom_words.insert("p".to_string(), vec!["p".to_string()]);
+        dict.save_to_file(&path).unwrap();
+
+        let loaded = UserDict::load_from_file(&path).unwrap();
+        assert!(!loaded.records.contains_key("p\tp") && !loaded.custom_words.contains_key("p"));
+        let words: Vec<String> = loaded.top_user_records("apple").into_iter().map(|r| r.text).collect();
+        assert_eq!(words, ["AppleWatch", "apple"]);
+        assert!(loaded.user_boost("apple", "apple") > 6.0);
+        // 只管敲全的那串字母
+        assert!(loaded.prefix_matches("appl").iter().all(|r| r.text != "apple"));
+        // 别的记录不多写这个字段
+        let json = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(json.matches("typed_word").count(), 1);
     }
 
     #[test]

@@ -1419,7 +1419,7 @@ fn t9_regressions_dai_bei_kafei_and_qu_qian_stay_in_scoring_pool() {
         "R1 帮我带杯咖啡 必须留在完整候选列表中: {r1_full:?}"
     );
     let r1_report = ai.local_engine.rerank_candidates("", AppScene::General, r1_l1.candidates);
-    let r1_pool: Vec<String> = select_scoring_pool(&r1_report.candidates)
+    let r1_pool: Vec<String> = select_scoring_pool(&r1_report.candidates, 0.0)
         .into_iter()
         .map(|c| c.text.clone())
         .collect();
@@ -1441,7 +1441,7 @@ fn t9_regressions_dai_bei_kafei_and_qu_qian_stay_in_scoring_pool() {
         "R2 没带卡怎么取钱 必须留在完整候选列表中: {r2_full:?}"
     );
     let r2_report = ai.local_engine.rerank_candidates("", AppScene::General, r2_l1.candidates);
-    let r2_pool: Vec<String> = select_scoring_pool(&r2_report.candidates)
+    let r2_pool: Vec<String> = select_scoring_pool(&r2_report.candidates, 0.0)
         .into_iter()
         .map(|c| c.text.clone())
         .collect();
