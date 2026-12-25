@@ -14,6 +14,7 @@ enum ByteFormat {
 
 /// 下载管理器（DownloadManager）能处理的文件：本地模型、完整词库
 protocol DownloadableFile: Identifiable, Equatable where ID == String {
+    /// 原站上的地址（镜像站上的见 DownloadMirror）
     var downloadURL: URL { get }
     /// 下载的字节数（压缩包的大小）
     var bytes: Int64 { get }
@@ -175,6 +176,15 @@ enum ResumeInfo {
     /// 已经下了多少字节；读不出来返回 nil
     static func bytesReceived(in data: Data) -> Int64? {
         (fields(in: data)?["NSURLSessionResumeBytesReceived"] as? NSNumber)?.int64Value
+    }
+
+    /// 当初是从哪个地址开始下的（跳转之前的固定地址）；读不出来返回 nil。
+    /// 续传只能回到同一个站：换了下载源，之前的续传数据就用不上了
+    static func originalURL(in data: Data) -> URL? {
+        guard let request = fields(in: data)?["NSURLSessionResumeOriginalRequest"] as? Data,
+              let unarchiver = try? NSKeyedUnarchiver(forReadingFrom: request) else { return nil }
+        let decoded = try? unarchiver.decodeTopLevelObject(of: [NSURLRequest.self], forKey: archiveKey)
+        return (decoded as? NSURLRequest)?.url
     }
 
     /// 让续传从固定地址重新开始，而不是从跳转后的临时链接开始。

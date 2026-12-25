@@ -119,7 +119,7 @@ final class IMEAppRuntime: ObservableObject {
         self.paths = paths
         paths.ensureDirectoriesExist()
         self.settingsStore = MacSettingsStore(url: paths.settingsURL)
-        self.downloader = AssetDownloader(paths: paths)
+        self.downloader = AssetDownloader(paths: paths, source: settingsStore.settings.downloadSource)
         self.aiController = MacAIController(paths: paths)
         self.candidatePanel = CandidatePanelController()
         self.modeHUD = ModeHUDPanel()
@@ -215,6 +215,7 @@ final class IMEAppRuntime: ObservableObject {
             guard let self else { return }
             self.engine?.apply(settings: newSettings, scene: self.currentScene)
             self.aiController.apply(settings: newSettings)
+            self.downloader.source = newSettings.downloadSource
             self.activeController?.refreshUIFromCurrentEngine()
         }
 

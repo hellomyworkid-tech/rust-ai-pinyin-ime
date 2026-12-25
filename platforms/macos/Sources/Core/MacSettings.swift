@@ -234,6 +234,8 @@ struct MacSettings: Codable, Equatable {
     var appearance: Appearance = Appearance()
     var input: InputBehavior = InputBehavior()
     var fuzzy: Fuzzy = Fuzzy()
+    /// 词库和本地模型从哪里下载
+    var downloadSource: DownloadSource = .original
 
     init() {}
 
@@ -246,6 +248,7 @@ struct MacSettings: Codable, Equatable {
         appearance = c.safeValue(.appearance) ?? d.appearance
         input = c.safeValue(.input) ?? d.input
         fuzzy = c.safeValue(.fuzzy) ?? d.fuzzy
+        downloadSource = c.safeValue(.downloadSource) ?? d.downloadSource
     }
 
     static func load(from url: URL = AppPaths.shared.settingsURL) -> MacSettings {

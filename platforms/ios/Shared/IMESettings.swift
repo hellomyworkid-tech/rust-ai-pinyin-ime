@@ -90,6 +90,8 @@ struct IMESettings: Codable, Equatable {
     var voiceASRMode: VoiceASRMode = .apple
     /// 使用端侧模型最小改动整理语音结果（支持 Apple 智能或已下载的本地千问模型）
     var voicePolish = false
+    /// 词库和模型从哪里下载（只有 App 用，键盘不联网）
+    var downloadSource: DownloadSource = .original
 
     init() {}
 
@@ -111,6 +113,7 @@ struct IMESettings: Codable, Equatable {
         voiceInput = c.value(.voiceInput) ?? d.voiceInput
         voiceASRMode = c.value(.voiceASRMode) ?? d.voiceASRMode
         voicePolish = c.value(.voicePolish) ?? d.voicePolish
+        downloadSource = c.value(.downloadSource) ?? d.downloadSource
     }
 
     static func load() -> IMESettings {

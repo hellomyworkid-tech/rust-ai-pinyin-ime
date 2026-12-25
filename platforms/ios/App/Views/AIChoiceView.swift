@@ -162,10 +162,11 @@ private struct LocalModelSection: View {
             ForEach(downloads.catalog) { model in
                 ModelRow(model: model)
             }
+            DownloadSourcePicker()
         } header: {
             Text("可下载的模型")
         } footer: {
-            Text("模型存在 App 和键盘共用的位置，不会进备份。iOS 对键盘的内存限制很严，剩余内存不够时键盘会暂时不加载模型，改按规则选词，不影响打字。")
+            Text("\(settings.settings.downloadSource.hint ?? "")模型存在 App 和键盘共用的位置，不会进备份。iOS 对键盘的内存限制很严，剩余内存不够时键盘会暂时不加载模型，改按规则选词，不影响打字。")
         }
     }
 

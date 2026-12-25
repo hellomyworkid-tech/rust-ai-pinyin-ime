@@ -70,6 +70,20 @@ struct RootView: View {
     }
 }
 
+/// 「下载源」一行。凡是能下载东西的地方（首页的词库、AI 选词、语音输入）都放一个，改的是同一个设置
+struct DownloadSourcePicker: View {
+    @EnvironmentObject private var settings: SettingsStore
+
+    var body: some View {
+        Picker("下载源", selection: settings.binding(\.downloadSource)) {
+            ForEach(DownloadSource.allCases) { source in
+                Text(source.title).tag(source)
+            }
+        }
+        .accessibilityIdentifier("picker-downloadSource")
+    }
+}
+
 extension SettingsStore {
     /// 给开关、选择器用的绑定：改一下就存一次
     func binding<Value>(_ keyPath: WritableKeyPath<IMESettings, Value>) -> Binding<Value> {

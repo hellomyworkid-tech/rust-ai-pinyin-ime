@@ -16,6 +16,7 @@ final class AppModel: ObservableObject {
     /// 不自动下载完整词库（调试构建的键盘包里自带完整词库时，见 live()）
     private let skipsLexiconAutoDownload: Bool
     private var networkCancellable: AnyCancellable?
+    private var sourceCancellable: AnyCancellable?
 
     init(settings: SettingsStore, downloads: ModelDownloadManager, lexicon: LexiconDownloadManager,
          voiceASRDownloads: VoiceASRDownloadManager? = nil,
@@ -31,6 +32,14 @@ final class AppModel: ObservableObject {
         self.keyboard = keyboard
         self.network = network
         self.skipsLexiconAutoDownload = skipsLexiconAutoDownload
+
+        useDownloadSource(settings.settings.downloadSource)
+        // 换了下载源：正在下的改从新的源下；还没下好的词库也马上再试，不用等下次打开 App
+        sourceCancellable = settings.$settings.map(\.downloadSource).removeDuplicates().dropFirst()
+            .sink { [weak self] source in
+                self?.useDownloadSource(source)
+                self?.ensureLexicon()
+            }
 
         // 新版本装好之后，旧版本的词库文件就不要了
         lexicon.onCompleted = { release in LexiconCatalog.removeOtherVersions(keeping: release) }
@@ -57,6 +66,12 @@ final class AppModel: ObservableObject {
                     current: $0.localModelID, removed: model.id, downloaded: remaining)
             }
         }
+    }
+
+    private func useDownloadSource(_ source: DownloadSource) {
+        lexicon.source = source
+        downloads.source = source
+        voiceASRDownloads.source = source
     }
 
     /// 完整词库没装好、也没在下，就在非按流量计费网络（Wi‑Fi）下自动开始下载。
@@ -216,7 +231,8 @@ final class AppModel: ObservableObject {
                                     directory: models,
                                     stagingDirectory: staging,
                                     network: network, freeSpace: freeSpace,
-                                    verifiesChecksums: false)
+                                    verifiesChecksums: false,
+                                    chooseMirror: { urls, _ in .success(urls[0]) })
     }
     private static func simulatedVoiceASRDownloads(network: NetworkMonitor,
                                                    freeSpace: @escaping () -> Int64) -> VoiceASRDownloadManager {
@@ -228,7 +244,8 @@ final class AppModel: ObservableObject {
                                        directory: root.appendingPathComponent("Models", isDirectory: true),
                                        stagingDirectory: staging,
                                        network: network, freeSpace: freeSpace,
-                                       verifiesChecksums: false)
+                                       verifiesChecksums: false,
+                                       chooseMirror: { urls, _ in .success(urls[0]) })
     }
     #endif
 }

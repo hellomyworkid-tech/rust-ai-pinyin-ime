@@ -214,6 +214,62 @@ final class AppWalkthroughTests: XCTestCase {
         cleanModels()
     }
 
+    /// 下载源：几个页面上改的是同一个设置，换到镜像站照样能下载
+    func testDownloadSource() {
+        launch(["SIM_DOWNLOAD_SECONDS": "3"])
+        tab("AI 选词")
+        tapMode("local")
+        cleanModels()
+        chooseSource("原站")
+        let hint = app.staticTexts.matching(NSPredicate(format: "label CONTAINS '可将下载源改为镜像站'")).firstMatch
+        XCTAssertTrue(hint.exists)
+        shot("22-source-original")
+        chooseSource("镜像站")
+        XCTAssertFalse(hint.exists, "已经在用镜像站，不用再提")
+        shot("23-source-mirror")
+        let id = "qwen3-0.6b-q4km"
+        button("download-\(id)").tap()
+        XCTAssertTrue(button("delete-\(id)").waitForExistence(timeout: 20), "下载没有完成")
+        cleanModels()
+
+        tab("语音输入")
+        button("voiceASRMode-senseVoice").tap()
+        scrollTo(button("picker-downloadSource"))
+        XCTAssertTrue(sourceIs("镜像站"))
+        shot("24-source-voice-mirror")
+        chooseSource("原站")
+        XCTAssertTrue(hint.exists)
+        shot("25-source-voice-original")
+        button("voiceASRMode-apple").tap()
+        XCTAssertFalse(button("picker-downloadSource").exists, "系统语音模型由系统下载，不归这里管")
+
+        // 首页只在词库还没装好时才有这一项
+        tab("首页")
+        scrollTo(element("lexiconStatus"))
+        if !element("lexiconStatus").label.contains("已就绪") {
+            scrollTo(button("picker-downloadSource"))
+            XCTAssertTrue(sourceIs("原站"))
+            shot("26-source-home")
+        }
+    }
+
+    private func sourceIs(_ title: String) -> Bool {
+        let picker = button("picker-downloadSource")
+        return "\(picker.label) \(picker.value as? String ?? "")".contains(title)
+    }
+
+    private func chooseSource(_ title: String) {
+        let picker = button("picker-downloadSource")
+        scrollTo(picker)
+        XCTAssertTrue(picker.waitForExistence(timeout: 5))
+        picker.tap()
+        let choice = app.buttons[title].firstMatch
+        XCTAssertTrue(choice.waitForExistence(timeout: 5))
+        choice.tap()
+        XCTAssertTrue(picker.waitForExistence(timeout: 5))
+        XCTAssertTrue(sourceIs(title), "\(picker.label) \(picker.value ?? "")")
+    }
+
     func testFailureThenAbandon() {
         launch(["SIM_DOWNLOAD_SECONDS": "5", "SIM_DOWNLOAD_FAIL": "qwen3-0.6b-q4km"])
         tab("AI 选词")

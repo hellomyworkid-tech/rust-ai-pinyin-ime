@@ -9,6 +9,8 @@ typealias ModelDownloadManager = DownloadManager<LocalModel>
 typealias LexiconDownloadManager = DownloadManager<LexiconRelease>
 /// 本地离线语音模型（SenseVoice）用的下载管理器
 typealias VoiceASRDownloadManager = DownloadManager<VoiceASRModel>
+/// 从几个镜像地址里挑一个能用的，第二个参数是文件应有的字节数
+typealias MirrorChooser = @Sendable ([URL], Int64) async -> Result<URL, DownloadMirror.Unavailable>
 
 /// 可下载文件（本地模型、完整词库）的下载状态机。下面说的「模型」「Models 目录」对词库同样适用，
 /// 词库的目录是 App Group 里的 Lexicon。
@@ -25,6 +27,7 @@ typealias VoiceASRDownloadManager = DownloadManager<VoiceASRModel>
 ///    核对解压后的大小和 SHA-256，再改名成 Models/<fileName>；每次解压用自己的 .part，
 ///    解压途中取消、紧接着又下完一次时，两次解压不会写同一个文件。
 /// 暂停时传输层交回续传数据，存在暂存目录里，App 重新打开后还能接着下。
+/// 下载源选了镜像站的，每次开始前先挑一个能用的镜像地址（DownloadMirror），再交给传输层。
 /// 核对途中进程被杀，或者完成事件还没交到管理器手里 App 就退出了，暂存目录里会留下下完的文件：
 /// 启动时模型已经装好的就删掉它，否则重新核对大小和 SHA-256，通过就装上，不通过就删掉。
 @MainActor
@@ -39,6 +42,24 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
     var onRemoved: ((Item) -> Void)?
 
     let catalog: [Item]
+    /// 从哪里下载。换了以后，正在下的马上改从新的源重新下；暂停、失败的等用户点继续、重试时再换
+    var source: DownloadSource = .original {
+        didSet {
+            guard source != oldValue else { return }
+            for model in catalog {
+                switch state(of: model) {
+                case .downloading:
+                    cancel(model)
+                    start(model)
+                case .paused(_, let total) where !awaitingPause.contains(model.id):
+                    // 换源后接不上之前的进度，照实显示；换回来又接得上
+                    states[model.id] = .paused(received: knownReceivedBytes(of: model), total: total)
+                default:
+                    break
+                }
+            }
+        }
+    }
     private let transport: DownloadTransport
     /// 装好的文件放在这里（键盘读的目录）
     private let modelsDirectory: URL?
@@ -56,14 +77,18 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
     private var cancelledIDs: Set<String> = []
     /// 正在后台核对 SHA-256（或解压）的模型。取消或删除时清掉，核对、解压结果回来时据此丢弃
     private var verifying: [String: UUID] = [:]
+    /// 正在挑镜像地址、还没交给传输层的模型。暂停、取消时清掉，挑好的地址回来时据此丢弃
+    private var choosingMirror: [String: UUID] = [:]
     /// 传输层已经查完上次留在后台的任务（收到 .reconnected）
     private(set) var hasReconnected = false
     /// 等 .reconnected 到了再做的事
     private var afterReconnectActions: [() -> Void] = []
     /// 是否核对 SHA-256（调试用的假下载通道写的是空数据，要关掉）
     private let verifiesChecksums: Bool
-    /// 开始一段后台运行时间（参数是名字），返回结束它的闭包。核对 SHA-256 期间用
+    /// 开始一段后台运行时间（参数是名字），返回结束它的闭包。核对 SHA-256、挑镜像地址期间用
     private let beginBackgroundActivity: @MainActor (String) -> @MainActor () -> Void
+    /// 挑镜像地址（测试和假下载通道里换掉，不联网）
+    private let chooseMirror: MirrorChooser
 
     /// beginBackgroundActivity：App 里接 UIApplication.beginBackgroundTask（见 AppModel.live()）。
     /// 默认什么都不做：单元测试不挂宿主 App，没有 UIApplication
@@ -74,9 +99,11 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
          network: NetworkConditions,
          freeSpace: @escaping () -> Int64 = { StorageCheck.availableBytes() },
          verifiesChecksums: Bool = true,
+         chooseMirror: @escaping MirrorChooser = { await DownloadMirror.firstUsable(of: $0, bytes: $1) },
          beginBackgroundActivity: @escaping @MainActor (String) -> @MainActor () -> Void = { _ in {} }) {
         self.catalog = catalog
         self.verifiesChecksums = verifiesChecksums
+        self.chooseMirror = chooseMirror
         self.beginBackgroundActivity = beginBackgroundActivity
         self.transport = transport
         self.modelsDirectory = directory
@@ -152,7 +179,7 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
             states[model.id] = .failed(.storage("读不到 App 和键盘共用的存储位置"))
             return
         }
-        let data = resumeData[model.id] ?? readResumeFile(model.id)
+        let data = usableResumeData(of: model)
         let received = data.flatMap(ResumeInfo.bytesReceived(in:)) ?? 0
         let remaining = max(0, model.bytes - received) + model.expansionBytes
         let available = freeSpace()
@@ -162,16 +189,57 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
             return
         }
         prepareModelsDirectory()
-        resumeData[model.id] = nil
         cancelledIDs.remove(model.id)
+        let mirrors = mirrors(of: model)
+        if mirrors.isEmpty {
+            begin(model, from: model.downloadURL, resumeData: data)
+        } else {
+            states[model.id] = .downloading(received: received, total: model.bytes)
+            chooseMirrorAndBegin(model, mirrors: mirrors, resumeData: data)
+        }
+    }
+
+    /// 选了镜像站时这个文件的镜像地址；选的是原站、或者没有镜像时是空的
+    private func mirrors(of model: Item) -> [URL] {
+        source == .mirror ? DownloadMirror.urls(for: model.downloadURL) : []
+    }
+
+    private func begin(_ model: Item, from url: URL, resumeData data: Data?) {
+        resumeData[model.id] = nil
         removeResumeFile(model.id)
-        states[model.id] = .downloading(received: received, total: model.bytes)
-        transport.start(id: model.id, url: model.downloadURL, resumeData: data)
+        states[model.id] = .downloading(received: data.flatMap(ResumeInfo.bytesReceived(in:)) ?? 0, total: model.bytes)
+        transport.start(id: model.id, url: url, resumeData: data)
+    }
+
+    /// 先挑一个能用的镜像地址再开始。有续传数据的先试它原来的地址，还能用就接着下，不能用才换别的、从头下。
+    /// 续传数据等真正开始了才清掉：挑地址这几秒里暂停、一个都用不了，进度都还在
+    private func chooseMirrorAndBegin(_ model: Item, mirrors: [URL], resumeData data: Data?) {
+        let previous = data.flatMap(ResumeInfo.originalURL(in:))
+        let candidates = mirrors.filter { $0 == previous } + mirrors.filter { $0 != previous }
+        let choose = chooseMirror
+        let token = UUID()
+        choosingMirror[model.id] = token
+        // 点了下载马上切走 App 也能挑完、交给后台会话
+        let endActivity = beginBackgroundActivity("mirror-\(model.id)")
+        Task { [weak self] in
+            defer { endActivity() }
+            let choice = await choose(candidates, model.bytes)
+            guard let self, self.choosingMirror[model.id] == token else { return }
+            self.choosingMirror[model.id] = nil
+            switch choice {
+            case .success(let url):
+                self.begin(model, from: url, resumeData: previous == nil || previous == url ? data : nil)
+            case .failure(let reason):
+                self.states[model.id] = .failed(.network(reason.message))
+            }
+        }
     }
 
     func pause(_ model: Item) {
         guard case .downloading(let received, let total) = state(of: model) else { return }
         states[model.id] = .paused(received: received, total: total)
+        // 还在挑镜像地址，传输层那边没有任务可停
+        if choosingMirror.removeValue(forKey: model.id) != nil { return }
         awaitingPause.insert(model.id)
         transport.pause(id: model.id)
     }
@@ -183,6 +251,7 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
         transport.cancel(id: model.id)
         cancelledIDs.insert(model.id)
         verifying[model.id] = nil
+        choosingMirror[model.id] = nil
         awaitingPause.remove(model.id)
         resumeAfterPause.remove(model.id)
         resumeData[model.id] = nil
@@ -227,7 +296,8 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
     private func handle(_ event: DownloadEvent) {
         switch event {
         case .progress(let id, let received, let total):
-            guard let model = model(id), case .downloading = state(of: model) else { return }
+            // 还在挑镜像地址时，传输层发来的只能是换源前那个旧任务的，不算数（失败也一样）
+            guard let model = model(id), choosingMirror[id] == nil, case .downloading = state(of: model) else { return }
             states[id] = .downloading(received: received, total: total > 0 ? total : model.bytes)
 
         case .active(let id, let received, let total):
@@ -259,12 +329,13 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
             default:
                 awaitingPause.remove(id)
                 resumeAfterPause.remove(id)
+                choosingMirror[id] = nil
                 removeResumeFile(id)
                 finalize(model, staged: file)
             }
 
         case .failed(let id, let failure, let data):
-            guard let model = model(id), case .downloading = state(of: model) else { return }
+            guard let model = model(id), choosingMirror[id] == nil, case .downloading = state(of: model) else { return }
             if let data { storeResumeData(data, for: id) }
             states[id] = .failed(failure)
 
@@ -423,10 +494,16 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
     }
 
     private func knownReceivedBytes(of model: Item) -> Int64 {
-        if let data = resumeData[model.id] ?? readResumeFile(model.id) {
-            return ResumeInfo.bytesReceived(in: data) ?? 0
-        }
-        return 0
+        usableResumeData(of: model).flatMap(ResumeInfo.bytesReceived(in:)) ?? 0
+    }
+
+    /// 存着的续传数据里，现在的下载源还能接着用的。系统续传时会回到当初的地址：
+    /// 换过下载源、或者那个镜像已经不在列表里了，就不能用，要从头下
+    private func usableResumeData(of model: Item) -> Data? {
+        guard let data = resumeData[model.id] ?? readResumeFile(model.id) else { return nil }
+        guard let url = ResumeInfo.originalURL(in: data) else { return data }
+        let mirrors = mirrors(of: model)
+        return (mirrors.isEmpty ? [model.downloadURL] : mirrors).contains(url) ? data : nil
     }
 
     private func fileIsComplete(_ model: Item) -> Bool {
@@ -491,8 +568,8 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
         for model in catalog {
             if fileIsComplete(model) {
                 states[model.id] = .downloaded
-            } else if let data = readResumeFile(model.id) {
-                states[model.id] = .paused(received: ResumeInfo.bytesReceived(in: data) ?? 0, total: model.bytes)
+            } else if readResumeFile(model.id) != nil {
+                states[model.id] = .paused(received: knownReceivedBytes(of: model), total: model.bytes)
             }
             checkEarlierFile(model)
         }

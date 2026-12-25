@@ -61,9 +61,14 @@ struct VoiceSettingsView: View {
                             .foregroundStyle(.orange)
                     }
                     VoiceASRModelRow(model: VoiceASRModelCatalog.defaultModel)
+                    DownloadSourcePicker()
                 }
             } header: {
                 Text(settings.settings.voiceASRMode == .apple ? "系统语音模型" : "本地语音模型")
+            } footer: {
+                if settings.settings.voiceASRMode == .senseVoice, let hint = settings.settings.downloadSource.hint {
+                    Text(hint)
+                }
             }
 
             Section {

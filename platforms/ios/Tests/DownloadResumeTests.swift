@@ -62,6 +62,7 @@ final class DownloadResumeTests: XCTestCase {
         let received = try XCTUnwrap(ResumeInfo.bytesReceived(in: resumeData), "读不出系统续传数据里的已下字节数")
         XCTAssertGreaterThan(received, 0)
         XCTAssertLessThan(received, Int64(body.count))
+        XCTAssertEqual(ResumeInfo.originalURL(in: resumeData), server.assetURL, "换下载源时靠它判断还能不能接着下")
         server.expireLinks()
         let before = server.requests.count
 
@@ -108,6 +109,7 @@ final class DownloadResumeTests: XCTestCase {
 
     func testUnreadableResumeDataIsLeftAlone() throws {
         XCTAssertNil(ResumeInfo.startingFromOriginalURL(Data("乱码".utf8)))
+        XCTAssertNil(ResumeInfo.originalURL(in: Data("乱码".utf8)))
         let legacy = try PropertyListSerialization.data(
             fromPropertyList: ["NSURLSessionResumeBytesReceived": 1], format: .binary, options: 0)
         XCTAssertNil(ResumeInfo.startingFromOriginalURL(legacy), "没有原始请求可换")

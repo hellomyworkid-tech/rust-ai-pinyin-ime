@@ -24,6 +24,9 @@ targets:
       - Sources
       # 直接复用 iOS 经过充分测试的智能中英文标点映射（无 UIKit 依赖）
       - path: ../ios/Keyboard/Logic/PunctuationMap.swift
+      # 下载源（原站 / 镜像站）和镜像地址也与 iOS 共用一份
+      - path: ../ios/Shared/DownloadSource.swift
+      - path: ../ios/App/Core/DownloadMirror.swift
       - path: Resources/InputMethodIcon.tiff
         buildPhase: resources
       - path: Resources/zh-Hans.lproj
@@ -125,6 +128,8 @@ targets:
       - Sources/InputMethod/ShiftTapDetector.swift
       - Sources/InputMethod/WakeInputSourceGuard.swift
       - path: ../ios/Keyboard/Logic/PunctuationMap.swift
+      - path: ../ios/Shared/DownloadSource.swift
+      - path: ../ios/App/Core/DownloadMirror.swift
     dependencies:
       - framework: Frameworks/ImeFFI.xcframework
         embed: false

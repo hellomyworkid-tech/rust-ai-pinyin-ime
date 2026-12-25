@@ -110,6 +110,7 @@ struct HomeView: View {
 /// 完整词库（雾凇全量词表，GPL-3.0）与三元语言模型（Fcitx5 libime，LGPL-2.1+）都不打进安装包，
 /// 连上 Wi‑Fi 后由 App 自动下载并校验（见 AppModel.ensureLexicon）。
 private struct LexiconSection: View {
+    @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var lexicon: LexiconDownloadManager
     @EnvironmentObject private var network: NetworkMonitor
 
@@ -132,6 +133,7 @@ private struct LexiconSection: View {
                         row(release)
                             .accessibilityIdentifier(release.kind == .lexicon ? "lexiconStatus" : "trigramLMStatus")
                     }
+                    DownloadSourcePicker()
                 }
             } header: {
                 Text("词库与语言模型")
@@ -144,8 +146,9 @@ private struct LexiconSection: View {
     private var footerText: Text {
         let lexBytes = lexicon.catalog.first(where: { $0.kind == .lexicon })?.bytes ?? LexiconCatalog.current.bytes
         let triBytes = lexicon.catalog.first(where: { $0.kind == .trigramLM })?.bytes ?? LexiconCatalog.currentTrigramLM.bytes
+        let hint = allDownloaded ? "" : settings.settings.downloadSource.hint ?? ""
         return Text(
-            "完整词库（约 \(ByteFormat.string(lexBytes))）和语言模型（约 \(ByteFormat.string(triBytes))）连上 Wi‑Fi 后会自动下载，用于提升全键和九宫格的整句选词准确率。下载完成前先用随 App 安装的基础词库。"
+            "完整词库（约 \(ByteFormat.string(lexBytes))）和语言模型（约 \(ByteFormat.string(triBytes))）连上 Wi‑Fi 后会自动下载，用于提升全键和九宫格的整句选词准确率。下载完成前先用随 App 安装的基础词库。\(hint)"
         )
     }
 

@@ -94,6 +94,9 @@ enum AssetTransferState: Equatable {
     }
 }
 
+/// 从几个镜像地址里挑一个能用的，第二个参数是文件应有的字节数
+typealias MirrorChooser = @Sendable ([URL], Int64) async -> Result<URL, DownloadMirror.Unavailable>
+
 /// macOS 词库与本地 GGUF 模型下载管理器（自动核对大小、SHA-256，词库流式解压 .xz 后原子替换）。
 @MainActor
 final class AssetDownloader: NSObject, ObservableObject {
@@ -106,10 +109,24 @@ final class AssetDownloader: NSObject, ObservableObject {
     var onModelInstalled: ((MacLocalModel, URL) -> Void)?
     var onModelRemoved: ((MacLocalModel) -> Void)?
 
+    /// 从哪里下载。换了以后，正在下的马上改从新的源重新下，没下好的词库和语言模型也再试一次
+    var source: DownloadSource {
+        didSet {
+            guard source != oldValue else { return }
+            let running = activeTasks.values.map(\.kind) + choosingMirror.values.map(\.kind)
+            for kind in running {
+                stop(kind)
+                begin(kind)
+            }
+            ensureLatestLexiconIfNeeded()
+        }
+    }
+
     private let paths: AppPaths
     private let fileManager = FileManager.default
+    private let configuration: URLSessionConfiguration
     private lazy var session: URLSession = {
-        let cfg = URLSessionConfiguration.default
+        let cfg = configuration
         cfg.waitsForConnectivity = true
         cfg.timeoutIntervalForRequest = 60
         cfg.timeoutIntervalForResource = 3600
@@ -127,13 +144,40 @@ final class AssetDownloader: NSObject, ObservableObject {
             case .model(let m): return m.id
             }
         }
+
+        /// 原站上的地址
+        var downloadURL: URL {
+            switch self {
+            case .lexicon(let r), .trigramLM(let r): return r.downloadURL
+            case .model(let m): return m.downloadURL
+            }
+        }
+
+        var bytes: Int64 {
+            switch self {
+            case .lexicon(let r), .trigramLM(let r): return r.bytes
+            case .model(let m): return m.bytes
+            }
+        }
     }
 
     private var activeTasks: [Int: (kind: TaskKind, task: URLSessionDownloadTask)] = [:]
+    /// 正在挑镜像地址、还没开始下的。取消时清掉，挑好的地址回来时据此丢弃
+    private var choosingMirror: [String: (kind: TaskKind, token: UUID)] = [:]
     private var verifyingIDs: Set<String> = []
+    private let chooseMirror: MirrorChooser
 
-    init(paths: AppPaths = .shared) {
+    /// configuration、chooseMirror 在测试里换掉，不联网
+    init(
+        paths: AppPaths = .shared,
+        source: DownloadSource = .original,
+        configuration: URLSessionConfiguration = .default,
+        chooseMirror: @escaping MirrorChooser = { await DownloadMirror.firstUsable(of: $0, bytes: $1) }
+    ) {
         self.paths = paths
+        self.source = source
+        self.configuration = configuration
+        self.chooseMirror = chooseMirror
         super.init()
         paths.ensureDirectoriesExist()
         cleanStalePartFiles()
@@ -169,63 +213,82 @@ final class AssetDownloader: NSObject, ObservableObject {
 
     func startLexiconDownload(_ release: MacLexiconRelease = MacLexiconCatalog.current) {
         guard !lexiconState.isBusy else { return }
-        paths.ensureDirectoriesExist()
-        lexiconState = .downloading(received: 0, total: release.bytes)
-        let task = session.downloadTask(with: release.downloadURL)
-        activeTasks[task.taskIdentifier] = (.lexicon(release), task)
-        task.resume()
+        begin(.lexicon(release))
     }
 
     func cancelLexiconDownload() {
-        for (tid, entry) in activeTasks {
-            if case .lexicon = entry.kind {
-                entry.task.cancel()
-                activeTasks.removeValue(forKey: tid)
-            }
-        }
-        verifyingIDs.remove(MacLexiconCatalog.current.id)
-        refreshDiskStates()
+        stop(.lexicon(MacLexiconCatalog.current))
     }
 
     func startTrigramLMDownload(_ release: MacLexiconRelease = MacLexiconCatalog.currentTrigramLM) {
         guard !trigramState.isBusy else { return }
-        paths.ensureDirectoriesExist()
-        trigramState = .downloading(received: 0, total: release.bytes)
-        let task = session.downloadTask(with: release.downloadURL)
-        activeTasks[task.taskIdentifier] = (.trigramLM(release), task)
-        task.resume()
+        begin(.trigramLM(release))
     }
 
     func cancelTrigramLMDownload() {
-        for (tid, entry) in activeTasks {
-            if case .trigramLM = entry.kind {
-                entry.task.cancel()
-                activeTasks.removeValue(forKey: tid)
-            }
-        }
-        verifyingIDs.remove(MacLexiconCatalog.currentTrigramLM.id)
-        refreshDiskStates()
+        stop(.trigramLM(MacLexiconCatalog.currentTrigramLM))
     }
 
     func startModelDownload(_ model: MacLocalModel) {
         let cur = modelStates[model.id] ?? .notDownloaded
         guard !cur.isBusy else { return }
-        paths.ensureDirectoriesExist()
-        modelStates[model.id] = .downloading(received: 0, total: model.bytes)
-        let task = session.downloadTask(with: model.downloadURL)
-        activeTasks[task.taskIdentifier] = (.model(model), task)
-        task.resume()
+        begin(.model(model))
     }
 
     func cancelModelDownload(_ model: MacLocalModel) {
-        for (tid, entry) in activeTasks {
-            if case .model(let m) = entry.kind, m.id == model.id {
-                entry.task.cancel()
-                activeTasks.removeValue(forKey: tid)
+        stop(.model(model))
+    }
+
+    /// 开始下一项。选了镜像站就先挑一个能用的镜像地址
+    private func begin(_ kind: TaskKind) {
+        paths.ensureDirectoriesExist()
+        setState(.downloading(received: 0, total: kind.bytes), of: kind)
+        let mirrors = source == .mirror ? DownloadMirror.urls(for: kind.downloadURL) : []
+        guard !mirrors.isEmpty else {
+            startTask(kind, from: kind.downloadURL)
+            return
+        }
+        let choose = chooseMirror
+        let token = UUID()
+        choosingMirror[kind.id] = (kind, token)
+        Task { @MainActor [weak self] in
+            let choice = await choose(mirrors, kind.bytes)
+            guard let self, self.choosingMirror[kind.id]?.token == token else { return }
+            self.choosingMirror[kind.id] = nil
+            switch choice {
+            case .success(let url):
+                self.startTask(kind, from: url)
+            case .failure(let reason):
+                self.setState(.failed("下载失败：\(reason.message)"), of: kind)
             }
         }
-        verifyingIDs.remove(model.id)
+    }
+
+    private func startTask(_ kind: TaskKind, from url: URL) {
+        let task = session.downloadTask(with: url)
+        activeTasks[task.taskIdentifier] = (kind, task)
+        task.resume()
+    }
+
+    /// 停掉一项：正在下的、在挑镜像地址的、在核对的都算。状态要先退回「没下载」，
+    /// refreshDiskStates 不改正忙的项目，不退回的话会一直停在「正在下载」，再也点不了下载
+    private func stop(_ kind: TaskKind) {
+        choosingMirror[kind.id] = nil
+        verifyingIDs.remove(kind.id)
+        for (tid, entry) in activeTasks where entry.kind.id == kind.id {
+            entry.task.cancel()
+            activeTasks.removeValue(forKey: tid)
+        }
+        setState(.notDownloaded, of: kind)
         refreshDiskStates()
+    }
+
+    private func setState(_ state: AssetTransferState, of kind: TaskKind) {
+        switch kind {
+        case .lexicon: lexiconState = state
+        case .trigramLM: trigramState = state
+        case .model(let model): modelStates[model.id] = state
+        }
     }
 
     func deleteModel(_ model: MacLocalModel) {

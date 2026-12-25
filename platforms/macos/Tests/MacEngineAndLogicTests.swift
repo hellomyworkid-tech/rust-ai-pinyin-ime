@@ -143,6 +143,7 @@ final class MacEngineAndLogicTests: XCTestCase {
         s.aiMode = .remote
         s.appearance.orientation = .vertical
         s.appearance.pageSize = 8
+        s.downloadSource = .mirror
         s.remoteAI.provider = .deepseek
         s.remoteAI.activeProfile = MacSettings.RemoteProviderProfile(
             baseURL: "https://api.deepseek.com/v1",
@@ -157,6 +158,99 @@ final class MacEngineAndLogicTests: XCTestCase {
         let attrs = try FileManager.default.attributesOfItem(atPath: url.path)
         let perms = (attrs[.posixPermissions] as? NSNumber)?.intValue
         XCTAssertEqual(perms, 0o600, "Settings with API keys must be 0600")
+    }
+
+    func testDownloadSourceSettingAndMirrorCoverage() throws {
+        XCTAssertEqual(MacSettings().downloadSource, .original)
+        func decode(_ json: String) throws -> MacSettings { try JSONDecoder().decode(MacSettings.self, from: Data(json.utf8)) }
+        XCTAssertEqual(try decode("{}").downloadSource, .original, "旧版本的设置里没有这一项")
+        let unknown = try decode(#"{"downloadSource":"以后才有的源","aiMode":"remote"}"#)
+        XCTAssertEqual(unknown.downloadSource, .original)
+        XCTAssertEqual(unknown.aiMode, .remote, "别的设置不受影响")
+
+        // 目录里每个要下载的文件都得有镜像，换文件时忘了配就会在这里发现
+        let originals = MacModelCatalog.all.map(\.downloadURL)
+            + [MacLexiconCatalog.current.downloadURL, MacLexiconCatalog.currentTrigramLM.downloadURL]
+        for original in originals {
+            let mirrors = DownloadMirror.urls(for: original)
+            XCTAssertFalse(mirrors.isEmpty, "没有镜像：\(original)")
+            for mirror in mirrors {
+                XCTAssertEqual(mirror.scheme, "https")
+                XCTAssertEqual(mirror.lastPathComponent, original.lastPathComponent)
+            }
+        }
+    }
+
+    @MainActor
+    func testDownloaderFollowsTheDownloadSource() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("aipinyin-mac-source-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppPaths(rootDirectory: dir)
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [OfflineServer.self]
+        OfflineServer.body = nil
+        OfflineServer.requested = []
+        let chooser = HeldMirrorChooser()
+        let downloader = AssetDownloader(paths: paths, source: .mirror, configuration: configuration, chooseMirror: chooser.choose)
+        let model = MacModelCatalog.all[0]
+        let mirror = DownloadMirror.urls(for: model.downloadURL)[0]
+
+        func wait(_ what: String, _ condition: () -> Bool) async {
+            let deadline = Date().addingTimeInterval(5)
+            while !condition() {
+                guard Date() < deadline else { return XCTFail("没有等到：\(what)") }
+                try? await Task.sleep(nanoseconds: 5_000_000)
+            }
+        }
+
+        // 挑镜像时取消：退回「没下载」，之后才挑好的地址不算数
+        downloader.startModelDownload(model)
+        XCTAssertEqual(downloader.modelStates[model.id], .downloading(received: 0, total: model.bytes))
+        await wait("挑镜像") { chooser.asked.count == 1 }
+        XCTAssertEqual(chooser.asked[0], DownloadMirror.urls(for: model.downloadURL))
+        downloader.cancelModelDownload(model)
+        XCTAssertEqual(downloader.modelStates[model.id], .notDownloaded)
+        chooser.answerAll(.success(mirror))
+        try await Task.sleep(nanoseconds: 50_000_000)
+        XCTAssertEqual(downloader.modelStates[model.id], .notDownloaded)
+        XCTAssertEqual(OfflineServer.requested, [])
+
+        // 一个镜像都用不了：说明原因，可以重试
+        downloader.startModelDownload(model)
+        await wait("第二次挑镜像") { chooser.asked.count == 2 }
+        chooser.answerAll(.failure(.noMirror))
+        await wait("报告失败") {
+            downloader.modelStates[model.id] == .failed("下载失败：\(DownloadMirror.Unavailable.noMirror.message)")
+        }
+
+        // 挑好了：从镜像站下。镜像给的文件不对就丢掉，不会装上
+        OfflineServer.body = Data("不是模型".utf8)
+        downloader.startModelDownload(model)
+        await wait("第三次挑镜像") { chooser.asked.count == 3 }
+        chooser.answerAll(.success(mirror))
+        await wait("发现文件不对") { downloader.modelStates[model.id] == .failed("模型文件大小不符，请重试") }
+        XCTAssertEqual(OfflineServer.requested, [mirror])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: model.localURL(in: paths.modelsDirectory).path))
+
+        // 正在下的时候换回原站：改从原站重新下，没下好的词库和语言模型也自动再试
+        OfflineServer.body = nil
+        downloader.startModelDownload(model)
+        await wait("第四次挑镜像") { chooser.asked.count == 4 }
+        chooser.answerAll(.success(mirror))
+        await wait("从镜像站下") { OfflineServer.requested.count == 2 }
+        downloader.source = .original
+        let originals = [model.downloadURL, MacLexiconCatalog.current.downloadURL, MacLexiconCatalog.currentTrigramLM.downloadURL]
+        await wait("从原站下") { OfflineServer.requested.count == 5 }
+        XCTAssertEqual(Set(OfflineServer.requested.suffix(3)), Set(originals))
+        XCTAssertEqual(chooser.asked.count, 4, "原站不用挑镜像")
+
+        // 正在下的时候取消：退回「没下载」，能再点下载
+        downloader.cancelModelDownload(model)
+        downloader.cancelLexiconDownload()
+        downloader.cancelTrigramLMDownload()
+        XCTAssertEqual(downloader.modelStates[model.id], .notDownloaded)
+        XCTAssertEqual(downloader.lexiconState, .notDownloaded)
+        XCTAssertEqual(downloader.trigramState, .notDownloaded)
     }
 
     func testChoicePromptParsingAndRemoteExtractors() throws {
@@ -722,5 +816,57 @@ final class MacEngineAndLogicTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: lexFile.path), "清理旧三元模型绝不能删掉完整词库")
         XCTAssertTrue(FileManager.default.fileExists(atPath: curTri.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: oldTri.path), "旧版三元模型应被清理")
+    }
+}
+
+/// 假的挑镜像：记下问过哪些地址，等测试答复
+private final class HeldMirrorChooser: @unchecked Sendable {
+    private let lock = NSLock()
+    private var questions: [[URL]] = []
+    private var waiting: [CheckedContinuation<Result<URL, DownloadMirror.Unavailable>, Never>] = []
+
+    var asked: [[URL]] { lock.withLock { questions } }
+
+    @Sendable func choose(_ urls: [URL], _ bytes: Int64) async -> Result<URL, DownloadMirror.Unavailable> {
+        await withCheckedContinuation { continuation in
+            lock.withLock {
+                questions.append(urls)
+                waiting.append(continuation)
+            }
+        }
+    }
+
+    func answerAll(_ result: Result<URL, DownloadMirror.Unavailable>) {
+        let ready = lock.withLock {
+            defer { waiting = [] }
+            return waiting
+        }
+        ready.forEach { $0.resume(returning: result) }
+    }
+}
+
+/// 不联网的假服务器：记下请求的地址。body 是空的就一直不答复，下载停在途中
+private final class OfflineServer: URLProtocol {
+    private static let lock = NSLock()
+    nonisolated(unsafe) private static var urls: [URL] = []
+    nonisolated(unsafe) static var body: Data?
+
+    static var requested: [URL] {
+        get { lock.withLock { urls } }
+        set { lock.withLock { urls = newValue } }
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+
+    override func startLoading() {
+        guard let url = request.url else { return }
+        Self.lock.withLock { Self.urls.append(url) }
+        guard let body = Self.body else { return }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
     }
 }

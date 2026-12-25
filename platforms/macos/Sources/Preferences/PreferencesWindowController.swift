@@ -54,7 +54,7 @@ private struct PreferencesRootView: View {
             )
             .tabItem { Label("AI 选词", systemImage: "sparkles") }
 
-            LexiconAboutTab(runtime: runtime, downloader: downloader)
+            LexiconAboutTab(runtime: runtime, settings: $settingsStore.settings, downloader: downloader)
                 .tabItem { Label("词库与关于", systemImage: "books.vertical") }
         }
         .padding(14)
@@ -363,10 +363,9 @@ private struct AISettingsTab: View {
 
                         modelProgressView(state: state)
                     }
-                    if model.id != MacModelCatalog.all.last?.id {
-                        Divider()
-                    }
+                    Divider()
                 }
+                DownloadSourceRow(source: $settings.downloadSource)
             }
             .padding(8)
         }
@@ -523,16 +522,40 @@ private struct AISettingsTab: View {
     }
 }
 
+/// 「下载源」一行：AI 选词的模型列表和词库页各放一个，改的是同一个设置
+private struct DownloadSourceRow: View {
+    @Binding var source: DownloadSource
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Picker("下载源", selection: $source) {
+                ForEach(DownloadSource.allCases) { source in
+                    Text(source.title).tag(source)
+                }
+            }
+            .pickerStyle(.segmented)
+            .fixedSize()
+            if let hint = source.hint {
+                Text(hint)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+}
+
 // MARK: - 4. 词库与关于
 
 private struct LexiconAboutTab: View {
     @ObservedObject var runtime: IMEAppRuntime
+    @Binding var settings: MacSettings
     @ObservedObject var downloader: AssetDownloader
 
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
-                GroupBox("完整词库（GitHub Release 自动校验与热更新）") {
+                GroupBox("完整词库与语言模型（自动校验与热更新）") {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack {
                             VStack(alignment: .leading, spacing: 4) {
@@ -609,6 +632,10 @@ private struct LexiconAboutTab: View {
                                 .font(.system(size: 11.5))
                                 .foregroundStyle(.secondary)
                         }
+
+                        Divider()
+
+                        DownloadSourceRow(source: $settings.downloadSource)
 
                         HStack {
                             Button("打开词库目录") {

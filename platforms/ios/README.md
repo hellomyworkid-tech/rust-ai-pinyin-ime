@@ -77,6 +77,7 @@ App/
     ModelDownloadManager.swift   下载状态机（开始 / 进度 / 暂停 / 继续 / 失败 / 校验 / 取消 / 删除）
     BackgroundDownloadTransport.swift   后台 URLSession 通道（续传数据、退到后台或被杀后继续）
     DownloadTypes.swift          状态、事件、传输层协议、空间检查、选中模型的规则
+    DownloadMirror.swift         镜像站的地址，下载前挑一个能用的（Mac 版也编译这个文件）
     SimulatedTransport.swift     调试用假通道（仅 DEBUG）
     AppleModelStatus.swift / KeyboardInstallMonitor.swift / NetworkMonitor.swift
   Views/                         四个页面，加上 UI 测试用的宿主 HostTestView（仅 DEBUG）
@@ -93,6 +94,15 @@ App/
   `<id>.verify`（核对到一半进程被杀，或者完成事件还没交到管理器手里 App 就退出了）：模型已经装好的直接删掉，
   否则重新核对大小和 SHA-256，通过就装上，不通过就删掉。已经在 `Models` 里的文件启动时只看大小，不再算哈希。
   调试用的假下载通道写的是空数据，用它时只核对大小。
+- **下载源**（设置项 `downloadSource`，默认原站）：词库、语言模型、选词模型和语音模型都可以改从镜像站下载。
+  首页（词库没装好时）、「AI 选词」和「语音输入」里的「下载源」改的是同一个设置；Mac 版在偏好设置的「AI 选词」和「词库与关于」里。
+  地址在 `App/Core/DownloadMirror.swift`：
+  - Hugging Face 上的文件用魔搭社区（ModelScope）的同一份，大小和 SHA-256 都与目录里登记的一致；
+    GitHub 上的文件经加速站 gh-proxy.org 转发，备用 ghproxy.net。没用 hf-mirror.com：它现在只会跳回 huggingface.co。
+  - 从镜像站下载前先要一个字节，挑第一个大小对得上的。不能省：后台会话连不上时只会一直重试、不报错，界面会停在 0。
+  - 换源时，正在下的马上从新的源重新下。续传只能回到原来的地址，所以换源后从头下，换回来还能接着原来的进度。
+  - 换词库或模型文件时要保证新文件也有镜像（`DownloadSourceTests.testEveryDownloadHasAMirror` 会检查）。加速站是别人办的公益服务，
+    说停就停，发版前用 `TEST_RUNNER_IME_CHECK_MIRRORS=1` 跑一遍 `DownloadSourceTests.testMirrorsAreUpNow`，联网查每个镜像还能不能用。
 - **键盘是否已添加**：读系统的 `AppleKeyboards` 列表（iOS 只提供「已添加」，看不出「正在使用」，
   也看不出「允许完全访问」是否开启，首页的文案按这个事实写）。
 - **调试开关**（仅 DEBUG）：启动参数 `-simulateDownloads` 用假通道下载（不联网）。这时模型目录和暂存目录都换成
@@ -311,7 +321,7 @@ UI 测试里，宿主 App 以 `-hostTest` 启动时 `HostTestSetup` 先把设置
 - **触屏的音节选字与改写**（`KeySession::touch_syllable_editing`，iOS 打开、Windows 关闭）：点选某个音节时该音节与右侧对应的整句预览字同步标蓝，直接按字母键会删除被选中的音节并在原处改写新拼音（改写出的单音节或多音节及对应预览字持续标蓝，候选保持整句）；在点的音节上选完字回到整句，
   不自动跳到别的音节，首选是按这次选字重新排过的整句（有 AI 时带 ✦）；选到句尾且整句都已选定才直接上屏。
   点着已选定的音节按退格，撤销那里的选字。在候选栏里选前缀词（「他的名字」）仍是逐段选词：接着选剩下的部分。
-- `AppWalkthroughTests`（9 条）：宿主 App 逐屏截图（`build/screenshots/app/`）、下载暂停 / 继续 / 完成 / 删除、换成新版模型文件、
+- `AppWalkthroughTests`（11 条）：宿主 App 逐屏截图（`build/screenshots/app/`）、下载暂停 / 继续 / 完成 / 删除、换成新版模型文件、换下载源、
   失败、大小不符、蜂窝网络提醒、空间不足，以及首页试打字框里键盘照常工作。
 
 XCUITest 能直接看到键盘扩展里的键（`app.keys["q"]`、`app.buttons["你好"]`），靠的是键和候选的无障碍标签。
