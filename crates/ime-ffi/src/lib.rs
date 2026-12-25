@@ -2143,11 +2143,17 @@ mod tests {
         let engine = engine();
         let (tx, rx) = mpsc::channel();
         let tx = Mutex::new(tx);
+        // 机器忙时，前几个字母的请求会先发出、再被下一个键取消。那时不能 panic，否则等不到整串的请求
+        let armed = Arc::new(AtomicBool::new(false));
+        let panics_now = armed.clone();
         engine.set_chooser(Some(Arc::new(move |event: ChoiceEvent<'_>| match event {
             ChoiceEvent::Request { pinyin, .. } => {
                 let _ = tx.lock().unwrap().send(pinyin.to_string());
             }
-            ChoiceEvent::Cancel { .. } => panic!("chooser callback panics on Cancel"),
+            ChoiceEvent::Cancel { .. } if panics_now.load(Ordering::Acquire) => {
+                panic!("chooser callback panics on Cancel")
+            }
+            ChoiceEvent::Cancel { .. } => {}
         })));
         engine.set_context(Some("我对天发誓这是我的"));
         type_letters(&engine, "shiyan");
@@ -2160,6 +2166,7 @@ mod tests {
                 break;
             }
         }
+        armed.store(true, Ordering::Release);
         assert!(engine.is_composing());
         assert!(llm_switch(&engine));
 
