@@ -368,7 +368,7 @@ final class KeyboardSmokeTests: XCTestCase {
     }
 
     /// 本地模型端到端：模型由 App 放进 App Group，键盘在首帧之后加载它；上文是「我对天发誓这是我的」时打 shiyan，
-    /// 规则给出的首选是「实验」，模型打完分后「誓言」被提到首位。
+    /// 规则给出的首选是「实验」，模型打完分后「誓言」被提到首位。接着打 bike，规则给出「必可」，模型把敲全的英文提到首位。
     /// 需要一个 GGUF 文件：xcodebuild 用 TEST_RUNNER_HOST_TEST_MODEL=<路径>（可选 TEST_RUNNER_HOST_TEST_MODEL_ID）传入，没有就跳过。
     func testLocalModelPicksByContext() throws {
         let environment = ProcessInfo.processInfo.environment
@@ -395,6 +395,11 @@ final class KeyboardSmokeTests: XCTestCase {
         screenshot("light-local-model-boosted")
         boosted.tap()
         waitForText("我对天发誓这是我的誓言")
+
+        type("bike")
+        let english = app.buttons["bike，AI 推荐"].firstMatch
+        XCTAssertTrue(english.waitForExistence(timeout: 5), "模型没有把「bike」提到首位")
+        screenshot("light-local-model-english")
     }
 
     func testDarkMode() {

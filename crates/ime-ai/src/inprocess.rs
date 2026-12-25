@@ -41,6 +41,7 @@
 //!   打分器的结果在后台线程上触发，宿主选词器的结果在调用 [`ChooserHandle::deliver`] 的线程上触发。
 
 use ime_core::decoder::WHOLE_WORD_MEMORY_MAX;
+use ime_core::pinyin::can_segment_as_clean_full_syllables;
 use ime_core::{Candidate, TRIGRAM_POOL_MAX_GAP};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -247,16 +248,18 @@ pub enum ChooserDelivery {
 /// 4. 当前首选是词库整词（单段、非纠错）时，只允许其它整词参与——与 HTTP 路径相同的保护，
 ///    防止「可以 + 乐」这类多段拼凑推翻词库整词；
 /// 5. 当前首选是用户原样敲出来的英文（文本是纯 ASCII，且编码 [`Candidate::preedit`] 去掉分隔符后的字母数等于
-///    [`Candidate::consumed_len`]，如 `CPU<cpu>`、`Intel<intel>`、`bug<bug>`）时，剔除编码比输入长的候选：
-///    简拼展开（`菜谱<cai'pu>`、`失去了<shi'qu'le>`）与英文补全（`intelligent<intelligent>`）是在猜用户没敲出来的字母。
+///    [`Candidate::consumed_len`]，如 `CPU<cpu>`、`Intel<intel>`、`bug<bug>`），或者是带这样的英文词、每个字母都敲全了的
+///    整句（「这个 cached 有问题」）时，剔除要猜字母的候选（[`guesses_untyped_letters`]）：简拼展开（`菜谱<cai'pu>`、
+///    `失去了<shi'qu'le>`）、英文补全（`intelligent<intelligent>`），和有的字只敲了声母的（`cached` 下的「cache 的」）。
 ///    理由与第 3 条相同：模型只看得到上文之后哪个词更通顺，看不到用户敲的就是 c-p-u。
-///    编码与输入等长的候选不受影响（`AI<ai>` 与 `爱<ai>`、`API<api>` 与 `阿批<a'pi>` 是真正的歧义，仍交给模型）。
+///    一个字母都不用猜的候选不受影响（`AI<ai>` 与 `爱<ai>`、`API<api>` 与 `阿批<a'pi>` 是真正的歧义，仍交给模型，
+///    只是中文要领先一截才换，见 [`total_scores`]）。
 ///    英文是因为用户选过才排到第一时，解码器本来更看好的中文也不剔除：`went` 本来先出「问题<wen'ti>」，
 ///    选过一次 went 之后，「他遇到的」后面还是由模型在两者之间定，选过的那次按先验算。
 ///    选过一次英文，再用 Qwen2.5-0.5B 测同一串字母（剔除 → 不剔除，括号里是没有这份记忆时）：
 ///    上文该出中文的 349 句对 49 → 301（315），中文里夹这个英文词的 101 句对 96 → 88（54），整句英文 45 句都对（39）。
 ///
-/// 第 5 条只管「英文首选敲全了」这一种情况，其余的候选池与原来完全相同：
+/// 第 5 条只管「首选里的英文敲全了」这一种情况，其余的候选池与原来完全相同：
 /// - 首选本身就是简拼展开或补全时（`pc` → 赔偿、`mac` → 马车、`java` → JavaScript），池里的候选都是同一类猜测，
 ///   敲全了的候选（`Mac<mac>`、`java<java>`）也照常参与；
 /// - 首选是中文时不剔除。全拼输入下绝大多数候选的编码本来就与输入等长（`shiyan` → 实验 / 誓言 / 食盐）；
@@ -284,9 +287,10 @@ pub fn select_scoring_pool(candidates: &[Candidate], top_memory: f32) -> Vec<Can
     let mut top_code_letters = String::new();
     let mut top_trigram_score: Option<f32> = None;
     let mut top_cost = 0.0f32;
-    // 首选是否是用户原样敲出来的英文（第 5 条），或带精确英文词的中英混输整句（如「趁现在 AI」，不能让纯中文「趁现在艾」顶掉）
-    let mut top_is_typed_english = false;
+    // 首选是带精确英文词的中英混输整句（如「趁现在 AI」，不能让纯中文「趁现在艾」顶掉）
     let mut top_is_exact_bilingual = false;
+    // 首选是用户原样敲出来的英文，或者带英文的整句，而且没有一个字母是猜的（第 5 条）
+    let mut top_spells_out_english = false;
     let best_trigram = candidates
         .iter()
         .filter(|c| c.consumed_len == max_len)
@@ -311,14 +315,7 @@ pub fn select_scoring_pool(candidates: &[Candidate], top_memory: f32) -> Vec<Can
             .map(|(best, score)| best - score);
         let near_best_trigram = trigram_gap.is_some_and(|gap| gap < TRIGRAM_POOL_MAX_GAP);
         let c_letters = code_letters_normalized(&c.preedit);
-        let input_letter_len = if c.segment_spans.is_empty() {
-            max_len
-        } else {
-            c.segment_spans
-                .iter()
-                .map(|s| s.end.saturating_sub(s.start))
-                .sum()
-        };
+        let input_letter_len = typed_letter_count(c);
         let mut hopeless = false;
         if out.is_empty() {
             top_is_exact_word = c.segments.len() == 1 && !is_correction(c) && c.l1_cost < 13.55;
@@ -326,11 +323,12 @@ pub fn select_scoring_pool(candidates: &[Candidate], top_memory: f32) -> Vec<Can
             top_trigram_score = c.trigram_score;
             top_cost = c.l1_cost;
             let full_code = top_code_letters.len() == input_letter_len;
-            top_is_typed_english = c.text.is_ascii() && full_code;
             top_is_exact_bilingual = !c.text.is_ascii()
                 && c.tag == "[中英混输]"
                 && full_code
                 && c.text.bytes().any(|b| b.is_ascii_alphabetic());
+            top_spells_out_english =
+                is_typed_english(c) || (top_is_exact_bilingual && !guesses_untyped_letters(c));
         } else {
             let is_diff_reading_same_len = !top_code_letters.is_empty()
                 && top_code_letters.len() == input_letter_len
@@ -353,7 +351,7 @@ pub fn select_scoring_pool(candidates: &[Candidate], top_memory: f32) -> Vec<Can
                     && !is_diff_reading_same_len
                     && !is_context_supported_split
                     && !is_trigram_preferred_long_split)
-                || (top_is_typed_english && c_letters.len() > input_letter_len && !beats_top_without_memory)
+                || (top_spells_out_english && guesses_untyped_letters(c) && !beats_top_without_memory)
                 || (top_is_exact_bilingual && !c.text.bytes().any(|b| b.is_ascii_alphabetic()))
             {
                 continue;
@@ -392,6 +390,28 @@ pub(crate) fn is_correction(c: &Candidate) -> bool {
     c.tag.starts_with("[纠错") || c.tag.starts_with("[错音·近义")
 }
 
+/// 这个候选对应用户敲的几个字母（用户自己敲的分隔符不算；没有分段信息时按输入长度算）
+fn typed_letter_count(c: &Candidate) -> usize {
+    if c.segment_spans.is_empty() {
+        c.consumed_len
+    } else {
+        c.segment_spans.iter().map(|s| s.end.saturating_sub(s.start)).sum()
+    }
+}
+
+/// 候选里有没有猜出来的字母：编码比敲的长（`菜谱<cai'pu>`、`intelligent`），或者有的字只敲了声母。
+/// 后一种光数字母看不出来：`cached` 下的「cache 的」，编码展示串只显示敲出来的那个 `d`。
+/// 自造词的编码可能没有分隔符（「谭宁」是 `tanning`），所以看整段能不能拆成完整的音节
+fn guesses_untyped_letters(c: &Candidate) -> bool {
+    code_letters_normalized(&c.preedit).len() > typed_letter_count(c)
+        || c.segment_spans.iter().any(|s| !s.text.is_ascii() && !can_segment_as_clean_full_syllables(&s.code_key))
+}
+
+/// 用户原样敲全的英文：文本是纯 ASCII，编码的字母数正好等于敲的字母数（`cache<cache>`，不是 `intelligent<intel>`）
+fn is_typed_english(c: &Candidate) -> bool {
+    c.text.is_ascii() && code_letters_normalized(&c.preedit).len() == typed_letter_count(c)
+}
+
 /// 候选编码（[`Candidate::preedit`]）剥离音节分隔符 `'` 与空白并小写化后的纯字母串
 pub(crate) fn code_letters_normalized(preedit: &str) -> String {
     preedit
@@ -427,6 +447,34 @@ pub fn scores_are_usable(scores: &[f64]) -> bool {
     !scores.iter().any(|s| s.is_nan()) && scores.iter().any(|s| *s > f64::NEG_INFINITY)
 }
 
+/// 候选和敲的字母是什么关系。英文和中文之间怎么比要看它，见 [`total_scores`]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Spelling {
+    /// 敲全的英文（`page`）
+    English,
+    /// 猜的英文长词（敲 `page` 时的 pages）
+    LongerEnglish,
+    /// 每个字都敲全了拼音的中文（`page` 下的「怕个」）
+    Chinese,
+    /// 其余：有字母是猜的或改过的中文、中英混写
+    #[default]
+    Other,
+}
+
+impl Spelling {
+    fn of(c: &Candidate) -> Self {
+        if is_typed_english(c) {
+            Self::English
+        } else if c.text.is_ascii() {
+            Self::LongerEnglish
+        } else if is_correction(c) || guesses_untyped_letters(c) || c.text.bytes().any(|b| b.is_ascii_alphabetic()) {
+            Self::Other
+        } else {
+            Self::Chinese
+        }
+    }
+}
+
 /// 一个候选在模型分之外参与裁决的信号，来自解码器、三元模型和个人记忆，用法见 [`total_scores`]
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct CandidateSignals {
@@ -450,6 +498,7 @@ pub struct CandidateSignals {
     pub is_correction: bool,
     /// 文本里「她」「它」的个数，见 [`UNMARKED_PRONOUN_PRIOR`]
     pub marked_pronouns: u8,
+    pub spelling: Spelling,
 }
 
 impl CandidateSignals {
@@ -465,6 +514,7 @@ impl CandidateSignals {
             is_supplement: c.tag == TRIGRAM_SUPPLEMENT_TAG,
             is_correction: is_correction(c),
             marked_pronouns: c.text.chars().filter(|ch| matches!(ch, '她' | '它')).count().min(9) as u8,
+            spelling: Spelling::of(c),
         }
     }
 }
@@ -505,6 +555,11 @@ const TOP_PRIOR_WITHOUT_CONTEXT: f64 = 0.7;
 const UNMARKED_PRONOUN_PRIOR: f64 = 1.0;
 /// 当前首选是纠错结果时要扣的分：用户多半没有打错，精确的候选只要差不多通顺就该用它
 const CORRECTION_PENALTY: f64 = 2.0;
+/// 有上文时给敲全的英文加的分：同一串字母最常见的中文，代价每比 [`COMMON_CHINESE_COST`] 高 1 就加 1，最多加这么多。
+/// 来历和测量见 [`total_scores`]
+const TYPED_ENGLISH_LEAD_MAX: f64 = 4.0;
+/// 解码器代价不高于这个数的中文算常见：「我们」7.2、「立刻」7.9、「那么」9.1。「次」「爱」在 10 上下，「擦车」14.1，「喝热」17.1
+const COMMON_CHINESE_COST: f64 = 9.5;
 
 /// 个人记忆强度（`UserDict::user_boost`，每次默认上屏 +2.8、主动改选 +6.5、上限 12，约 7 天半衰期）
 /// 折算成对数似然时乘的系数。0.25 意味着空格接受过的词最多相当于 3 nat 的先验。
@@ -653,6 +708,42 @@ impl UserMemory {
 /// - **句式证据**：和相邻搭配混在一起会被一起封顶。离合词拆开这类最强的，有差别的 13 句里 10 句指向答案，以前修过的 18 句全对，
 ///   而模型和三元分都看不出来。
 ///
+/// # 敲全的英文，中文要领先一截才能换掉
+///
+/// 接在中文后面，模型对英文词的估分偏低，逐字拼出来的中文又按词元数加分，敲全的英文就常被换成没有意义的中文：
+/// `here` → 喝热，`sure` → 速热，`late` → 拉特。解码器自己也会先出中文：普通英文词没有词频，代价一律是 15.65，
+/// 少见的中文也比它便宜，`tune` → 图呢，`tuna` → 吐纳，这时模型又不肯换过来。
+/// 还有一条线索没有用上：这串字母当拼音念，念得出常见的词吗。除了「我们」（`women`）这样常见的词，敲的是英文词，要的多半就是英文。
+///
+/// 所以有上文时给敲全的英文（[`Spelling::English`]）加分，加多少看对手里最常见的中文有多常见（解码器代价）：
+/// 不高于 [`COMMON_CHINESE_COST`] 的不加，每高 1 加 1，最多 [`TYPED_ENGLISH_LEAD_MAX`]。所有中文面对同一道门槛，
+/// 它们之间的先后不变。上文明确时模型领先得多，照样换得过去（「感冒了要多｜喝热」领先 13）。
+/// 没有上文时代价已经全数计入，不用再加。
+///
+/// 只在首选也敲全了的时候加（英文，或每个字都敲全拼音的中文）。首选里有字母是猜的（`went` → 问题）时，
+/// 用户习惯只敲声母，两边都有可能，仍由模型定。这样也不会加给没打完的词：`accepti` 这种照敲的字母，
+/// 只有拼不成完整的拼音、或者首选是猜的英文时，解码器才放进候选。
+///
+/// 猜的长词（[`Spelling::LongerEnglish`]）得分再高，也由敲全的词接替，和解码器里的排法一样（`apple` 在 AppleWatch 前面）：
+/// 模型看好 Facebook，说明这里该是英文，而用户敲的是 `face`。用户选过那个长词的，记忆会让它当首选，这时不接替。
+///
+/// Qwen2.5-0.5B 首选正确的句数（「改后」包括 [`select_scoring_pool`] 第 5 条剔除只敲了声母的候选）：
+///
+/// | 用例 | 改前 | 改后 |
+/// |---|---|---|
+/// | 解码器先出英文，该出英文的 181 句 | 150 | 175 |
+/// | 同上，该出中文的 84 句，专挑和英文词撞的 | 73 | 65 |
+/// | 同上，后来另写的：该出英文 106 句 | 86 | 103 |
+/// | 同上，该出中文 60 句 | 55 | 48 |
+/// | 解码器先出中文，该出英文的 150 句 | 77 | 108 |
+/// | 同上，该出中文的 168 句 | 161 | 161 |
+/// | 真实句子里拼音正好也是英文词的 5,796 处中文 | 3,638 | 3,637 |
+/// | 真人和模型写的 2,200 句 | 1,382 | 1,385 |
+///
+/// 换不过去的中文多是译名（阿曼达和 Amanda），在第 2 位附近，选过一次就按个人记忆算。
+/// 两个参数在 9～10、3.5～5 之间怎么取，每行和现在最多差 4 句。门槛再低，「爱」「癌」会输给 AI；再高，`lake` 又会变成「拉客」。
+/// 九宫格只知道数字，英文词进不了前几位，这两条规则对它没有影响（848 句首选全部不变）。
+///
 /// `-inf` 的模型分（打不出分的候选）加上什么都还是 `-inf`，永远不会被选中。
 pub fn total_scores(scores: &CandidateScores, signals: &[CandidateSignals], has_context: bool) -> Vec<f64> {
     // 各项只取有限的正数：负数、NaN、无穷大都当作没有（`-inf` 的模型分加上 `+inf` 会变成 NaN）
@@ -672,7 +763,16 @@ pub fn total_scores(scores: &CandidateScores, signals: &[CandidateSignals], has_
     };
     let top = signals.first().copied().unwrap_or_default();
     let top_adjacent = positive(top.adjacent_evidence);
-    scores
+    let top_is_spelled_out = matches!(top.spelling, Spelling::English | Spelling::Chinese);
+    let typed_english_lead = if has_context && top_is_spelled_out {
+        let is_english = |s: &CandidateSignals| matches!(s.spelling, Spelling::English | Spelling::LongerEnglish);
+        let chinese = signals.iter().filter(|s| !is_english(s) && s.l1_cost.is_finite());
+        let commonest = chinese.map(|s| f64::from(s.l1_cost)).reduce(f64::min);
+        commonest.map_or(0.0, |cost| (cost - COMMON_CHINESE_COST).clamp(0.0, TYPED_ENGLISH_LEAD_MAX))
+    } else {
+        0.0
+    };
+    let mut totals: Vec<f64> = scores
         .log_likelihood
         .iter()
         .enumerate()
@@ -681,6 +781,9 @@ pub fn total_scores(scores: &CandidateScores, signals: &[CandidateSignals], has_
             let sentence_end = scores.sentence_end.as_ref().and_then(|e| e.get(i).copied()).filter(|v| v.is_finite());
             let tokens = scores.token_counts.as_ref().and_then(|t| t.get(i).copied()).unwrap_or(0);
             let adjacent = positive(s.adjacent_evidence);
+            // 选过这个英文词的，个人记忆已经加过分：两份只算大的，不重复加
+            let memory = USER_PRIOR_WEIGHT * positive(s.memory_prior);
+            let prior = if s.spelling == Spelling::English { memory.max(typed_english_lead) } else { memory };
             let mut total = log_likelihood
                 + SENTENCE_END_WEIGHT * sentence_end.unwrap_or(0.0)
                 + TOKEN_BONUS * tokens as f64
@@ -691,7 +794,7 @@ pub fn total_scores(scores: &CandidateScores, signals: &[CandidateSignals], has_
                 + EXTRA_ADJACENT_EVIDENCE_WEIGHT * (adjacent - top_adjacent).clamp(0.0, EXTRA_ADJACENT_EVIDENCE_CAP)
                 + grammar_weight * positive(s.grammar_evidence)
                 + inferred_weight * positive(s.inferred_evidence)
-                + USER_PRIOR_WEIGHT * positive(s.memory_prior);
+                + prior;
             if s.is_supplement {
                 total -= SUPPLEMENT_PENALTY;
             } else {
@@ -707,7 +810,16 @@ pub fn total_scores(scores: &CandidateScores, signals: &[CandidateSignals], has_
             }
             total
         })
-        .collect()
+        .collect();
+    if top_is_spelled_out {
+        let longer = totals.iter().zip(signals).filter(|(_, s)| s.spelling == Spelling::LongerEnglish);
+        let longer = longer.map(|(total, _)| *total).fold(f64::NEG_INFINITY, f64::max);
+        let typed = totals.iter_mut().zip(signals).filter(|(_, s)| s.spelling == Spelling::English);
+        for (total, _) in typed.filter(|(total, _)| total.is_finite()) {
+            *total = total.max(longer);
+        }
+    }
+    totals
 }
 
 /// 第三名的总分最多比首选低多少（nat），再低就不显示。落后这么多的第三名，2,351 次里只对了 4 次
@@ -1601,6 +1713,7 @@ impl ChooserHandle {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ime_core::decoder::SegmentSpan;
 
     /// 只给模型分和各候选的信号，返回首选的下标
     fn likelihoods(log_likelihood: &[f64]) -> CandidateScores {
@@ -1756,6 +1869,61 @@ mod tests {
         assert_eq!(pool_texts(&api), ["API", "阿批"]);
         let bug = [coded("bug", "bug", 3), coded("不过", "bu'guo", 3), coded("不够", "bu'gou", 3)];
         assert_eq!(pool_texts(&bug), ["bug"]);
+    }
+
+    /// 带分段的候选：每段是（文字，编码，敲了几个字母）
+    fn segmented(preedit: &str, tag: &str, segments: &[(&str, &str, usize)]) -> Candidate {
+        let mut spans: Vec<SegmentSpan> = Vec::new();
+        for &(text, code_key, letters) in segments {
+            let start = spans.last().map_or(0, |s| s.end);
+            spans.push(SegmentSpan { start, end: start + letters, text: text.into(), code_key: code_key.into() });
+        }
+        let text: String = segments.iter().map(|s| s.0).collect();
+        Candidate {
+            tag: tag.to_string(),
+            segments: segments.iter().map(|s| s.0.to_string()).collect(),
+            segment_spans: spans,
+            ..coded(&text, preedit, segments.iter().map(|s| s.2).sum())
+        }
+    }
+
+    #[test]
+    fn pool_drops_chinese_with_half_typed_syllables_when_the_english_is_spelled_out() {
+        // `cached`：「的」只敲了声母，编码展示串和输入一样长，要看音节全不全；`here` 的「喝热」每个字母都敲了，留下。
+        // 普通英文词没有词频，代价一律是 15.65，不算整词，所以拼出来的中文也能参与
+        let word = |text: &str| Candidate { l1_cost: 15.65, ..segmented(text, "[英文]", &[(text, text, text.len())]) };
+        let cache_de = segmented("cache d", "[整句]", &[("cache", "cache", 5), ("的", "d", 1)]);
+        assert_eq!(pool_texts(&[word("cached"), cache_de]), ["cached"]);
+        let he_re = segmented("he re", "[整句]", &[("喝", "he", 2), ("热", "re", 2)]);
+        assert_eq!(pool_texts(&[word("here"), he_re]), ["here", "喝热"]);
+        // 自造词的编码可能没有分隔符，每个字也都敲全了
+        let tan_ning = segmented("tanning", "[记忆·1次]", &[("谭宁", "tanning", 7)]);
+        assert_eq!(pool_texts(&[word("tanning"), tan_ning]), ["tanning", "谭宁"]);
+        // 带英文的整句也一样，猜的字母在编码里写全了（`dou'you`）也算
+        let sentence = segmented(
+            "zhe'ge cached you'wen'ti",
+            "[中英混输]",
+            &[("这个", "zhe'ge", 5), ("cached", "cached", 6), ("有问题", "you'wen'ti", 8)],
+        );
+        let guessed = segmented(
+            "zhe'ge cache dou'you'wen'ti",
+            "[整句]",
+            &[("这个", "zhe'ge", 5), ("cache", "cache", 5), ("都有问题", "dou'you'wen'ti", 9)],
+        );
+        let same_letters = segmented(
+            "zhe'ge cached you wen'ti",
+            "[整句]",
+            &[("这个", "zhe'ge", 5), ("cached", "cached", 6), ("由", "you", 3), ("问题", "wen'ti", 5)],
+        );
+        assert_eq!(pool_texts(&[sentence, guessed, same_letters]), ["这个cached有问题", "这个cached由问题"]);
+        // 首选自己也有只敲了声母的字（句子还没敲完）：池里都是同一类，不剔除
+        let you = segmented("cache y", "[中英混输]", &[("cache", "cache", 5), ("有", "y", 1)]);
+        let yao = segmented("cache y", "[整句]", &[("cache", "cache", 5), ("要", "y", 1)]);
+        assert_eq!(pool_texts(&[you, yao]), ["cache有", "cache要"]);
+        // 中文首选不受影响
+        let like = segmented("li'ke d", "[整句]", &[("立刻", "li'ke", 4), ("的", "d", 1)]);
+        let liked = segmented("li'ke d", "[整句]", &[("理科", "li'ke", 4), ("的", "d", 1)]);
+        assert_eq!(pool_texts(&[like, liked]), ["立刻的", "理科的"]);
     }
 
     #[test]
@@ -1944,6 +2112,7 @@ mod tests {
         is_supplement: false,
         is_correction: false,
         marked_pronouns: 0,
+        spelling: Spelling::Other,
     };
 
     /// 总分的每一项各测一次：两个候选除了这一项都一样
@@ -2020,6 +2189,64 @@ mod tests {
         assert_eq!(CandidateSignals::new(&cand("她说它在这", 5, 10.0), UserMemory::default()).marked_pronouns, 2);
         // 有上文时都不算
         assert_eq!(gap(cost(10.0), CandidateSignals { l1_cost: 12.0, ..she }, true), 0.0);
+    }
+
+    #[test]
+    fn rarer_chinese_must_lead_by_more_to_replace_typed_english() {
+        let english = CandidateSignals { spelling: Spelling::English, l1_cost: 15.0, ..PLAIN };
+        // 参数是代价比「常见的中文」高多少
+        let chinese = |above: f32| {
+            CandidateSignals { spelling: Spelling::Chinese, l1_cost: COMMON_CHINESE_COST as f32 + above, ..PLAIN }
+        };
+        // 常见的中文（「我们」和 women）和英文平等竞争，越少见要领先得越多，到顶为止
+        for (above, lead) in [(-1.0, 0.0), (0.0, 0.0), (1.5, 1.5), (4.0, 4.0), (11.5, TYPED_ENGLISH_LEAD_MAX)] {
+            assert_eq!(gap(english, chinese(above), true), lead, "{above}");
+        }
+        assert_eq!(gap(english, chinese(f32::NAN), true), 0.0);
+        // 门槛只看最常见的那个中文，对所有中文一样
+        let totals = total_scores(&likelihoods(&[-20.0; 3]), &[english, chinese(8.0), chinese(2.0)], true);
+        assert_eq!(totals, [-18.0, -20.0, -20.0]);
+        // 选过这个英文词：和个人记忆的先验只算大的那份
+        let taught = |boost: f32| CandidateSignals { memory_prior: boost, ..english };
+        assert_eq!(gap(taught(8.0), chinese(3.0), true), 3.0);
+        assert_eq!(gap(taught(20.0), chinese(3.0), true), 20.0 * USER_PRIOR_WEIGHT);
+        // 首选本来就是中文的（`page` → 怕个）一样加；首选里有字母是猜的（`went` → 问题）不加
+        assert_eq!(gap(chinese(3.0), english, true), -3.0);
+        assert_eq!(gap(CandidateSignals { spelling: Spelling::Other, ..chinese(3.0) }, english, true), 0.0);
+        // 没有上文时代价已经算进去了，不加
+        let rarer = CandidateSignals { l1_cost: english.l1_cost + 3.0, ..chinese(0.0) };
+        assert_eq!(gap(english, rarer, false), 3.0 * COST_WEIGHT_WITHOUT_TRIGRAM + TOP_PRIOR_WITHOUT_CONTEXT);
+    }
+
+    #[test]
+    fn typed_english_never_loses_to_a_longer_guess() {
+        let signals = |top: Spelling| {
+            [top, Spelling::English, Spelling::LongerEnglish].map(|spelling| CandidateSignals { spelling, l1_cost: 9.0, ..PLAIN })
+        };
+        let totals = |top, scores: &[f64]| total_scores(&likelihoods(scores), &signals(top), true);
+        // `face`：模型看好 Facebook，由敲全的 face 接替；中文更好时还是中文，长词分低时谁也不变
+        assert_eq!(choose_by_total(&totals(Spelling::Chinese, &[-20.0, -25.0, -12.0])).0, 1);
+        assert_eq!(choose_by_total(&totals(Spelling::Chinese, &[-10.0, -25.0, -12.0])).0, 0);
+        assert_eq!(totals(Spelling::Chinese, &[-20.0, -25.0, -30.0]), [-20.0, -25.0, -30.0]);
+        // 打不出分的候选还是不能选；没打完的词（首选是猜的 accepting，照敲的字母是 `accepti`）不接替
+        assert_eq!(totals(Spelling::Chinese, &[-20.0, f64::NEG_INFINITY, -12.0])[1], f64::NEG_INFINITY);
+        assert_eq!(totals(Spelling::LongerEnglish, &[-12.0, -25.0, -30.0]), [-12.0, -25.0, -30.0]);
+    }
+
+    #[test]
+    fn spelling_tells_typed_letters_from_guessed_ones() {
+        let spelling = |c: &Candidate| CandidateSignals::new(c, UserMemory::default()).spelling;
+        assert_eq!(spelling(&coded("page", "page", 4)), Spelling::English);
+        assert_eq!(spelling(&coded("in the", "in the", 5)), Spelling::English);
+        assert_eq!(spelling(&coded("pages", "pages", 4)), Spelling::LongerEnglish);
+        let zh = |preedit: &str, tag: &str, segments: &[(&str, &str, usize)]| spelling(&segmented(preedit, tag, segments));
+        assert_eq!(zh("pa'ge", "[词库]", &[("怕个", "pa'ge", 4)]), Spelling::Chinese);
+        assert_eq!(zh("tanning", "[记忆·1次]", &[("谭宁", "tanning", 7)]), Spelling::Chinese);
+        // 猜的字母、只敲了声母的字、改过的音、中英混写
+        assert_eq!(zh("wen'ti", "[简拼]", &[("问题", "wen'ti", 4)]), Spelling::Other);
+        assert_eq!(zh("li'ke d", "[整句]", &[("立刻", "li'ke", 4), ("的", "d", 1)]), Spelling::Other);
+        assert_eq!(zh("ni'hao", "[纠错 ni'hao]", &[("你好", "ni'hao", 5)]), Spelling::Other);
+        assert_eq!(zh("bug le", "[中英混输]", &[("bug", "bug", 3), ("了", "le", 2)]), Spelling::Other);
     }
 
     #[test]

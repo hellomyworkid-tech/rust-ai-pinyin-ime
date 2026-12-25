@@ -1285,6 +1285,59 @@ fn real_model_test_turn() -> std::sync::MutexGuard<'static, ()> {
     REAL_MODEL_TESTS.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// 真模型：敲 `letters`，等模型的结果，返回首选
+fn top_after_model(engine: &ImeEngine, context: &str, letters: &str) -> String {
+    engine.reset();
+    engine.set_context(Some(context));
+    type_letters(engine, letters);
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    while engine.ai_result_pending() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    json(&engine.refresh_after_ai())["visible_candidates"][0]["text"].as_str().unwrap().to_string()
+}
+
+/// 真模型：敲全的英文不会输给碰巧同音的中文，上文明确要中文时才出中文
+#[test]
+fn local_model_prefers_typed_english_unless_the_context_is_clear() {
+    let Some(model) = std::env::var_os("IME_LLM_TEST_MODEL") else {
+        eprintln!("跳过：没有设置 IME_LLM_TEST_MODEL");
+        return;
+    };
+    if !ImeEngine::llm_supported() {
+        eprintln!("跳过：这个构建没有启用 llama 特性");
+        return;
+    }
+    let _turn = real_model_test_turn();
+    let engine = engine();
+    engine.load_llm(std::path::Path::new(&model), 0).expect("load model");
+    for (context, letters, expected) in [
+        // 原来分别是：速热、喝热、拉特、八色、萨拉的、cache 的、这个 cache 都有问题
+        ("你", "sure", "sure"),
+        ("会议上提到的", "here", "here"),
+        ("不好意思我要", "late", "late"),
+        ("这个岗位", "base", "base"),
+        ("晚饭去吃", "salad", "salad"),
+        ("页面显示", "cached", "cached"),
+        ("", "zhegecachedyouwenti", "这个 cached 有问题"),
+        // 规则先出中文的，原来分别是：图呢、吐纳、撒了、miles（猜的长词）
+        ("模型训练完要再", "tune", "tune"),
+        ("我要一个", "tuna", "tuna"),
+        ("这双鞋正好在", "sale", "sale"),
+        ("我今天跑了一个", "mile", "mile"),
+        // 上文明确的，照样是中文
+        ("他在洗车店给人", "cache", "擦车"),
+        ("他的手指很", "cuda", "粗大"),
+        ("感冒了要多", "here", "喝热"),
+        ("这么多年他们依然相", "ai", "爱"),
+        ("他的耳机只有", "dance", "单侧"),
+        ("他又拿到了最佳导演", "timing", "提名"),
+        ("这套教材一共有六个", "fence", "分册"),
+    ] {
+        assert_eq!(top_after_model(&engine, context, letters), expected, "{context}｜{letters}");
+    }
+}
+
 /// 真模型：个人记忆形成之后，换了上文模型照样能把词换过来
 #[test]
 fn local_model_still_decides_by_context_after_memory_has_formed() {
@@ -1299,19 +1352,7 @@ fn local_model_still_decides_by_context_after_memory_has_formed() {
     let _turn = real_model_test_turn();
     let engine = engine();
     engine.load_llm(std::path::Path::new(&model), 0).expect("load model");
-    let top_after_model = |context: &str, pinyin: &str| -> String {
-        engine.reset();
-        engine.set_context(Some(context));
-        type_letters(&engine, pinyin);
-        let deadline = std::time::Instant::now() + Duration::from_secs(20);
-        while engine.ai_result_pending() && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        json(&engine.refresh_after_ai())["visible_candidates"][0]["text"]
-            .as_str()
-            .unwrap()
-            .to_string()
-    };
+    let top_after_model = |context: &str, letters: &str| top_after_model(&engine, context, letters);
     // 在各自的上文里把「公式」用空格上屏三次，形成个人记忆
     for _ in 0..3 {
         assert_eq!(top_after_model("这道题要用到求根", "gongshi"), "公式");
@@ -1331,6 +1372,12 @@ fn local_model_still_decides_by_context_after_memory_has_formed() {
     assert_eq!(top_after_model("", "went"), "went");
     assert_eq!(top_after_model("Yesterday I ", "went"), "went");
     assert_eq!(top_after_model("他遇到的", "went"), "问题");
+
+    // 选过猜的长词：以后它排在敲全的词前面，模型也不会换回去
+    assert_eq!(top_after_model("我今天跑了一个", "mile"), "mile");
+    engine.reset();
+    pick(&engine, "mile", "miles");
+    assert_eq!(top_after_model("我今天跑了一个", "mile"), "miles");
     engine.reset();
 }
 
