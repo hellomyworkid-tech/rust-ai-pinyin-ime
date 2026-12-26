@@ -556,6 +556,24 @@ final class VoiceInputControllerTests: XCTestCase {
         XCTAssertEqual(unlimited.phase, .preparing)
     }
 
+    /// 用 Apple 的识别时，本地模型留着好边说边整理；内存不够才先让出来，照样能说
+    func testAppleModeKeepsTheModelOnlyWhenThereIsRoom() {
+        for keeps in [true, false] {
+            let fake = FakeVoiceSession()
+            var evictCount = 0
+            let controller = VoiceInputController(
+                makeSession: { _ in fake },
+                availableMemory: { 40 * 1024 * 1024 },
+                evictHeavyModels: { evictCount += 1 },
+                canKeepModel: { keeps }
+            )
+            controller.begin(hasFullAccess: true)
+            XCTAssertEqual(evictCount, keeps ? 0 : 1)
+            XCTAssertEqual(controller.phase, .preparing)
+            XCTAssertEqual(fake.starts.count, 1)
+        }
+    }
+
     func testSenseVoiceModeFailsImmediatelyWhenModelMissing() {
         var sessionCreated = false
         var evictCount = 0
@@ -641,7 +659,10 @@ final class VoiceInputControllerTests: XCTestCase {
 
         XCTAssertEqual(evictCount, 1)
         XCTAssertFalse(sessionCreated)
-        XCTAssertEqual(controller.phase, .failed(.lowMemory))
+        // 让出模型还是不够，再试也没用：请用户去 App 里换成系统离线语音
+        XCTAssertEqual(controller.phase, .failed(.senseVoiceLowMemory))
+        XCTAssertTrue(VoiceInputController.VoiceFailure.senseVoiceLowMemory.showsOpenAppLink)
+        XCTAssertFalse(VoiceInputController.VoiceFailure.senseVoiceLowMemory.canRetry)
     }
 
     func testPauseResumeAndFinishWhilePaused() {

@@ -51,6 +51,9 @@ struct AboutView: View {
                 if let snap = diagnostics {
                     LabeledContent("当前词库", value: snap.lexiconKind)
                     LabeledContent("选词路线", value: snap.aiRoute)
+                    if let used = snap.memoryUsedMB {
+                        LabeledContent("键盘内存", value: "已用 \(used) MB" + (snap.memoryAvailableMB.map { " · 剩余 \($0) MB" } ?? ""))
+                    }
                     if let p50 = snap.decodeP50Ms, let p95 = snap.decodeP95Ms {
                         LabeledContent(
                             "按键首帧解码",
@@ -88,7 +91,7 @@ struct AboutView: View {
             } header: {
                 Text("本地性能诊断")
             } footer: {
-                Text("仅在本机记录纯数字耗时与状态（需开启「允许完全访问」供 App 读取），绝不记录任何输入文字、拼音、候选词或上文。")
+                Text("仅在本机记录耗时、内存和状态（需开启「允许完全访问」供 App 读取），绝不记录任何输入文字、拼音、候选词或上文。")
             }
 
             Section {

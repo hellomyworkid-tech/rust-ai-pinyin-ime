@@ -1,0 +1,545 @@
+让 llama.cpp 的词表少占内存，切词结果不变。由 scripts/build_llama.sh 套在固定提交的源码上，换提交时要跟着改。
+
+模型的权重走 mmap，不计入键盘的内存；计入的大头是词表：Qwen 有 15 万个词和 15 万条合并规则，每条一个 std::string
+加一个哈希节点，词的文字还另存一份，共 33 MB。这里改成所有文字挨着放在一块内存里，用下标和开放寻址的哈希表去找，
+词的文字用到时再算，共 8 MB。另外两处小的：字符属性表里相同的段只存一份（2.2 MB → 0.2 MB），读文件头时少复制一份字符串数组。
+
+--- a/ggml/src/gguf.cpp
++++ b/ggml/src/gguf.cpp
+@@ -164,10 +164,9 @@
+         data_string.push_back(value);
+     }
+ 
+-    gguf_kv(const std::string & key, const std::vector<std::string> & value)
+-            : key(key), is_array(true), type(GGUF_TYPE_STRING) {
++    gguf_kv(const std::string & key, std::vector<std::string> && value)
++            : key(key), is_array(true), type(GGUF_TYPE_STRING), data_string(std::move(value)) {
+         GGML_ASSERT(!key.empty());
+-        data_string = value;
+     }
+ 
+     const std::string & get_key() const {
+@@ -446,7 +445,7 @@
+             GGML_LOG_ERROR("%s: encountered bad_alloc error while reading value for key '%s'\n", __func__, key.c_str());
+             return false;
+         }
+-        kv.emplace_back(key, value);
++        kv.emplace_back(key, std::move(value));
+     } else {
+         T value;
+         if (!gr.read(value)) {
+@@ -1348,7 +1347,7 @@
+     for (size_t i = 0; i < n; ++i) {
+         tmp[i] = data[i];
+     }
+-    ctx->kv.emplace_back(key, tmp);
++    ctx->kv.emplace_back(key, std::move(tmp));
+ }
+ 
+ // set or add KV pairs from another context
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -2091,7 +2091,177 @@
+     const std::string & raw_text;
+     const uint64_t offset;
+     const uint64_t length;
++};
++
++// Strings numbered in the order they were added, with lookup by content. They all share one buffer: with a std::string and
++// a hash map node for each, the 150k tokens and 150k merges of a typical vocabulary took 33 MB, now they take 8 MB.
++struct llama_packed_strings {
++    // like all strings in here, it is followed by '\0'
++    struct view : std::string_view {
++        view(const char * data, size_t size) : std::string_view(data, size) {}
++
++        const char * c_str() const { return data(); }
++
++        operator std::string() const { return { data(), size() }; }
++    };
++
++    size_t size() const {
++        return offs.size() - 1;
++    }
++
++    view operator[](size_t i) const {
++        if (i >= size()) {
++            throw std::out_of_range("llama_packed_strings");
++        }
++        return { text.data() + offs[i], offs[i + 1] - offs[i] - 1 };
++    }
++
++    // number of the string a + b + c (the first one if it was added several times), or -1
++    int32_t find(std::string_view a, std::string_view b = {}, std::string_view c = {}) const {
++        return slots.empty() ? -1 : slots[find_slot(a, b, c)];
++    }
++
++    // needed before push_back: for n strings with n_bytes in total
++    void reserve(size_t n, size_t n_bytes) {
++        text.reserve(n_bytes + n);
++        offs.reserve(n + 1);
++        slots.assign(n + n / 2 + 1, -1);
++    }
++
++    // returns false if the string was already there
++    bool push_back(std::string_view str) {
++        GGML_ASSERT(size() + 1 < slots.size() && text.size() + str.size() < UINT32_MAX);
++        int32_t & slot = slots[find_slot(str, {}, {})];
++        const bool is_new = slot < 0;
++        if (is_new) {
++            slot = (int32_t) size();
++        }
++        text += str;
++        text += '\0';
++        offs.push_back((uint32_t) text.size());
++        return is_new;
++    }
++
++private:
++    std::string           text;
++    std::vector<uint32_t> offs = { 0 }; // string i is text[offs[i]] .. text[offs[i + 1] - 2]
++    std::vector<int32_t>  slots;        // hash table with linear probing, -1 = free
++
++    // where a + b + c is in the hash table, or the free slot where it would go
++    size_t find_slot(std::string_view a, std::string_view b, std::string_view c) const {
++        uint64_t hash = 14695981039346656037ull; // FNV-1a
++        for (const auto & part : { a, b, c }) {
++            for (const char ch : part) {
++                hash = (hash ^ (uint8_t) ch) * 1099511628211ull;
++            }
++        }
++        size_t slot = (hash ^ (hash >> 32)) % slots.size();
++        while (slots[slot] >= 0) {
++            const std::string_view str = (*this)[slots[slot]];
++            if (str.size() == a.size() + b.size() + c.size() && str.substr(0, a.size()) == a &&
++                str.substr(a.size(), b.size()) == b && str.substr(a.size() + b.size()) == c) {
++                break;
++            }
++            slot = (slot + 1) % slots.size();
++        }
++        return slot;
++    }
++};
++
++// All tokens: by id like a std::vector<llama_vocab::token_data>, and by text like a std::unordered_map<std::string, llama_token>
++struct llama_packed_tokens {
++    template <typename attr_t>
++    struct token {
++        llama_packed_strings::view text;
++        float                      score;
++        attr_t                   & attr;
++    };
++
++    size_t size() const {
++        return attrs.size();
++    }
++
++    token<llama_token_attr> operator[](size_t id) {
++        return { texts[id], scores.empty() ? 0.0f : scores[id], attrs[id] };
++    }
++
++    token<const llama_token_attr> operator[](size_t id) const {
++        return { texts[id], scores.empty() ? 0.0f : scores[id], attrs[id] };
++    }
++
++    token<const llama_token_attr> at(size_t id) const {
++        return (*this)[id];
++    }
++
++    struct iterator {
++        const llama_packed_strings & texts;
++        llama_token                  id;
++
++        std::pair<llama_packed_strings::view, llama_token> operator*() const { return { texts[id], id }; }
++
++        iterator & operator++() { --id; return *this; }
++
++        bool operator!=(const iterator & other) const { return id != other.id; }
++    };
++
++    // from the last token to the first
++    iterator begin() const { return { texts, (llama_token) size() - 1 }; }
++    iterator end()   const { return { texts, -1 }; }
++
++    iterator find(std::string_view text) const {
++        return { texts, texts.find(text) };
++    }
++
++    size_t count(std::string_view text) const {
++        return texts.find(text) >= 0 ? 1 : 0;
++    }
++
++    llama_token at(std::string_view text) const {
++        const llama_token id = texts.find(text);
++        if (id < 0) {
++            throw std::out_of_range("llama_packed_tokens");
++        }
++        return id;
++    }
++
++    // tokens without text
++    void resize(size_t n) {
++        attrs.resize(n);
++    }
++
++    // needed before push_back: for n tokens with n_bytes of text in total
++    void reserve(size_t n, size_t n_bytes) {
++        texts.reserve(n, n_bytes);
++        attrs.reserve(n);
++    }
++
++    void push_back(const std::string & text, float score) {
++        if (!texts.push_back(text)) {
++            throw std::runtime_error(format("duplicate token '%s'", text.c_str()));
++        }
++        attrs.push_back(LLAMA_TOKEN_ATTR_NORMAL);
++        if (score != 0.0f && scores.empty()) {
++            scores.resize(size() - 1);
++        }
++        if (score != 0.0f || !scores.empty()) {
++            scores.push_back(score);
++        }
++    }
++
++private:
++    llama_packed_strings          texts;
++    std::vector<float>            scores; // empty if they are all 0
++    std::vector<llama_token_attr> attrs;
+ };
++
++// for the reserve() of the two above
++static size_t gguf_get_arr_str_bytes(const struct gguf_context * ctx, int64_t key_id) {
++    size_t n_bytes = 0;
++    for (size_t i = 0; i < gguf_get_arr_n(ctx, key_id); ++i) {
++        n_bytes += strlen(gguf_get_arr_str(ctx, key_id, i));
++    }
++    return n_bytes;
++}
+ 
+ struct llama_vocab::impl {
+     uint32_t n_token_types = 0; // for BERT-style token types
+@@ -2142,18 +2312,11 @@
+ 
+     llama_metaspace_prepend_scheme metaspace_prepend_scheme = LLAMA_METASPACE_PREPEND_SCHEME_NEVER;
+ 
+-    std::unordered_map<std::string, llama_token> token_to_id;
+-    std::vector<token_data>                      id_to_token;
++    llama_packed_tokens   id_to_token;
++    llama_packed_tokens & token_to_id = id_to_token; // the same, for use by text
+ 
+     std::vector<llama_token> cache_special_tokens;
+-    std::vector<std::string> cache_token_to_piece; // llama_token_to_piece(special = true);
+-    struct pair_hash {
+-        size_t operator()(const std::pair<std::string, std::string> & p) const {
+-            return std::hash<std::string>{}(p.first) ^  //create some hash for pair
+-                   (std::hash<std::string>{}(p.second) << 1);
+-        }
+-    };
+-    std::unordered_map<std::pair<std::string, std::string>, int, pair_hash> bpe_ranks;
++    llama_packed_strings bpe_ranks; // "left right", numbered by rank
+ 
+     // set of all tokens that cause "end of generation"
+     std::set<llama_token> special_eog_ids;
+@@ -2217,8 +2380,7 @@
+                       int32_t   lstrip,
+                          bool   special) const;
+ 
+-    // use cached data
+-    const std::string & token_to_piece(llama_token token) const;
++    std::string token_to_piece(llama_token token) const;
+ 
+     int32_t detokenize(
+             const llama_token * tokens,
+@@ -2312,22 +2474,9 @@
+                     throw std::runtime_error(format("invalid gguf type for %s", kv(LLM_KV_TOKENIZER_MERGES).c_str()));
+                 }
+                 const int n_merges = gguf_get_arr_n(ctx, merges_keyidx);
+-                bpe_ranks.reserve(n_merges);
++                bpe_ranks.reserve(n_merges, gguf_get_arr_str_bytes(ctx, merges_keyidx));
+                 for (int i = 0; i < n_merges; i++) {
+-                    const char * word = gguf_get_arr_str(ctx, merges_keyidx, i);
+-                    //GGML_ASSERT(unicode_cpts_from_utf8(word).size() > 0);
+-
+-                    std::string first;
+-                    std::string second;
+-
+-                    const char * sep = *word ? strchr(word + 1, ' ') : nullptr;
+-
+-                    if (sep) {
+-                        first.assign(word, sep - word);
+-                        second.assign(sep + 1);
+-                    }
+-
+-                    bpe_ranks.emplace(std::make_pair(std::move(first), std::move(second)), i);
++                    bpe_ranks.push_back(gguf_get_arr_str(ctx, merges_keyidx, i));
+                 }
+             }
+ 
+@@ -2424,21 +2573,9 @@
+                     throw std::runtime_error(format("invalid gguf type for %s", kv(LLM_KV_TOKENIZER_MERGES).c_str()));
+                 }
+                 const int n_merges = gguf_get_arr_n(ctx, merges_keyidx);
+-                bpe_ranks.reserve(n_merges);
++                bpe_ranks.reserve(n_merges, gguf_get_arr_str_bytes(ctx, merges_keyidx));
+                 for (int i = 0; i < n_merges; i++) {
+-                    const char * word = gguf_get_arr_str(ctx, merges_keyidx, i);
+-
+-                    std::string first;
+-                    std::string second;
+-
+-                    const char * sep = *word ? strchr(word + 1, ' ') : nullptr;
+-
+-                    if (sep) {
+-                        first.assign(word, sep - word);
+-                        second.assign(sep + 1);
+-                    }
+-
+-                    bpe_ranks.emplace(std::make_pair(std::move(first), std::move(second)), i);
++                    bpe_ranks.push_back(gguf_get_arr_str(ctx, merges_keyidx, i));
+                 }
+             }
+ 
+@@ -2851,8 +2988,7 @@
+         toktypes = (const int * ) gguf_get_arr_data(ctx, toktype_idx);
+     }
+ 
+-    id_to_token.resize(n_tokens);
+-    token_to_id.reserve(n_tokens);
++    id_to_token.reserve(n_tokens, gguf_get_arr_str_bytes(ctx, token_idx));
+ 
+     for (uint32_t i = 0; i < n_tokens; i++) {
+         std::string word = gguf_get_arr_str(ctx, token_idx, i);
+@@ -2861,19 +2997,10 @@
+             word = "[EMPTY_" + std::to_string(i) + "]";
+         }
+ 
+-        token_to_id[word] = i;
++        id_to_token.push_back(word, scores ? scores[i] : iscores ? static_cast<float>(iscores[i]) : 0.0f);
+         max_token_len = std::max(max_token_len, (int) word.size());
+ 
+-        auto & token_data = id_to_token[i];
+-        token_data.text  = std::move(word);
+-        if (scores) {
+-            token_data.score = scores[i];
+-        } else if (iscores) {
+-            token_data.score = static_cast<float>(iscores[i]);
+-        } else {
+-            token_data.score = 0.0f;
+-        }
+-        token_data.attr  = LLAMA_TOKEN_ATTR_NORMAL;
++        auto token_data = id_to_token[i];
+ 
+         if (toktypes) {  //TODO: remove, required until per token attributes are available from GGUF file
+             switch(toktypes[i]) {
+@@ -2888,29 +3015,10 @@
+             }
+         }
+     }
+-    GGML_ASSERT(id_to_token.size() == token_to_id.size());
+ 
+-    // hybriddna: the marker suffix kept k-mer ids distinct in token_to_id; erase
+-    // it from id_to_token so the k-mers detokenize to the bare DNA sequence. The
+-    // k-mers are the block right after <oov>, so only scan from there.
+     if (tokenizer_model == "hybriddna") {
+-        const auto idx = token_to_id.find("<oov>");
+-        if (idx != token_to_id.end()) {
+-            auto it = id_to_token.begin() + idx->second + 1;
+-            for (; it != id_to_token.end(); ++it) {
+-                std::string & text = it->text;
+-                if (text.size() > dna_kmer_marker.size()
+-                        && text.compare(text.size() - dna_kmer_marker.size(), dna_kmer_marker.size(), dna_kmer_marker) == 0) {
+-                    text.erase(text.size() - dna_kmer_marker.size());
+-                    // tail="pad_n": "CTNNNN" detokenizes to its real bases "CT"
+-                    // full k-mers are ACGT only, so only N-padded tail tokens end in N
+-                    const size_t last_base = text.find_last_not_of('N');
+-                    if (last_base != std::string::npos) {
+-                        text.erase(last_base + 1);
+-                    }
+-                }
+-            }
+-        }
++        // its tokens are looked up with a marker that must not be shown, which takes two texts for each
++        throw std::runtime_error("hybriddna vocabularies are not supported in this build");
+     }
+ 
+     init_tokenizer(type);
+@@ -3360,7 +3468,7 @@
+                             __func__, tid, id_to_token.size());
+                     continue;
+                 }
+-                auto & text = id_to_token[tid].text;
++                const auto & text = id_to_token[tid].text;
+ 
+                 LLAMA_LOG_INFO("%s:   - %d ('%s')\n", __func__, tid, text.c_str());
+ 
+@@ -3433,23 +3541,6 @@
+         );
+ 
+         LLAMA_LOG_INFO("%s: special tokens cache size = %u\n", __func__, (uint32_t) cache_special_tokens.size());
+-    }
+-
+-    // build token to piece cache
+-    {
+-        size_t size_cache = 0;
+-
+-        std::vector<std::string> cache(n_tokens);
+-
+-        for (uint32_t id = 0; id < n_tokens; ++id) {
+-            cache[id] = token_to_piece_for_cache(id, true);
+-
+-            size_cache += cache[id].size();
+-        }
+-
+-        std::swap(cache_token_to_piece, cache);
+-
+-        LLAMA_LOG_INFO("%s: token to piece cache size = %.4f MB\n", __func__, size_cache / 1024.0 / 1024.0);
+     }
+ 
+     // Handle per token attributes
+@@ -3578,7 +3669,7 @@
+ uint8_t llama_vocab::impl::token_to_byte(llama_token id) const {
+     GGML_ASSERT(get_type() != LLAMA_VOCAB_TYPE_NONE);
+     GGML_ASSERT(is_byte(id));
+-    const auto & token_data = id_to_token.at(id);
++    const auto & token_data = vocab.get_token_data(id);
+     switch (get_type()) {
+         case LLAMA_VOCAB_TYPE_SPM:
+         case LLAMA_VOCAB_TYPE_UGM: {
+@@ -4100,16 +4191,6 @@
+         return (int32_t) size;
+     };
+ 
+-    // if we have a cache - use it
+-    {
+-        const auto & cache = cache_token_to_piece;
+-
+-        if (!cache.empty()) {
+-            const auto & result = cache.at(token);
+-            return _try_copy(result.data(), result.size());
+-        }
+-    }
+-
+     if (0 <= token && token < (int32_t) id_to_token.size()) {
+         const std::string & token_text = id_to_token[token].text;
+         switch (get_type()) {
+@@ -4203,8 +4284,8 @@
+     return 0;
+ }
+ 
+-const std::string & llama_vocab::impl::token_to_piece(llama_token token) const {
+-    return cache_token_to_piece.at(token);
++std::string llama_vocab::impl::token_to_piece(llama_token token) const {
++    return token_to_piece_for_cache(token, true);
+ }
+ 
+ int32_t llama_vocab::impl::detokenize(
+@@ -4469,9 +4550,10 @@
+     return LLAMA_TOKEN_NULL;
+ }
+ 
+-const llama_vocab::token_data & llama_vocab::get_token_data(llama_token id) const {
++llama_vocab::token_data llama_vocab::get_token_data(llama_token id) const {
+     GGML_ASSERT(pimpl->type != LLAMA_VOCAB_TYPE_NONE);
+-    return pimpl->id_to_token.at(id);
++    const auto token = pimpl->id_to_token.at(id);
++    return { token.text, token.score, token.attr };
+ }
+ 
+ const char * llama_vocab::token_get_text(llama_token id) const {
+@@ -4616,23 +4698,13 @@
+     GGML_ASSERT(token_left.find(' ')   == std::string::npos);
+     GGML_ASSERT(token_right.find(' ')  == std::string::npos);
+ 
+-    auto it = pimpl->bpe_ranks.find(std::make_pair(token_left, token_right));
+-    if (it == pimpl->bpe_ranks.end()) {
+-        return -1;
+-    }
+-
+-    return it->second;
++    return pimpl->bpe_ranks.find(token_left, " ", token_right);
+ }
+ 
+ std::vector<std::string> llama_vocab::get_bpe_merges() const {
+-    int max_rank = -1;
+-    for (const auto & pair : pimpl->bpe_ranks) {
+-        max_rank = std::max(max_rank, pair.second);
+-    }
+-    std::vector<std::string> result(max_rank + 1);
+-
+-    for (const auto & pair : pimpl->bpe_ranks) {
+-        result[pair.second] = pair.first.first + " " + pair.first.second;
++    std::vector<std::string> result;
++    for (size_t i = 0; i < pimpl->bpe_ranks.size(); ++i) {
++        result.push_back(pimpl->bpe_ranks[i]);
+     }
+ 
+     return result;
+@@ -4674,7 +4746,7 @@
+     return pimpl->tokenize(raw_text, add_special, parse_special);
+ }
+ 
+-const std::string & llama_vocab::token_to_piece(llama_token token) const {
++std::string llama_vocab::token_to_piece(llama_token token) const {
+     return pimpl->token_to_piece(token);
+ }
+ 
+--- a/src/llama-vocab.h
++++ b/src/llama-vocab.h
+@@ -130,7 +130,7 @@
+ 
+     llama_token text_to_token(const std::string & text) const;
+ 
+-    const token_data & get_token_data(llama_token id) const;
++    token_data get_token_data(llama_token id) const;
+ 
+     const char *     token_get_text (llama_token id) const;
+     float            token_get_score(llama_token id) const;
+@@ -199,8 +199,7 @@
+                       int32_t   lstrip,
+                          bool   special) const;
+ 
+-    // use cached data
+-    const std::string & token_to_piece(llama_token token) const;
++    std::string token_to_piece(llama_token token) const;
+ 
+     int32_t detokenize(
+             const llama_token * tokens,
+--- a/src/unicode.cpp
++++ b/src/unicode.cpp
+@@ -152,6 +152,26 @@
+     }
+ 
+     return cpt_flags;
++}
++
++// the same in blocks of 256 code points, with equal blocks (unassigned, CJK, ...) stored only once: 0.2 MB instead of 2.2 MB
++// first: for each cpt / 256, where its block starts in second
++static std::pair<std::vector<uint32_t>, std::vector<unicode_cpt_flags>> unicode_cpt_flags_blocks(const std::vector<unicode_cpt_flags> & cpt_flags) {
++    std::pair<std::vector<uint32_t>, std::vector<unicode_cpt_flags>> result;
++    std::map<std::vector<uint16_t>, uint32_t> known;
++    for (size_t start = 0; start < cpt_flags.size(); start += 256) {
++        std::vector<uint16_t> block(256);
++        for (size_t i = 0; i < block.size(); ++i) {
++            block[i] = cpt_flags[start + i].as_uint();
++        }
++        const auto it = known.emplace(block, (uint32_t) result.second.size());
++        if (it.second) {
++            result.second.insert(result.second.end(), block.begin(), block.end());
++        }
++        result.first.push_back(it.first->second);
++    }
++    result.second.shrink_to_fit();
++    return result;
+ }
+ 
+ static std::unordered_map<uint8_t, std::string> unicode_byte_to_utf8_map() {
+@@ -1406,8 +1426,8 @@
+ 
+ unicode_cpt_flags unicode_cpt_flags_from_cpt(const uint32_t cpt) {
+     static const unicode_cpt_flags undef(unicode_cpt_flags::UNDEFINED);
+-    static const auto cpt_flags = unicode_cpt_flags_array();
+-    return cpt < cpt_flags.size() ? cpt_flags[cpt] : undef;
++    static const auto cpt_flags = unicode_cpt_flags_blocks(unicode_cpt_flags_array());
++    return cpt < MAX_CODEPOINTS ? cpt_flags.second[cpt_flags.first[cpt / 256] + cpt % 256] : undef;
+ }
+ 
+ unicode_cpt_flags unicode_cpt_flags_from_utf8(const std::string & utf8) {

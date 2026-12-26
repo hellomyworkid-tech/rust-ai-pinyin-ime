@@ -344,25 +344,40 @@ final class VoicePolisherChainTests: XCTestCase {
         XCTAssertEqual(LocalLLMVoicePolisher.stripThinkBlocks("<think>思考</think>\n我后天到。"), "我后天到。")
     }
 
-    /// 键盘进程超过 177 MiB 就会被系统杀掉：剩的内存要够加载模型，还在说的时候还要给识别留一些
+    /// 键盘进程超过系统的上限就会被杀掉，内存不够时不用模型
     func testLocalModelRunsOnlyWithEnoughMemory() async {
+        func runs(cached: Bool, timing: VoicePolishTiming, inProcess: Bool, used: UInt64, limit: UInt64) async -> Bool {
+            let polisher = LocalLLMVoicePolisher(
+                resolveModel: { .init(modelURL: URL(fileURLWithPath: "/tmp/m.gguf"), memoryMiB: 30) },
+                recognizerInProcess: { inProcess },
+                isModelCached: { _ in cached },
+                memory: { ProcessMemory(used: used << 20, available: (limit - used) << 20) },
+                generateText: { _, _, _, _, _ in "明天下午三点开会。" }
+            )
+            let outcome = await polisher.polish("嗯那个明天下午三点开会", timing: timing)
+            XCTAssertEqual(outcome == .unavailable, outcome != .polished("明天下午三点开会。"))
+            return outcome != .unavailable
+        }
         let waiting = VoicePolishTiming.waiting(until: .now + .seconds(5))
-        let cases: [(cached: Bool, timing: VoicePolishTiming, availableMiB: UInt64, runs: Bool)] = [
+        // 识别也在键盘进程里跑（SenseVoice）：按剩的内存算，还在说就要给它多留一些
+        for (cached, timing, available, expected) in [
             (true, waiting, 40, true), (true, waiting, 20, false),
             (true, .whileSpeaking, 60, true), (true, .whileSpeaking, 40, false),
             (false, waiting, 70, true), (false, waiting, 50, false),
             (false, .whileSpeaking, 100, true), (false, .whileSpeaking, 70, false),
-        ]
-        for (cached, timing, availableMiB, runs) in cases {
-            let polisher = LocalLLMVoicePolisher(
-                resolveModel: { .init(modelURL: URL(fileURLWithPath: "/tmp/m.gguf"), memoryMiB: 36) },
-                isModelCached: { _ in cached },
-                availableMemory: { availableMiB * 1024 * 1024 },
-                generateText: { _, _, _, _, _ in "明天下午三点开会。" }
-            )
-            let outcome = await polisher.polish("嗯那个明天下午三点开会", timing: timing)
-            XCTAssertEqual(outcome, runs ? .polished("明天下午三点开会。") : .unavailable,
-                           "已加载 \(cached)，\(timing)，剩 \(availableMiB) MiB")
+        ] as [(Bool, VoicePolishTiming, UInt64, Bool)] {
+            let result = await runs(cached: cached, timing: timing, inProcess: true, used: 177 - available, limit: 177)
+            XCTAssertEqual(result, expected, "已加载 \(cached)，\(timing)，剩 \(available) MiB")
+        }
+        // Apple 的识别不占键盘的内存：总用量不超过上限的 80% 就用，没加载的连模型一起算
+        for (cached, used, limit, expected) in [
+            (true, 57, 77, true), (true, 63, 77, false), (true, 63, 90, true),
+            (false, 20, 77, true), (false, 30, 77, false), (false, 30, 90, true),
+        ] as [(Bool, UInt64, UInt64, Bool)] {
+            for timing in [waiting, .whileSpeaking] {
+                let result = await runs(cached: cached, timing: timing, inProcess: false, used: used, limit: limit)
+                XCTAssertEqual(result, expected, "已加载 \(cached)，\(timing)，已用 \(used)，上限 \(limit) MiB")
+            }
         }
     }
 
@@ -517,7 +532,7 @@ final class VoicePolisherChainTests: XCTestCase {
             resolveModel: { LocalLLMVoicePolisher.ResolvedModel(modelURL: url, loraURL: loraURL) },
             supportsLocalModel: { RustEngine.supportsLocalModel },
             isModelCached: { RustEngine.isLocalModelCached(at: $0) },
-            availableMemory: { .max },
+            memory: { ProcessMemory(used: 0, available: .max) },
             generateText: LocalLLMVoicePolisher.generateWithRustEngine,
             cancelGeneration: { RustEngine.cancelLocalModelGeneration() },
             releaseMemory: { LocalModelCoordinator.shared.softTrim() }

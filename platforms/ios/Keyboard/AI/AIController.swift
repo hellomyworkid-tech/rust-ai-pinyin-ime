@@ -207,7 +207,8 @@ final class AIController {
 
     /// 键盘一直可见时：
     /// - 若同进程里的另一个键盘控制器（如弹出的系统搜索层）曾借走本地模型使本控制器回到 `.idle`，按需重新接回；
-    /// - 若曾因内存紧张硬卸载进入 `.unloadedForMemory`，冷却期满且剩余内存恢复充裕时有限次自动恢复。
+    /// - 若曾因内存紧张硬卸载进入 `.unloadedForMemory`，冷却期满且剩余内存恢复充裕时有限次自动恢复；
+    /// - 若当时内存不够没有加载（`.skippedLowMemory`），现在够了就加载。
     func restoreLocalModelIfYielded() {
         guard let engine, deferredLocalLoadWorkItem == nil else { return }
         let url: URL?
@@ -228,6 +229,8 @@ final class AIController {
             localLoader.load(url, into: engine)
         case .unloadedForMemory:
             localLoader.retryAfterMemoryUnload(url, into: engine)
+        case .skippedLowMemory:
+            localLoader.retryAfterLowMemorySkip(url, into: engine)
         default:
             break
         }

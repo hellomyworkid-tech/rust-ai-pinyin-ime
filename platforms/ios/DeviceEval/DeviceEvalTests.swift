@@ -13,7 +13,7 @@ import XCTest
 /// 模型从哪来（App Group 里已经有的直接用）：
 /// - 真机：先用 devicectl 把 GGUF 拷进 App 容器的 Library/Caches/ImportedModels/（见 README），
 ///   评测开始时核对大小和 SHA-256，再挪进 App Group 的模型目录（键盘也就能用了）；
-/// - 也可以设 DEVICE_EVAL_DOWNLOAD=1，从 ModelCatalog 的地址下载（每个约 400MB）；
+/// - 也可以设 DEVICE_EVAL_DOWNLOAD=1，从 ModelCatalog 的地址下载（每个 330–400 MB）；
 /// - 模拟器：DEVICE_EVAL_MODEL=<路径[:路径…]> 直接把 Mac 上的 GGUF 拷进 App Group。
 ///
 /// 可选的环境变量（交给 xcodebuild 时加 TEST_RUNNER_ 前缀）：
@@ -138,7 +138,7 @@ final class DeviceEvalTests: XCTestCase {
     private func attachChooser(_ model: ChoiceModel, debounce: TimeInterval,
                                to engine: RustEngine) -> (AIController, ChoiceTally) {
         let chooser = AppleModelChooser(model: model, debounce: debounce)
-        let ai = AIController(chooser: chooser, localLoader: LocalModelLoader(availableMemory: { 0 }))
+        let ai = AIController(chooser: chooser, localLoader: LocalModelLoader(memory: { ProcessMemory(used: 0, available: 0) }))
         ai.attach(engine)
         var settings = IMESettings()
         settings.aiMode = .apple

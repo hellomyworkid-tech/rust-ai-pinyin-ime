@@ -131,7 +131,7 @@ final class ShuangpinUITests: XCTestCase {
         app.launchArguments = ["-hostTest"]
         app.launchEnvironment["HOST_TEST_TEXT"] = "我对天发誓这是我的"
         app.launchEnvironment["HOST_TEST_MODEL"] = modelPath
-        app.launchEnvironment["HOST_TEST_MODEL_ID"] = environment["HOST_TEST_MODEL_ID"] ?? "qwen2.5-0.5b-2026.12.23"
+        app.launchEnvironment["HOST_TEST_MODEL_ID"] = environment["HOST_TEST_MODEL_ID"] ?? "qwen2.5-0.5b-2026.12.26"
         app.launch()
         let field = hostField
         XCTAssertTrue(field.waitForExistence(timeout: 5))

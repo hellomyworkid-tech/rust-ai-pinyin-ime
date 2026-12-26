@@ -53,7 +53,7 @@ enum VoicePolishTiming: Equatable, Sendable {
         }
     }
 
-    /// 用模型时至少要留的内存。还在说的时候多留一些：SenseVoice 重解一整句会临时多用约 30 MiB
+    /// 识别也在键盘进程里跑（SenseVoice）时，用模型至少要留的内存。还在说的时候多留一些：它重解一整句会临时多用约 30 MiB
     var headroomBytes: UInt64 {
         (self == .whileSpeaking ? 48 : 24) * 1024 * 1024
     }
@@ -220,7 +220,7 @@ final class LocalLLMVoicePolisher: VoicePolishModel {
         /// 从没加载到整理完一段，一共要用的内存
         let memoryBytes: UInt64
 
-        init(modelURL: URL, loraURL: URL? = nil, isQwen3: Bool? = nil, memoryMiB: Int = 36) {
+        init(modelURL: URL, loraURL: URL? = nil, isQwen3: Bool? = nil, memoryMiB: Int = 48) {
             self.modelURL = modelURL
             self.loraURL = loraURL
             self.isQwen3 = isQwen3 ?? modelURL.lastPathComponent.lowercased().contains("qwen3")
@@ -255,26 +255,33 @@ final class LocalLLMVoicePolisher: VoicePolishModel {
     private static let logger = Logger(subsystem: "com.zengji.aipinyin", category: "voice")
     private let resolveModel: ModelResolver
     private let supportsLocalModel: () -> Bool
+    private let recognizerInProcess: @MainActor () -> Bool
     private let isModelCached: @Sendable (URL) -> Bool
-    private let availableMemory: @Sendable () -> UInt64
+    private let memory: @Sendable () -> ProcessMemory
     private let generateText: Generator
     private let cancelGeneration: @Sendable () -> Void
     private let releaseMemory: @Sendable () -> Void
     /// 最近一次用模型。有值就说明模型和推理环境还为下一段留着
     private var lastRun: Task<String?, Never>?
 
-    convenience init(preferredModelID: @escaping @MainActor () -> String? = { nil }) {
+    /// `recognizerInProcess`：语音识别也在键盘进程里跑吗（SenseVoice 是；Apple 的识别在系统进程里，键盘只多用几 MB）
+    convenience init(
+        preferredModelID: @escaping @MainActor () -> String? = { nil },
+        recognizerInProcess: @escaping @MainActor () -> Bool = { true }
+    ) {
         self.init(
             resolveModel: {
                 guard let entry = ModelCatalog.bestVoicePolishModel(preferredID: preferredModelID()),
                       let url = entry.localURL else {
                     return nil
                 }
-                return ResolvedModel(modelURL: url, loraURL: entry.voicePolishLoraURL, memoryMiB: entry.voicePolishMiB)
+                return ResolvedModel(modelURL: url, loraURL: entry.voicePolishLoraURL,
+                                     memoryMiB: entry.voicePolishMiB(forFile: url.lastPathComponent))
             },
             supportsLocalModel: { RustEngine.supportsLocalModel },
+            recognizerInProcess: recognizerInProcess,
             isModelCached: { RustEngine.isLocalModelCached(at: $0) },
-            availableMemory: { LocalModelLoader.systemAvailableMemory() },
+            memory: { ProcessMemory.current() },
             generateText: Self.generateWithRustEngine,
             cancelGeneration: { RustEngine.cancelLocalModelGeneration() },
             releaseMemory: { LocalModelCoordinator.shared.softTrim() }
@@ -284,16 +291,18 @@ final class LocalLLMVoicePolisher: VoicePolishModel {
     init(
         resolveModel: @escaping ModelResolver,
         supportsLocalModel: @escaping () -> Bool = { true },
+        recognizerInProcess: @escaping @MainActor () -> Bool = { true },
         isModelCached: @escaping @Sendable (URL) -> Bool = { _ in true },
-        availableMemory: @escaping @Sendable () -> UInt64 = { .max },
+        memory: @escaping @Sendable () -> ProcessMemory = { ProcessMemory(used: 0, available: .max) },
         generateText: @escaping Generator,
         cancelGeneration: @escaping @Sendable () -> Void = {},
         releaseMemory: @escaping @Sendable () -> Void = {}
     ) {
         self.resolveModel = resolveModel
         self.supportsLocalModel = supportsLocalModel
+        self.recognizerInProcess = recognizerInProcess
         self.isModelCached = isModelCached
-        self.availableMemory = availableMemory
+        self.memory = memory
         self.generateText = generateText
         self.cancelGeneration = cancelGeneration
         self.releaseMemory = releaseMemory
@@ -354,11 +363,16 @@ final class LocalLLMVoicePolisher: VoicePolishModel {
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    /// 现在能用的模型。键盘进程超过 177 MiB 就会被系统杀掉，内存不够时宁可不用
+    /// 现在能用的模型。键盘进程超过系统的内存上限就会被杀掉，内存不够时宁可不用
     private func usableModel(_ timing: VoicePolishTiming) -> ResolvedModel? {
         guard supportsLocalModel(), let model = resolveModel() else { return nil }
-        let needed = timing.headroomBytes + (isModelCached(model.modelURL) ? 0 : model.memoryBytes)
-        return availableMemory() >= needed ? model : nil
+        let memory = memory()
+        // 没加载的要先加载。比平常多留一点：刚因为内存紧张卸掉的，别马上又装回来
+        let extra = isModelCached(model.modelURL) ? 0 : model.memoryBytes + LocalModelLoader.memoryRetryMarginBytes
+        let fits = recognizerInProcess()
+            ? memory.available >= timing.headroomBytes + extra
+            : memory.allows(memory.used + extra)
+        return fits ? model : nil
     }
 
     func prewarm() {

@@ -12,6 +12,8 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         case senseVoiceModelNotInstalled
         case microphoneDenied
         case lowMemory
+        /// 让出本地模型以后还是不够 SenseVoice 用：这台手机给键盘的内存太少，再试也没用
+        case senseVoiceLowMemory
         case noAudioCaptured
         case audioProcessingFailed
         case noSpeechDetected
@@ -33,6 +35,8 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
                 return "麦克风权限未开启，请在 AI 拼音 App 或系统设置中允许"
             case .lowMemory:
                 return "内存不足，请稍后再试"
+            case .senseVoiceLowMemory:
+                return "内存不够运行本地语音模型，请打开 App 切换为系统离线语音"
             case .noAudioCaptured:
                 return "未收到麦克风音频，请重试"
             case .audioProcessingFailed:
@@ -50,7 +54,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
 
         var showsOpenAppLink: Bool {
             switch self {
-            case .modelNotInstalled, .senseVoiceModelNotInstalled, .microphoneDenied:
+            case .modelNotInstalled, .senseVoiceModelNotInstalled, .senseVoiceLowMemory, .microphoneDenied:
                 return true
             default:
                 return false
@@ -63,7 +67,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
                  .nativeRecognitionFailed, .noValidText, .lowMemory, .other:
                 return true
             case .noFullAccess, .unsupported, .modelNotInstalled,
-                 .senseVoiceModelNotInstalled, .microphoneDenied:
+                 .senseVoiceModelNotInstalled, .senseVoiceLowMemory, .microphoneDenied:
                 return false
             }
         }
@@ -99,7 +103,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     }
 
     private static let logger = Logger(subsystem: "com.zengji.aipinyin", category: "voice")
-    private static let evictThresholdBytes = 48 * 1024 * 1024
+    /// Apple 的识别在系统进程里，键盘自己开语音面板只多用几 MB
     private static let minRequiredBytes = 24 * 1024 * 1024
     /// 本地 SenseVoice-Small 启动所需最低剩余内存（68 MiB）：
     /// iPhone 16 Pro Max（iOS 27.2.1）真机连说 10 次实测（含 `malloc_zone_pressure_relief`）：
@@ -118,6 +122,8 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     private let makeSession: @MainActor (AuxVoiceSessionDelegate) -> AuxVoiceSession?
     private let availableMemory: () -> Int
     private let evictHeavyModels: () -> Void
+    /// 用 Apple 的识别时，内存够不够留着本地模型边说边整理
+    private let canKeepModel: () -> Bool
     private let vocabulary: () -> [String]
     private let correct: (String) -> String
     private let polisher: VoicePolishing?
@@ -166,6 +172,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         makeSession: @escaping @MainActor (AuxVoiceSessionDelegate) -> AuxVoiceSession?,
         availableMemory: @escaping () -> Int,
         evictHeavyModels: @escaping () -> Void,
+        canKeepModel: @escaping () -> Bool = { true },
         vocabulary: @escaping () -> [String] = { [] },
         correct: @escaping (String) -> String = { $0 },
         polisher: VoicePolishing? = nil,
@@ -179,6 +186,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         self.makeSession = makeSession
         self.availableMemory = availableMemory
         self.evictHeavyModels = evictHeavyModels
+        self.canKeepModel = canKeepModel
         self.vocabulary = vocabulary
         self.correct = correct
         self.polisher = polisher
@@ -203,11 +211,11 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         switch mode {
         case .apple:
             resolvedModelPath = nil
-            let initialAvailable = availableMemory()
-            if initialAvailable > 0 && initialAvailable < Self.evictThresholdBytes {
+            // 0 表示没有上限（模拟器）
+            let shortOfMemory = { [availableMemory] in (1..<Self.minRequiredBytes).contains(availableMemory()) }
+            if !canKeepModel() || shortOfMemory() {
                 evictHeavyModels()
-                let afterEvict = availableMemory()
-                if afterEvict > 0 && afterEvict < Self.minRequiredBytes {
+                if shortOfMemory() {
                     transcript = ""
                     phase = .failed(.lowMemory)
                     onChange?()
@@ -230,7 +238,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             let afterEvict = availableMemory()
             if afterEvict > 0 && afterEvict < Self.senseVoiceMinRequiredBytes {
                 transcript = ""
-                phase = .failed(.lowMemory)
+                phase = .failed(.senseVoiceLowMemory)
                 onChange?()
                 return
             }

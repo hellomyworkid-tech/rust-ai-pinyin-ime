@@ -2,22 +2,27 @@ import XCTest
 
 final class ModelCatalogTests: XCTestCase {
     func testFindByID() {
-        XCTAssertEqual(ModelCatalog.find("qwen2.5-0.5b-2026.12.23")?.fileName, "qwen2.5-0.5b-instruct-ime-2026.12.23.gguf")
+        XCTAssertEqual(ModelCatalog.find("qwen2.5-0.5b-2026.12.26")?.fileName, "qwen2.5-0.5b-instruct-ime-2026.12.26.gguf")
         XCTAssertEqual(ModelCatalog.find("qwen3-0.6b-q4km")?.fileName, "Qwen3-0.6B-Q4_K_M.gguf")
     }
 
-    /// 1.4.0 及以前下载的官方文件归在现在的模型名下
-    func testEarlierFileBelongsToTheCurrentModel() {
-        let current = ModelCatalog.find("qwen2.5-0.5b-2026.12.23")
+    /// 以前下载的文件归在现在的模型名下
+    func testEarlierFilesBelongToTheCurrentModel() {
+        let current = ModelCatalog.find("qwen2.5-0.5b-2026.12.26")
         XCTAssertNotNil(current)
         XCTAssertEqual(current?.earlierFiles, [
-            .init(id: "qwen2.5-0.5b-q4km", fileName: "qwen2.5-0.5b-instruct-q4_k_m.gguf", bytes: 491_400_032),
+            .init(id: "qwen2.5-0.5b-2026.12.23", fileName: "qwen2.5-0.5b-instruct-ime-2026.12.23.gguf", bytes: 374_176_224,
+                  residentMiB: 55, voicePolishMiB: 32),
+            .init(id: "qwen2.5-0.5b-q4km", fileName: "qwen2.5-0.5b-instruct-q4_k_m.gguf", bytes: 491_400_032,
+                  residentMiB: 55, voicePolishMiB: 32),
         ])
-        XCTAssertEqual(ModelCatalog.find("qwen2.5-0.5b-q4km"), current)
-        XCTAssertEqual(ModelCatalog.model(forFile: "qwen2.5-0.5b-instruct-q4_k_m.gguf"), current)
-        XCTAssertEqual(ModelCatalog.model(forFile: "qwen2.5-0.5b-instruct-ime-2026.12.23.gguf"), current)
+        for file in current?.earlierFiles ?? [] {
+            XCTAssertEqual(ModelCatalog.find(file.id), current)
+            XCTAssertEqual(ModelCatalog.currentID(file.id), "qwen2.5-0.5b-2026.12.26")
+            XCTAssertEqual(ModelCatalog.model(forFile: file.fileName), current)
+        }
+        XCTAssertEqual(ModelCatalog.model(forFile: "qwen2.5-0.5b-instruct-ime-2026.12.26.gguf"), current)
         XCTAssertNil(ModelCatalog.model(forFile: "别的文件.gguf"))
-        XCTAssertEqual(ModelCatalog.currentID("qwen2.5-0.5b-q4km"), "qwen2.5-0.5b-2026.12.23")
         XCTAssertEqual(ModelCatalog.currentID("qwen3-0.6b-q4km"), "qwen3-0.6b-q4km")
         XCTAssertEqual(ModelCatalog.currentID("没有这个模型"), "没有这个模型")
         XCTAssertNil(ModelCatalog.currentID(nil))

@@ -31,14 +31,16 @@ for arg in "$@"; do
 done
 
 if (( ${#FEATURES} )); then
+    # 比补丁旧的库没有套上（最新的）补丁，要多占内存
+    PATCH_FILE="$ROOT/scripts/llama-packed-vocab.patch"
     for slice in ios-arm64 ios-arm64-simulator; do
-        if [[ ! -f "$ROOT/third_party/llama/$slice/lib/libime_llama.a" ]]; then
-            echo "缺少 third_party/llama/$slice/lib/libime_llama.a。" >&2
+        if [[ ! "$ROOT/third_party/llama/$slice/lib/libime_llama.a" -nt "$PATCH_FILE" ]]; then
+            echo "third_party/llama/$slice/lib/libime_llama.a 没有，或者比 scripts/llama-packed-vocab.patch 旧。" >&2
             echo "先在仓库根目录运行 scripts/build_llama.sh ios ios-sim xcframework，或加 --no-llama。" >&2
             exit 1
         fi
     done
-    if [[ ! -f "$ROOT/third_party/llama/ImeLlama.xcframework/Info.plist" ]]; then
+    if [[ ! "$ROOT/third_party/llama/ImeLlama.xcframework/Info.plist" -nt "$PATCH_FILE" ]]; then
         bash "$ROOT/scripts/build_llama.sh" xcframework
     fi
 fi

@@ -342,7 +342,7 @@ final class RustEngineAITests: XCTestCase {
         engine.reset()
 
         // 低内存警告：硬卸载，回到规则重排
-        memory = 30 * 1024 * 1024
+        memory = 10 * 1024 * 1024
         loader.didReceiveMemoryWarning(engine: engine)
         XCTAssertEqual(loader.state, .unloadedForMemory)
         let unloaded = expectation(description: "模型已卸载")

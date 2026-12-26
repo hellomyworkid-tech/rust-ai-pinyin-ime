@@ -3,8 +3,8 @@ import os
 
 /// 协调同一键盘扩展进程内多个 `KeyboardViewController` 的本地模型驻留。
 ///
-/// iOS 会为不同宿主应用在同一个键盘扩展进程（共享约 177MB 内存上限）里同时保留多个 `KeyboardViewController`：
-/// 例如先在「AI 拼音」App 的「试一试」框里加载了模型（占 67–93MB），再切到搜索 / 微信 / 浏览器时，系统会在同一进程里
+/// iOS 会为不同宿主应用在同一个键盘扩展进程（共享一个内存上限）里同时保留多个 `KeyboardViewController`：
+/// 例如先在「AI 拼音」App 的「试一试」框里加载了模型，再切到搜索 / 微信 / 浏览器时，系统会在同一进程里
 /// 新建第二个控制器，而前一个控制器尚未销毁。若各自独立判断剩余内存、各自加载模型，第二个控制器就会因为前一个占着内存
 /// 而误判「内存不足，本地模型没有加载」。
 ///
@@ -14,7 +14,9 @@ import os
 final class LocalModelCoordinator {
     /// 收到非 critical 的系统内存压力或 UIKit 内存警告时，只要键盘进程自身剩余可用内存不低于此余量，
     /// 仅做软裁剪（释放推理上下文与空闲堆页），保留已加载模型，避免被其他 App 引发的系统级压力误伤。
-    static let keepModelHeadroomBytes: UInt64 = 48 * 1024 * 1024
+    /// 裁掉的部分下次按键会再建起来，用量不会超过现在，所以不必留很多：上限低的手机带着模型打字时可能只剩 20–30 MB，
+    /// 定高了，别的 App 一紧张模型就被卸掉。键盘自己快到上限时另有信号（用到 80% 时的 critical，见 `ProcessMemory`）
+    static let keepModelHeadroomBytes: UInt64 = 16 * 1024 * 1024
 
     static let shared: LocalModelCoordinator = {
         let coordinator = LocalModelCoordinator(
@@ -106,8 +108,8 @@ final class LocalModelCoordinator {
         }
     }
 
-    /// 系统内存压力分级处理：非 critical 且键盘进程剩余可用内存仍充裕（>= 48 MiB）时仅做软裁剪；
-    /// 仅在 critical 或键盘进程自身余量不足时才整体硬卸载。
+    /// 系统内存压力分级处理：非 critical 且键盘进程剩余可用内存不低于 `keepModelHeadroomBytes` 时仅做软裁剪；
+    /// 仅在 critical（系统全局告急，或键盘自己用到了上限的 80%）或键盘进程自身余量不足时才整体硬卸载。
     func handleMemoryPressure(critical: Bool) {
         let avail = availableMemory()
         if !critical && avail >= Self.keepModelHeadroomBytes {
@@ -270,29 +272,39 @@ final class LocalModelCoordinator {
 
 /// 本地 GGUF 模型（llama.cpp，在键盘进程内用 mmap 从 App Group 只读加载）的装载与卸载。
 ///
-/// 键盘扩展超过 177MB 就会被系统杀掉，模型常驻要 60–95MB，所以：
+/// 键盘扩展用的内存有上限（iPhone 16 Pro Max 是 177MB），超过就会被系统杀掉，所以：
 /// - 只在首帧之后、后台队列里加载；
-/// - 换模型或跨控制器接力时，在串行队列上复用同一模型或先卸掉旧模型，再看 os_proc_available_memory()，低于门槛就不加载：
+/// - 加载以后打字时的总用量会超过上限的 80%，就不加载（`ProcessMemory.hasRoom`）；
+/// - 换模型或跨控制器接力时，在串行队列上复用同一模型或先卸掉旧模型，再量内存：
 ///   两份模型不会同时驻留，也不会因为旧模型还占着内存而误报「内存不足」；
 /// - 收到内存警告或系统级内存压力时按进程实际可用内存分级处理：余量充足时仅裁剪推理上下文并归还空闲页，
 ///   仅在余量低于阈值或 critical 压力时才硬卸载；硬卸载后冷却 8 秒、余量重新充裕时允许在本次显示期间有限次自动恢复；
 /// - 卸载和硬内存警告只要引擎里真有模型就会卸，不看自己记的状态（加载失败等情况下也不会把模型留在引擎里）。
 /// 状态只在主线程读写；加载、卸载在同一个串行队列上排队，先后顺序有保证。
 final class LocalModelLoader {
-    /// 默认剩余可用内存门槛（目录外模型或测试用；ModelCatalog 里的模型按各自的 minimumAvailableMiB 计算）
-    static let minimumAvailableBytes: UInt64 = 95 * 1024 * 1024
+    /// 目录外的模型文件不知道要用多少内存，按目录里最大的算
+    static let unknownModelResidentBytes: UInt64 = 78 * 1024 * 1024
     /// 因内存紧张硬卸载后的最短冷却时间（秒），避免内存抖动期反复装卸
     static let memoryRetryCooldown: TimeInterval = 8
     /// 同一次键盘显示期间，因内存硬卸载后最多自动恢复的次数
     static let maxMemoryRetriesPerAppearance = 2
-    /// 内存硬卸载后自动恢复所需的额外安全余量（在模型常规最低门槛之上）
-    static let memoryRetryMarginBytes: UInt64 = 16 * 1024 * 1024
+    /// 内存硬卸载后自动恢复时，在平常的加载条件之外还要多出的余量：说明确实又腾出了内存，免得来回装卸
+    static let memoryRetryMarginBytes: UInt64 = 4 * 1024 * 1024
 
-    static func minimumAvailableBytes(for url: URL) -> UInt64 {
-        if let model = ModelCatalog.model(forFile: url.lastPathComponent) {
-            return UInt64(model.minimumAvailableMiB) * 1024 * 1024
-        }
-        return minimumAvailableBytes
+    /// 键盘带着这个模型文件打字时的总内存
+    static func residentBytes(for url: URL) -> UInt64 {
+        let name = url.lastPathComponent
+        guard let model = ModelCatalog.model(forFile: name) else { return unknownModelResidentBytes }
+        return UInt64(model.residentMiB(forFile: name)) * 1024 * 1024
+    }
+
+    /// 说话时能不能留着已经加载的模型，边说边整理
+    func hasRoomWhileSpeaking() -> Bool {
+        guard let name = loadedURL?.lastPathComponent, let model = ModelCatalog.model(forFile: name) else { return true }
+        return memory().hasRoom(
+            forSpeakingWith: UInt64(model.voicePolishMiB(forFile: name)) * 1024 * 1024,
+            modelUsing: UInt64(model.residentMiB(forFile: name)) * 1024 * 1024
+        )
     }
 
     enum State: Equatable {
@@ -315,7 +327,7 @@ final class LocalModelLoader {
 
     private let coordinator: LocalModelCoordinator?
     private let queue: DispatchQueue
-    private let availableMemory: () -> UInt64
+    private let memory: () -> ProcessMemory
     private let fileExists: (URL) -> Bool
     private let now: () -> TimeInterval
     private(set) var loadedURL: URL?
@@ -328,12 +340,12 @@ final class LocalModelLoader {
 
     init(coordinator: LocalModelCoordinator? = nil,
          queue: DispatchQueue? = nil,
-         availableMemory: @escaping () -> UInt64 = LocalModelLoader.systemAvailableMemory,
+         memory: @escaping () -> ProcessMemory = ProcessMemory.current,
          fileExists: @escaping (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) },
          now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.coordinator = coordinator
         self.queue = queue ?? coordinator?.queue ?? DispatchQueue(label: "com.zengji.aipinyin.local-model", qos: .utility)
-        self.availableMemory = availableMemory
+        self.memory = memory
         self.fileExists = fileExists
         self.now = now
     }
@@ -353,12 +365,7 @@ final class LocalModelLoader {
 
     /// 离系统的内存上限还有多少
     static func systemAvailableMemory() -> UInt64 {
-        #if targetEnvironment(simulator)
-        // 模拟器里键盘扩展没有内存上限，os_proc_available_memory() 恒为 0；当作不受限，好在模拟器里试本地模型
-        return .max
-        #else
-        return UInt64(max(0, os_proc_available_memory()))
-        #endif
+        ProcessMemory.current().available
     }
 
     /// 键盘重新出现：清掉上次内存警告或内存不足的记录，允许再试
@@ -395,8 +402,7 @@ final class LocalModelLoader {
               memoryRetriesThisAppearance < Self.maxMemoryRetriesPerAppearance else {
             return false
         }
-        let requiredBytes = Self.minimumAvailableBytes(for: url) + Self.memoryRetryMarginBytes
-        return availableMemory() >= requiredBytes
+        return memory().hasRoom(forModelUsing: Self.residentBytes(for: url), spare: Self.memoryRetryMarginBytes)
     }
 
     func retryAfterMemoryUnload(_ url: URL?, into engine: IMEEngine) {
@@ -405,6 +411,13 @@ final class LocalModelLoader {
         KeyboardTrace.event("model.memoryRetry", "attempt=\(memoryRetriesThisAppearance)")
         unloadedForMemoryAt = nil
         state = .idle
+        load(url, into: engine)
+    }
+
+    /// 上次因为内存不够没有加载（例如语音刚说完，识别用的内存还没退干净）：按键时再看一眼，够了就加载
+    func retryAfterLowMemorySkip(_ url: URL?, into engine: IMEEngine) {
+        guard state == .skippedLowMemory, let url,
+              memory().hasRoom(forModelUsing: Self.residentBytes(for: url)) else { return }
         load(url, into: engine)
     }
 
@@ -425,15 +438,17 @@ final class LocalModelLoader {
             return
         }
         let claim = coordinator?.claimForLoad(by: self, engine: engine, url: url) ?? .init()
-        let requiredBytes = Self.minimumAvailableBytes(for: url)
+        let resident = Self.residentBytes(for: url)
+        let memory = self.memory
+        let hasRoom = { memory().hasRoom(forModelUsing: resident) }
         // 引擎、同进程其他控制器以及进程级 SHARED_LLM 里都没有常驻模型时，现在量到的就是加载前的内存：不够就直接报
         if state != .loading,
            !engine.isLocalModelLoaded,
            !claim.sameModelResident,
            !claim.hadDifferentCachedModel,
            claim.peerEngines.isEmpty,
-           availableMemory() < requiredBytes {
-            KeyboardTrace.event("model.skippedLowMemory", "model=\(url.lastPathComponent) required=\(requiredBytes >> 20)")
+           !hasRoom() {
+            KeyboardTrace.event("model.skippedLowMemory", "model=\(url.lastPathComponent) resident=\(resident >> 20)")
             state = .skippedLowMemory
             return
         }
@@ -441,7 +456,6 @@ final class LocalModelLoader {
         let current = generation
         loadedURL = url
         state = .loading
-        let availableMemory = self.availableMemory
         let peerEngines = claim.peerEngines
         let sameModelResident = claim.sameModelResident
         let hadDifferentCachedModel = claim.hadDifferentCachedModel
@@ -459,7 +473,7 @@ final class LocalModelLoader {
                     for peer in peerEngines where peer.isLocalModelLoaded { peer.unloadLocalModel() }
                     if reused {
                         outcome = .loaded
-                    } else if availableMemory() < requiredBytes {
+                    } else if !hasRoom() {
                         outcome = .lowMemory
                     } else {
                         outcome = (try? engine.loadLocalModel(at: url)) != nil ? .loaded : .failed
@@ -471,7 +485,7 @@ final class LocalModelLoader {
                     if hadDifferentCachedModel {
                         coordinator?.releaseProcessCaches()
                     }
-                    if availableMemory() < requiredBytes {
+                    if !hasRoom() {
                         outcome = .lowMemory
                     } else {
                         // 失败时引擎里不会留着模型（引擎先卸载旧的再加载）
@@ -539,10 +553,10 @@ final class LocalModelLoader {
         }
     }
 
-    /// 内存警告：若进程可用余量仍充足（>= 48 MiB），仅做软裁剪并保留已加载模型；
+    /// 内存警告：若进程可用余量仍不低于 `keepModelHeadroomBytes`，仅做软裁剪并保留已加载模型；
     /// 余量不足时立刻卸载（即便本控制器 engine 尚未创建，也要卸掉同进程其他控制器和静态缓存）
     func didReceiveMemoryWarning(engine: IMEEngine?) {
-        let avail = availableMemory()
+        let avail = memory().available
         if avail >= LocalModelCoordinator.keepModelHeadroomBytes {
             KeyboardTrace.event("memory.warning.soft", "avail=\(avail >> 20) state=\(state)")
             coordinator?.softTrim()

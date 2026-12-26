@@ -39,9 +39,10 @@ final class KeyboardViewController: UIInputViewController {
     private var voiceStorage: VoiceInputController?
     private lazy var voicePolisher: VoicePolishing = FallbackVoicePolisher(
         apple: AppleVoicePolisher(),
-        local: LocalLLMVoicePolisher(preferredModelID: { [weak self] in
-            self?.settings.localModelID
-        })
+        local: LocalLLMVoicePolisher(
+            preferredModelID: { [weak self] in self?.settings.localModelID },
+            recognizerInProcess: { [weak self] in self?.settings.voiceASRMode != .apple }
+        )
     )
     private var voice: VoiceInputController {
         if let existing = voiceStorage { return existing }
@@ -56,6 +57,9 @@ final class KeyboardViewController: UIInputViewController {
                 } else {
                     LocalModelCoordinator.shared.yieldAllForTemporaryTask()
                 }
+            },
+            canKeepModel: { [weak self] in
+                self?.aiStorage?.localLoader.hasRoomWhileSpeaking() ?? true
             },
             vocabulary: { [weak self] in
                 guard let self else { return [] }
@@ -603,7 +607,8 @@ final class KeyboardViewController: UIInputViewController {
             KeyboardTrace.saveDiagnostics(
                 report.stats.makeSnapshot(
                     lexiconKind: diagnosticsLexiconLabel,
-                    aiRoute: diagnosticsAIRouteLabel
+                    aiRoute: diagnosticsAIRouteLabel,
+                    memory: KeyboardTrace.memory
                 )
             )
         }

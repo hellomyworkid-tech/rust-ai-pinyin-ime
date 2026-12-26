@@ -44,8 +44,9 @@ Keyboard/
     ChoiceModel.swift            选词模型协议（测试里换假模型）
     AppleChoiceModel.swift       FoundationModels 引导生成选词（只用端侧模型）
     AppleModelChooser.swift      一次一个请求、新请求取消旧请求、引擎作废的请求立即停下、1.5 秒超时
-    LocalModelLoader.swift       本地 GGUF 模型：后台加载、换模型先卸旧的、加载前一刻查内存（按模型最低可用内存门槛）、
+    LocalModelLoader.swift       本地 GGUF 模型：后台加载、换模型先卸旧的、加载前一刻查内存、
                                  内存压力分级软裁剪/硬卸载，以及冷却后有限次自动恢复
+    ProcessMemory.swift          键盘进程用了多少、还能用多少内存，放不放得下模型都在这里判断
     AIController.swift           按 IMESettings.aiMode 接线
   UI/                            UIKit 视图，手动排布，无 SwiftUI（含空闲工具栏快捷设置按钮与二级面板 QuickSettingsPanelView、
                                  更新提示 NoticeBarView）
@@ -147,15 +148,25 @@ App/
 规则重排始终开着、同步完成；模型的结果异步到达。引擎里两种后端都装上时只用本地模型，所以 `AIController`
 在 Apple 和关闭模式下会把引擎里的本地模型卸掉（哪怕加载器记的状态是加载失败）。
 
-本地模型的内存：键盘扩展超过约 177MB 会被系统杀掉。加载前（在加载队列上、已有模型先卸掉之后）
-`os_proc_available_memory()` 低于模型最低可用内存门槛（默认 95 MiB，按 `ModelCatalog` 各模型配置）就不加载，
-工具栏显示「内存不足」；收到系统级 `.warning` 内存压力或 UIKit 内存警告时，若键盘进程剩余可用内存仍
-`>= 48 MiB`，仅裁剪推理上下文并归还空闲堆页、保留已加载模型；仅在 `< 48 MiB` 或 `.critical` 压力时才硬卸载。
-硬卸载后经过 8 秒冷却，若剩余内存回升至「模型门槛 + 16 MiB」以上，会在下一次字母按键或语音上屏时自动恢复
-（同一次键盘显示期间最多重试 2 次；重新呼出键盘后重置计数）。模拟器里键盘扩展没有内存上限（`os_proc_available_memory()` 为 0），
-`LocalModelLoader.systemAvailableMemory` 在模拟器上当作不受限，所以模拟器里也能加载、能测。
+**本地模型的内存**：键盘扩展用的内存有上限，超过就会被系统杀掉。iPhone 16 Pro Max 是 177 MB，其他机型苹果没有公布。
+用到上限的 80%，系统先发一次 critical 警告（实测 141.6 / 177 MB），这时只能把模型卸掉。所以：
 
-**调试构建的内存读数**：DEBUG 构建在键盘工具栏状态行末尾显示「已用 / 上限 MB」。已用是
+- **加载之前先算一遍**：带着模型打字时的总用量会超过上限的 80% 就不加载，工具栏显示「内存不足」（`ProcessMemory.hasRoom`，
+  在加载队列上、已有的模型先卸掉之后量）。上限 = 已用 + `os_proc_available_memory()`，总用量按 `ModelCatalog` 里真机实测的 `residentMiB`；
+  键盘自己现在用得比平时多时，多的也算上。没加载的，之后按键时够了就加载。
+- **开始说话时也算一遍**（Apple 的识别）：说话时键盘自己的内存，加上从没加载到整理完一段多用的（`ModelCatalog` 里的 `voicePolishMiB`），
+  不超过 80% 才留着模型。放不下就先卸掉，把打字攒下的缓存也还给系统；整理时腾出来的地方够就再加载，不够才改用规则。
+  SenseVoice 自己也在键盘进程里，另有一套条件（见「离线语音识别双引擎」）。
+- **收到内存警告**：不是 critical、进程还剩 16 MiB 以上，就只裁剪推理上下文、归还空闲堆页，保留模型；否则卸掉。
+  卸掉以后过 8 秒，加载条件又满足、还多出 4 MiB，就在下一次字母按键或语音上屏时恢复（同一次键盘显示期间最多 2 次，重新呼出键盘后重新计）。
+- 模拟器里键盘扩展没有内存上限（`os_proc_available_memory()` 为 0），`ProcessMemory` 当作不受限，所以模拟器里也能加载、能测。
+
+**词表的内存**：模型的权重走 mmap，不算进键盘内存；算进去的大头是词表。llama.cpp 原来给每个词、每条合并规则各开一个字符串和
+一个哈希节点，Qwen 的词表要占 33 MB。`scripts/llama-packed-vocab.patch` 改成所有文字挨着存，只占 8 MB，切词结果逐字节相同，
+对用户已经下载的模型文件一样有效。`scripts/build_llama.sh` 准备源码时会套上它；换 llama.cpp 的提交时，补丁要跟着更新。
+
+**内存读数**：App 的「关于 → 本地性能诊断 → 键盘内存」是上次收起键盘时的「已用 · 剩余」，用户反馈「内存不足」时可以请他看这一行。
+DEBUG 构建还在键盘工具栏状态行末尾显示「已用 / 上限 MB」。已用是
 `phys_footprint`（`ime_phys_footprint()`，系统判定是否超限的那个数），上限 = 已用 + `os_proc_available_memory()`；
 模拟器没有上限，只显示已用。
 
@@ -172,12 +183,15 @@ App/
 **边说边整理**：`VoicePolishUnits` 把识别文字切成 12–40 字的小段，在句末或逗号处断开；中间隔着「不对」「错了」的两句放在同一段里，模型才看得到完整的改口。
 说话时，识别器定稿一段，就在后台低优先级整理一段；说完只剩最后两三段要等，从点「说完」算起最多等 3 秒，来不及的段用 `VoiceRulePolisher`。
 每段单独过两道护栏，不通过的只有那一段用规则结果；接成全文以后，上屏前再过一次 `VoicePolishGuard`。
-iPhone 16 Pro Max 真键盘上放 170 秒录音（约 680 字），全文都由模型整理（SenseVoice 一行用 2026.12.23 的模型文件，Apple 一行是换文件之前测的）：
+iPhone 16 Pro Max（iOS 27.3.1，2026-12-26）真键盘上放 170 秒录音（约 680 字），全文都由模型整理：
 
 | 识别方式 | 说完到上屏 | 键盘内存峰值 | 离 177 MB 上限至少还有 |
 |---|---|---|---|
-| Apple 系统离线语音 | 1.4 秒 | 87 MB | 90 MB |
-| SenseVoice | 0.7 秒 | 106 MB | 71 MB |
+| Apple 系统离线语音 | 0.6 秒 | 56 MB | 121 MB |
+| SenseVoice | 0.9 秒 | 84 MB | 93 MB |
+
+**长口述的转写文字**：面板里的文字只画看得见的那几行（`VoiceInputPanelView` 的 `TranscriptLabel`）。整段画的话，位图和文字一样高，
+每次更新还会同时有好几份，说到三分钟时一更新就多占 15 MB。
 
 `project.yml` 的 Release 构建后检查会强制核验 `AIPinyinKeyboard.appex` 内必须包含非空 LoRA 文件；
 可复现训练、评测与发布门槛（15/15 PASS，详见 `tools/voice_polish/release/manifest.json`）见 `tools/voice_polish/README.md`。
@@ -201,7 +215,8 @@ scripts/build-rust.sh            # 或 scripts/build-rust.sh --no-llama：不含
    `cargo run --release -p ime-lexicon --bin lexicon-builder`。
 2. 为 `aarch64-apple-ios` 和 `aarch64-apple-ios-sim` 构建 `ime-ffi`（默认带 `--features llama`）。
    带 llama 时需要 `third_party/llama/{ios-arm64,ios-arm64-simulator}/lib/libime_llama.a`：
-   先在仓库根目录运行 `scripts/build_llama.sh ios ios-sim`。脚本把 `CARGO_TARGET_DIR` 固定为仓库的 `target/`，
+   先在仓库根目录运行 `scripts/build_llama.sh ios ios-sim xcframework`。`scripts/llama-packed-vocab.patch` 改过之后也要重跑，
+   比它旧的库这里不收。脚本把 `CARGO_TARGET_DIR` 固定为仓库的 `target/`，
    外面设了别的目录也不会打包到旧库。
 3. 打包 `Frameworks/ImeFFI.xcframework`（静态库 + `ime_ffi.h`，模块名 `ImeFFI`）。
 
@@ -245,9 +260,11 @@ scripts/build-rust.sh            # 或 scripts/build-rust.sh --no-llama：不含
 ### 本地模型文件
 
 默认的 Qwen2.5-0.5B 不用官方的 GGUF，而是用官方权重自己量化（没有再训练）：官方的 `q4_k_m` 有一半以上的权重存成了手机上算得慢的 Q5_0。
-做法、原因和实测数字写在 `scripts/package-local-model.sh` 和 `Shared/ModelCatalog.swift` 的注释里。
+量化好以后再裁词表（15.2 万词 → 10.6 万词）：中文、英文、符号和表情全留，去掉的是外语和代码。留不留只看词里是什么字，不靠名单；
+一段话用到的词都留着，切法就和没裁过一样，所以选词和语音整理的结果不变。
+做法、原因和实测数字写在 `scripts/package-local-model.sh`、`scripts/finish-local-model.py` 和 `Shared/ModelCatalog.swift` 的注释里。
 
-- **发布包**：`scripts/package-local-model.sh <版本>` 核对官方权重的 SHA-256，转换、量化、在文件头里写明来源和改动，写出
+- **发布包**：`scripts/package-local-model.sh <版本>` 核对官方权重的 SHA-256，转换、量化、裁词表、在文件头里写明来源和改动，写出
   `build/local-model-release/<版本>/`，并打印要抄进 `Shared/ModelCatalog.swift` 的字段。同样的输入每次得到逐字节相同的文件。
   模型文件和协议全文上传到 GitHub Release（标签 `model-qwen2.5-0.5b-<版本>`，不要设成 Latest）。
   旧版本要保留，已经发布的 App 还在下载它们。先发布、再装要下载它的构建。
@@ -296,7 +313,7 @@ scripts/enable-keyboard.sh 'iPhone 18 Pro'
 
 ```sh
 # 单元测试（模拟器上跑，不需要启用键盘）
-TEST_RUNNER_IME_LLM_TEST_MODEL=/path/to/qwen2.5-0.5b-instruct-ime-2026.12.23.gguf \
+TEST_RUNNER_IME_LLM_TEST_MODEL=/path/to/qwen2.5-0.5b-instruct-ime-2026.12.26.gguf \
 xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyin \
   -destination 'platform=iOS Simulator,name=iPhone 18 Pro' \
   -derivedDataPath build/DerivedData CODE_SIGN_IDENTITY=- \
@@ -304,7 +321,7 @@ xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyin \
 
 # 冒烟测试（先跑 enable-keyboard.sh），截图写到 build/screenshots/
 TEST_RUNNER_SCREENSHOT_DIR=$PWD/build/screenshots \
-TEST_RUNNER_HOST_TEST_MODEL=/path/to/qwen2.5-0.5b-instruct-ime-2026.12.23.gguf \
+TEST_RUNNER_HOST_TEST_MODEL=/path/to/qwen2.5-0.5b-instruct-ime-2026.12.26.gguf \
 xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyin \
   -destination 'platform=iOS Simulator,name=iPhone 18 Pro' \
   -derivedDataPath build/DerivedData CODE_SIGN_IDENTITY=- \
@@ -356,7 +373,7 @@ XCUITest 能直接看到键盘扩展里的键（`app.keys["q"]`、`app.buttons["
 用真引擎、真模型逐个字母输入，量首选准确率、最后一键之后等 AI 的时间、逐键耗时和进程内存。
 
 ```sh
-# 手机连上、解锁；第一次要在 App 里下载一个模型，或者加 TEST_RUNNER_DEVICE_EVAL_DOWNLOAD=1 让评测自己下（每个约 400MB）
+# 手机连上、解锁；第一次要在 App 里下载一个模型，或者加 TEST_RUNNER_DEVICE_EVAL_DOWNLOAD=1 让评测自己下（每个 330–400 MB）
 xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyinDeviceEval \
   -destination 'platform=iOS,id=<UDID>' -allowProvisioningUpdates test
 
@@ -428,6 +445,35 @@ xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyin -destination 'platform=i
 这两列和会话、习惯词的结果都与 Mac 逐项相同。
 Qwen2.5 一行用的是官方文件。换成自己量化的文件后（2026-12-23，同一台手机的键盘里自动打 20 句，每 0.16 秒按一个键），
 打完字等 AI 的时间中位从 253 毫秒降到 150 毫秒，内存峰值不变。
+
+2026-12-26 把词表存紧、又裁小了模型文件的词表。在 iPhone 16 Pro Max（iOS 27.3.1）的键盘里照同一套动作量了总内存（MB，每 10 毫秒取一次样，记最高值）：
+全键盘和九宫格各打 24 句（Qwen3 各 10 句），再放一段录音，边说边整理（Qwen2.5 放 60 秒，Qwen3 放 25 秒），然后接着打字。最后一列另外量：从头连着打 130 句（Qwen3 约 110 句）。
+
+| | 加载前 | 加载后 | 全键盘打字 | 九宫格打字 | 边说边整理 | 说完再打字 | 连着打 130 句 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Qwen2.5，1.5.0 | 10 | 54 | 75 | 77 | 90 | 79 | |
+| Qwen2.5，只换 App，模型文件还是 2026.12.23 | 9 | 29 | 50 | 53 | 63 | 54 | 55 |
+| Qwen2.5，再换成 2026.12.26 的文件 | 9 | 23 | 42 | 45 | 60 | 49 | 47 |
+| Qwen3，1.5.0 | 9 | 77 | 94 | 96 | 125 | 100 | |
+| Qwen3，现在 | 10 | 52 | 70 | 72 | 100 | 76 | 77 |
+| 关掉 AI 选词，也不整理 | 10 | — | 22 | 25 | 34 | 31 | 27 |
+
+三种情况下首选逐句相同，语音上屏的文字逐字相同；打完字等 AI 的时间中位没有变（全键盘 54 → 53 毫秒，九宫格 112 → 109 毫秒）。
+打字越多，界面攒下的缓存越多，约 130 句以后不再涨。`ModelCatalog` 的 `residentMiB` 和 `ProcessMemory.keyboardBytes` 取最后一列（Qwen3 多留 1 MB）。
+`voicePolishMiB` 是没加载过模型、只开语音时，整理比不整理多用的（27 / 30 / 70 MB），各多留 1–2 MB；
+`ProcessMemory.speakingBytes` 是「边说边整理」那一列减去它以后最高的。
+
+键盘先占住一部分内存，可以在同一台手机上模拟上限更低的手机（测试用的代码不在项目里）。每一轮键盘都没有被关掉，也没有用到 80%：
+
+| 模拟的上限 | 打字 | 说话（Apple 的识别） |
+| --- | --- | --- |
+| 77 MB，2026.12.26 的文件 | 47 MB；展开候选、符号面板、快捷设置也不超过 47 MB | 模型留着，170 秒录音最高 56 MB |
+| 77 MB，2026.12.23 的文件 | 47 MB | 先卸掉，整理时再加载，60 秒录音最高 48 MB |
+| 66 MB，2026.12.26 的文件 | 41 MB | 先卸掉，整理改用规则，说完接着打字时再加载 |
+| 60 MB，2026.12.26 的文件 | 41 MB | 先卸掉，整理改用规则，说完接着打字时再加载 |
+| 50 MB，2026.12.26 的文件 | 不加载，约 20 MB | 整理改用规则 |
+| 77 MB，Qwen3 | 不加载，约 20 MB | |
+
 UI 测试报「Timed out while enabling automation mode」时，在手机的 设置 → 开发者 里打开「启用 UI 自动化」，解锁后再跑。
 
 ## 上架前
@@ -457,7 +503,7 @@ UI 测试报「Timed out while enabling automation mode」时，在手机的 设
 - **引擎在少数情况下给不出候选**：在已锁定的多音节片段里再次改选之后，偶尔没有任何候选（Rust 侧的已知问题）。
   这时空格、回车、标点都照常上屏「已选定的词 + 剩余字母」，不会卡住。
 - **本地模型卸载后内存不回到加载前**：Mac 上实测卸载后 phys_footprint 仍比基线高十几到四十多 MiB（见 `ime_ffi.h`），
-  真机上换模型时 110MB 门槛可能因此不过，工具栏会如实显示「内存不足」，下次键盘出现再试。
+  真机上换模型时可能因此过不了加载门槛，工具栏会如实显示「内存不足」，下次键盘出现再试。
 - **离线语音输入、按键音与触感反馈、快捷面板跳转主 App 及开关同步**需要「允许完全访问」；没有完全访问时中英文输入、完整词库与端侧 AI 选词均正常。
 - **宿主 App** 暂时允许横屏，只是为了测键盘的横屏布局；正式 App 可以改回只竖屏
   （那样横屏测试就得换别的宿主）。

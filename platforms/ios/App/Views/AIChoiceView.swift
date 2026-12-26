@@ -69,7 +69,7 @@ struct AIChoiceView: View {
         switch mode {
         case .off: return "只按规则选词，不使用任何模型。"
         case .apple: return "用系统自带的 Apple 智能模型。不用下载，几乎不占键盘内存；需要支持 Apple 智能的设备。实测选词不如本地模型准，每次约等半秒。"
-        case .local: return "下载一个开源小模型，在键盘里运行。要下载约 400 MB，键盘运行时多占 50–80 MB 内存；实测选词更准，多数在 1 秒内出结果。"
+        case .local: return "下载一个开源小模型，在键盘里运行。要下载约 330 MB，键盘运行时约占 47 MB 内存；实测选词更准，多数在 1 秒内出结果。"
         }
     }
 }
@@ -127,7 +127,7 @@ private struct AppleModelSection: View {
         } footer: {
             Text(apple.status.isAvailable
                  ? "状态每隔几秒自动刷新。"
-                 : "状态每隔几秒自动刷新。若设备已下载本地模型，键盘会自动回退使用本地模型（约占 67–93 MB 内存）；如不想占用本地模型内存，可选择「关闭」。")
+                 : "状态每隔几秒自动刷新。若设备已下载本地模型，键盘会自动回退使用本地模型（约占 47–78 MB 内存）；如不想占用本地模型内存，可选择「关闭」。")
         }
         .accessibilityIdentifier("appleStatus")
         // 页面可见期间轮询：用户去系统设置里打开 Apple 智能、模型下载好，都会自己变
@@ -250,7 +250,7 @@ private struct ModelRow: View {
     private var statusView: some View {
         switch state {
         case .notDownloaded where isUpdate:
-            Text("有新版：文件更小，选词更快。更新完成前继续使用旧版。")
+            Text("有新版：文件更小，占用内存更少。更新完成前继续使用旧版。")
                 .font(.subheadline)
             HStack {
                 button("更新", systemImage: "arrow.down.circle", id: "download") { begin() }

@@ -20,8 +20,8 @@ for arg in "$@"; do
 done
 
 if (( ${#FEATURES} )); then
-    if [[ ! -f "$ROOT/third_party/llama/macos-arm64/lib/libime_llama.a" ]]; then
-        echo "缺少 third_party/llama/macos-arm64/lib/libime_llama.a，正在构建 macOS llama.cpp 静态库..."
+    if [[ ! "$ROOT/third_party/llama/macos-arm64/lib/libime_llama.a" -nt "$ROOT/scripts/llama-packed-vocab.patch" ]]; then
+        echo "third_party/llama/macos-arm64/lib/libime_llama.a 没有，或者比 scripts/llama-packed-vocab.patch 旧，正在构建 macOS llama.cpp 静态库..."
         bash "$ROOT/scripts/build_llama.sh" macos
     fi
 fi

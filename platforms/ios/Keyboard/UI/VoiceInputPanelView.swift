@@ -172,6 +172,19 @@ private final class VoiceWaveformView: UIView {
     }
 }
 
+/// 转写文字，只画看得见的那一截。整段画成一张图的话，说得越久占的内存越多，识别连着更新几次还会同时留好几张
+/// （iPhone 16 Pro Max 实测：说到 1 分钟，更新的那一秒多用 5 MB，说到 3 分钟是 15 MB）
+private final class TranscriptLabel: UILabel {
+    /// 整段文字画在哪（按自己的坐标），可以比自己高
+    var textFrame = CGRect.zero {
+        didSet { if textFrame != oldValue { setNeedsDisplay() } }
+    }
+
+    override func drawText(in rect: CGRect) {
+        super.drawText(in: textFrame)
+    }
+}
+
 /// 覆盖整块键盘区域的毛玻璃悬浮语音输入层：
 /// - 底层真实保留当前键盘（全键盘/九宫格/折叠展开）并透过 `UIVisualEffectView` 柔和虚化；
 /// - 顶部悬浮操作条：左上角轻量引擎徽章 + 顶部居中「✕ 取消」胶囊 + 右上角高辨识圆形主发送按钮（就近贴合麦克风热区）；
@@ -214,7 +227,9 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
 
     private let transcriptContainer = UIView()
     private let transcriptScrollView = UIScrollView()
-    private let transcriptLabel = UILabel()
+    private let transcriptLabel = TranscriptLabel()
+    /// 整段文字放在滚动区的哪里
+    private var transcriptTextFrame = CGRect.zero
     private let fadeMaskLayer = CAGradientLayer()
 
     // MARK: - 居中悬浮录音主胶囊
@@ -386,11 +401,12 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
         transcriptScrollView.delaysContentTouches = false
         transcriptScrollView.delegate = self
         transcriptScrollView.hideEdgeEffects()
-        transcriptContainer.addSubview(transcriptScrollView)
 
+        // 文字垫在滚动区下面、和它一样大，不跟着滚：滚动时只重画露出来的几行
         transcriptLabel.numberOfLines = 0
         transcriptLabel.lineBreakMode = .byWordWrapping
-        transcriptScrollView.addSubview(transcriptLabel)
+        transcriptContainer.addSubview(transcriptLabel)
+        transcriptContainer.addSubview(transcriptScrollView)
 
         fadeMaskLayer.startPoint = CGPoint(x: 0.5, y: 0.0)
         fadeMaskLayer.endPoint = CGPoint(x: 0.5, y: 1.0)
@@ -515,7 +531,8 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
             userScrolledUp = false
             shouldScrollToBottomOnLayout = false
             lastRenderedTranscript = ""
-        } else if transcriptChanged {
+        } else if transcriptChanged || newState.phase != state.phase {
+            // 暂停、正在识别时下面多一行说明，文字区变矮：文字没变也要重新对到最后一行
             lastRenderedTranscript = newState.transcript
             if !userScrolledUp {
                 shouldScrollToBottomOnLayout = true
@@ -745,6 +762,7 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
             let maxOffset = max(0, scrollView.contentSize.height - scrollView.bounds.height)
             userScrolledUp = (maxOffset - scrollView.contentOffset.y) > 20
         }
+        drawVisibleTranscript()
         updateTranscriptFadeMask()
     }
 
@@ -947,6 +965,7 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
 
         transcriptScrollView.frame = transcriptContainer.bounds
         layoutTranscriptContent()
+        drawVisibleTranscript()
     }
 
     private func layoutCapsuleInternals(capsuleW: CGFloat, capsuleH: CGFloat, isLandscape: Bool) {
@@ -992,7 +1011,7 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
         let viewportW = transcriptScrollView.bounds.width
         let viewportH = transcriptScrollView.bounds.height
         guard viewportW > 8, viewportH > 4 else {
-            transcriptLabel.frame = .zero
+            transcriptTextFrame = .zero
             transcriptScrollView.contentSize = .zero
             transcriptContainer.layer.mask = nil
             return
@@ -1019,7 +1038,7 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
             }
             let fitted = transcriptLabel.sizeThatFits(CGSize(width: availableTextW, height: viewportH))
             let h = ceil(min(viewportH, fitted.height))
-            transcriptLabel.frame = CGRect(
+            transcriptTextFrame = CGRect(
                 x: textInsetX,
                 y: floor((viewportH - h) / 2),
                 width: availableTextW,
@@ -1058,7 +1077,7 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
         let verticalPad: CGFloat = 2
 
         if textH + verticalPad * 2 <= viewportH {
-            transcriptLabel.frame = CGRect(
+            transcriptTextFrame = CGRect(
                 x: textInsetX,
                 y: floor((viewportH - textH) / 2),
                 width: availableTextW,
@@ -1072,7 +1091,7 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
             transcriptContainer.layer.mask = nil
         } else {
             let contentH = textH + verticalPad * 2
-            transcriptLabel.frame = CGRect(
+            transcriptTextFrame = CGRect(
                 x: textInsetX,
                 y: verticalPad,
                 width: availableTextW,
@@ -1090,6 +1109,11 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
             }
             updateTranscriptFadeMask()
         }
+    }
+
+    private func drawVisibleTranscript() {
+        transcriptLabel.frame = transcriptContainer.bounds
+        transcriptLabel.textFrame = transcriptTextFrame.offsetBy(dx: 0, dy: -transcriptScrollView.contentOffset.y)
     }
 
     private func updateTranscriptFadeMask() {

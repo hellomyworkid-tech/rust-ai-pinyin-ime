@@ -4,7 +4,7 @@ import XCTest
 /// 截图写到 SCREENSHOT_DIR（xcodebuild 用 TEST_RUNNER_SCREENSHOT_DIR 传入）下的 app/ 目录。
 final class AppWalkthroughTests: XCTestCase {
     private var app: XCUIApplication!
-    private let qwen25 = "qwen2.5-0.5b-2026.12.23"
+    private let qwen25 = "qwen2.5-0.5b-2026.12.26"
 
     override func setUp() {
         super.setUp()

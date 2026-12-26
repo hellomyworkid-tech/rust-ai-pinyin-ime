@@ -1,5 +1,21 @@
 import XCTest
 
+extension LocalModelLoader {
+    /// 测试里只关心还剩多少内存：当作键盘自己什么都没用，剩下的就是整个上限
+    convenience init(
+        coordinator: LocalModelCoordinator? = nil,
+        queue: DispatchQueue? = nil,
+        availableMemory: @escaping () -> UInt64,
+        now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }
+    ) {
+        self.init(coordinator: coordinator, queue: queue,
+                  memory: { ProcessMemory(used: 0, available: availableMemory()) }, now: now)
+    }
+}
+
+/// 刚好够加载测试里的模型文件（不在目录里，按最大的模型算）：加载后的总用量正好是上限的 80%
+private let justEnoughMemory = LocalModelLoader.unknownModelResidentBytes / 4 * 5
+
 /// AIController 按设置接线，以及本地模型的内存门槛
 @MainActor
 final class AIWiringTests: XCTestCase {
@@ -141,7 +157,7 @@ final class AIWiringTests: XCTestCase {
         XCTAssertEqual(shown.last, "AI 选词 · 本地模型（Apple 端侧模型不可用）")
 
         // 内存警告且余量不足时卸掉本地模型：实际只剩词频和规则
-        memory = 30 * 1024 * 1024
+        memory = 10 * 1024 * 1024
         ai.didReceiveMemoryWarning()
         await drain(queue)
         XCTAssertFalse(engine.isLocalModelLoaded)
@@ -227,7 +243,7 @@ final class AIWiringTests: XCTestCase {
     }
 
     func testLocalModelSkippedBelowMemoryThreshold() throws {
-        let loader = LocalModelLoader(availableMemory: { LocalModelLoader.minimumAvailableBytes - 1 })
+        let loader = LocalModelLoader(availableMemory: { justEnoughMemory - 1 })
         let engine = MockEngine()
         loader.load(try makeModelFile(), into: engine)
         XCTAssertEqual(loader.state, .skippedLowMemory)
@@ -252,7 +268,7 @@ final class AIWiringTests: XCTestCase {
         loader.load(url, into: engine)
         await waitForState(loader, .loaded)
 
-        memory = 30 * 1024 * 1024
+        memory = 10 * 1024 * 1024
         loader.didReceiveMemoryWarning(engine: engine)
         XCTAssertEqual(loader.state, .unloadedForMemory)
         await drain(queue)
@@ -274,7 +290,7 @@ final class AIWiringTests: XCTestCase {
         let loader = LocalModelLoader(queue: queue, availableMemory: { memory })
         let engine = MockEngine()
         loader.load(try makeModelFile(), into: engine)
-        memory = 30 * 1024 * 1024
+        memory = 10 * 1024 * 1024
         loader.didReceiveMemoryWarning(engine: engine)
         await drain(queue)
         try await Task.sleep(for: .milliseconds(50))
@@ -286,7 +302,7 @@ final class AIWiringTests: XCTestCase {
 
     /// 模拟真机：引擎里有模型时剩余内存不够再加载一份，卸掉之后才够
     private func realisticMemory(_ engine: RecordingEngine) -> () -> UInt64 {
-        { engine.isLocalModelLoaded ? 90 * 1024 * 1024 : 200 * 1024 * 1024 }
+        { engine.isLocalModelLoaded ? 60 * 1024 * 1024 : 200 * 1024 * 1024 }
     }
 
     func testSwitchingModelsUnloadsFirstThenChecksMemory() async throws {
@@ -350,7 +366,7 @@ final class AIWiringTests: XCTestCase {
         await waitForState(loader, .failed)
 
         engine.forceLoadedModel(try makeModelFile())
-        memory = 30 * 1024 * 1024
+        memory = 10 * 1024 * 1024
         loader.didReceiveMemoryWarning(engine: engine)
         XCTAssertEqual(loader.state, .unloadedForMemory)
         await drain(queue)
@@ -493,7 +509,7 @@ final class AIWiringTests: XCTestCase {
         let engine2 = RecordingEngine()
         var lowMemory = false
         let sharedMemory: () -> UInt64 = {
-            if lowMemory { return 30 * 1024 * 1024 }
+            if lowMemory { return 10 * 1024 * 1024 }
             return (engine1.isLocalModelLoaded || engine2.isLocalModelLoaded)
                 ? 80 * 1024 * 1024
                 : 160 * 1024 * 1024
@@ -700,7 +716,7 @@ final class AIWiringTests: XCTestCase {
         XCTAssertTrue(engine1.isLocalModelLoaded)
 
         // 控制器 2 尚未 attach 任何 engine 时收到低内存警告，也必须清掉同进程模型并归还静态缓存
-        memory = 30 * 1024 * 1024
+        memory = 10 * 1024 * 1024
         let ai2 = AIController(chooser: AppleModelChooser(model: FakeChoiceModel()), localLoader: loader2)
         ai2.didReceiveMemoryWarning()
         await drain(queue)
@@ -728,7 +744,7 @@ final class AIWiringTests: XCTestCase {
         await waitForState(loader, .loaded)
         XCTAssertTrue(engine.isLocalModelLoaded)
 
-        // 进程自身余量充裕（150 MiB >= 48 MiB）：只做软裁剪，不卸载本地模型
+        // 进程自身余量充裕（150 MiB）：只做软裁剪，不卸载本地模型
         loader.didReceiveMemoryWarning(engine: engine)
         await drain(queue)
         XCTAssertEqual(loader.state, .loaded)
@@ -777,11 +793,20 @@ final class AIWiringTests: XCTestCase {
         XCTAssertEqual(loader.state, .unloadedForMemory)
         XCTAssertFalse(engine.isLocalModelLoaded)
 
-        // 重新出现并加载后，若键盘进程自身余量 < 48 MiB，非 critical 压力也会硬卸载
+        // 内存小的手机（上限约 77 MB）加载模型后平时就只剩 30 MB 左右：别的 App 引起的内存紧张不该把模型卸掉
         loader.keyboardWillAppear()
         loader.load(url, into: engine)
         await waitForState(loader, .loaded)
         memory = 30 * 1024 * 1024
+        coordinator.handleMemoryPressure(critical: false)
+        loader.didReceiveMemoryWarning(engine: engine)
+        await drain(queue)
+        XCTAssertEqual(loader.state, .loaded)
+        XCTAssertTrue(engine.isLocalModelLoaded)
+        XCTAssertEqual(trimCount, 4)
+
+        // 键盘进程自身余量低于 keepModelHeadroomBytes：非 critical 压力也会硬卸载
+        memory = LocalModelCoordinator.keepModelHeadroomBytes - 1
         coordinator.handleMemoryPressure(critical: false)
         await drain(queue)
         XCTAssertEqual(loader.state, .unloadedForMemory)
@@ -804,7 +829,7 @@ final class AIWiringTests: XCTestCase {
         await waitForState(loader, .loaded)
 
         // 第 1 次硬卸载
-        memory = 30 * 1024 * 1024
+        memory = 10 * 1024 * 1024
         loader.didReceiveMemoryWarning(engine: engine)
         await drain(queue)
         XCTAssertEqual(loader.state, .unloadedForMemory)
@@ -817,9 +842,9 @@ final class AIWiringTests: XCTestCase {
         XCTAssertEqual(loader.state, .unloadedForMemory)
         XCTAssertFalse(engine.isLocalModelLoaded)
 
-        // 冷却期满但余量不足（低于 95 + 16 = 111 MiB）：不恢复
+        // 冷却期满，但还差一点才够「平常的加载条件 + memoryRetryMarginBytes」：不恢复
         clock = 109
-        memory = 100 * 1024 * 1024
+        memory = justEnoughMemory + LocalModelLoader.memoryRetryMarginBytes / 4 * 5 - 1
         loader.retryAfterMemoryUnload(url, into: engine)
         XCTAssertEqual(loader.state, .unloadedForMemory)
         XCTAssertFalse(engine.isLocalModelLoaded)
@@ -833,7 +858,7 @@ final class AIWiringTests: XCTestCase {
 
         // 第 2 次硬卸载 → 冷却后允许第 2 次恢复
         clock = 120
-        memory = 30 * 1024 * 1024
+        memory = 10 * 1024 * 1024
         loader.didReceiveMemoryWarning(engine: engine)
         await drain(queue)
         XCTAssertEqual(loader.state, .unloadedForMemory)
@@ -846,7 +871,7 @@ final class AIWiringTests: XCTestCase {
 
         // 第 3 次硬卸载 → 已达本次显示上限（2 次），不再重试
         clock = 140
-        memory = 30 * 1024 * 1024
+        memory = 10 * 1024 * 1024
         loader.didReceiveMemoryWarning(engine: engine)
         await drain(queue)
         XCTAssertEqual(loader.state, .unloadedForMemory)
@@ -890,7 +915,7 @@ final class AIWiringTests: XCTestCase {
         XCTAssertEqual(ai.statusText, "AI 选词 · 本地模型")
 
         // 真正低内存导致硬卸载：显示暂态提示，等待冷却后自动恢复
-        memory = 30 * 1024 * 1024
+        memory = 10 * 1024 * 1024
         ai.didReceiveMemoryWarning()
         await drain(queue)
         XCTAssertEqual(loader.state, .unloadedForMemory)
@@ -910,6 +935,37 @@ final class AIWiringTests: XCTestCase {
         XCTAssertEqual(ai.statusText, "AI 选词 · 本地模型")
     }
 
+    /// 语音刚说完，识别用的内存还没退干净：这一刻不够就先不加载，接着打字时够了再加载，不用等键盘重新出现
+    func testLocalModelSkippedForLowMemoryLoadsOnALaterKey() async throws {
+        let queue = DispatchQueue(label: "test.local-model.skip-then-load")
+        var memory = justEnoughMemory - 1
+        let loader = LocalModelLoader(queue: queue, availableMemory: { memory })
+        let url = try makeModelFile()
+        let ai = AIController(
+            chooser: AppleModelChooser(model: FakeChoiceModel()),
+            localLoader: loader,
+            localModelURL: { $0.localModelID == "picked" ? url : nil }
+        )
+        let engine = RecordingEngine()
+        var settings = IMESettings()
+        settings.aiMode = .local
+        settings.localModelID = "picked"
+
+        ai.attach(engine)
+        ai.apply(settings)
+        XCTAssertEqual(loader.state, .skippedLowMemory)
+        XCTAssertEqual(ai.statusText, "内存不足，本地模型没有加载")
+
+        ai.restoreLocalModelIfYielded()
+        XCTAssertEqual(loader.state, .skippedLowMemory, "还是不够：按键时不加载")
+
+        memory = justEnoughMemory
+        ai.restoreLocalModelIfYielded()
+        await poll(loader, until: .loaded)
+        XCTAssertTrue(engine.isLocalModelLoaded)
+        XCTAssertEqual(ai.statusText, "AI 选词 · 本地模型")
+    }
+
     func testDeferredColdLocalLoadPropagatesThroughAttachAndCancelsOnHide() async throws {
         let queue = DispatchQueue(label: "test.local-model.defer-cold")
         let loader = LocalModelLoader(queue: queue, availableMemory: { .max })
@@ -923,7 +979,7 @@ final class AIWiringTests: XCTestCase {
         let engine = RecordingEngine()
         var settings = IMESettings()
         settings.aiMode = .local
-        settings.localModelID = "qwen2.5-0.5b-2026.12.23"
+        settings.localModelID = "qwen2.5-0.5b-2026.12.26"
 
         // 模拟冷启动顺序：先 apply(deferColdLocalLoad: true)，再 attach(engine)
         ai.apply(settings, deferColdLocalLoad: true)
@@ -947,16 +1003,54 @@ final class AIWiringTests: XCTestCase {
         XCTAssertTrue(engine.isLocalModelLoaded)
     }
 
-    func testModelCatalogMinimumAvailableHeadroom() {
-        for model in ModelCatalog.all {
-            XCTAssertGreaterThanOrEqual(model.minimumAvailableMiB, 95)
-            XCTAssertGreaterThanOrEqual(model.minimumAvailableMiB, model.residentMiB + 25)
-            // 这一版和旧版文件都按这个模型的门槛算
-            for name in [model.fileName] + model.earlierFiles.map(\.fileName) {
-                XCTAssertEqual(LocalModelLoader.minimumAvailableBytes(for: URL(fileURLWithPath: "/tmp/\(name)")),
-                               UInt64(model.minimumAvailableMiB) << 20)
-            }
+    /// 带着模型打字时的总用量不超过上限的 80% 才加载。上限不同的手机、键盘刚启动和用过一阵，都按同一条规则
+    func testModelLoadsOnlyWhereTypingStaysUnderTheWarningLine() {
+        func hasRoom(_ fileName: String, limit: UInt64, used: UInt64) -> Bool {
+            ProcessMemory(used: used << 20, available: (limit - used) << 20)
+                .hasRoom(forModelUsing: LocalModelLoader.residentBytes(for: URL(fileURLWithPath: "/tmp/\(fileName)")))
         }
+        let current = "qwen2.5-0.5b-instruct-ime-2026.12.26.gguf"
+        let earlier = "qwen2.5-0.5b-instruct-ime-2026.12.23.gguf"
+        let qwen3 = "Qwen3-0.6B-Q4_K_M.gguf"
+        // iPhone 16 Pro Max 的上限是 177 MB
+        for name in [current, earlier, "qwen2.5-0.5b-instruct-q4_k_m.gguf", qwen3] {
+            XCTAssertTrue(hasRoom(name, limit: 177, used: 10), name)
+            XCTAssertTrue(hasRoom(name, limit: 177, used: 60), name)
+        }
+        // 上限 77 MB：Qwen2.5 新旧文件都能用；说完一段话、键盘自己已经用了 29 MB，也能马上接着加载。Qwen3 放不下
+        for name in [current, earlier] {
+            XCTAssertTrue(hasRoom(name, limit: 77, used: 10), name)
+            XCTAssertTrue(hasRoom(name, limit: 77, used: 29), name)
+        }
+        XCTAssertFalse(hasRoom(qwen3, limit: 77, used: 10))
+        // 键盘自己现在用得比平时多，多的也算上
+        XCTAssertFalse(hasRoom(current, limit: 77, used: 50))
+        // 上限更低：加载了也会碰到系统的警告线，干脆不加载
+        XCTAssertFalse(hasRoom(current, limit: 50, used: 10))
+        // 模拟器没有上限
+        XCTAssertTrue(ProcessMemory(used: 300 << 20, available: .max).hasRoom(forModelUsing: 78 << 20))
+    }
+
+    /// 带着模型打字时点麦克风（Apple 的识别）：留着它边说边整理，总用量也不超过上限的 80% 才留；放不下就先卸掉，整理时腾出的地方够再加载
+    func testModelStaysWhileSpeakingOnlyUnderTheWarningLine() throws {
+        func hasRoom(_ fileName: String, limit: UInt64, used: UInt64) throws -> Bool {
+            let model = try XCTUnwrap(ModelCatalog.model(forFile: fileName))
+            return ProcessMemory(used: used << 20, available: (limit - used) << 20)
+                .hasRoom(forSpeakingWith: UInt64(model.voicePolishMiB(forFile: fileName)) << 20,
+                         modelUsing: UInt64(model.residentMiB(forFile: fileName)) << 20)
+        }
+        let current = "qwen2.5-0.5b-instruct-ime-2026.12.26.gguf"
+        let earlier = "qwen2.5-0.5b-instruct-ime-2026.12.23.gguf"
+        let qwen3 = "Qwen3-0.6B-Q4_K_M.gguf"
+        for (name, used) in [(current, UInt64(45)), (earlier, 53), ("qwen2.5-0.5b-instruct-q4_k_m.gguf", 53), (qwen3, 72)] {
+            XCTAssertTrue(try hasRoom(name, limit: 177, used: used), name)
+        }
+        // 上限 77 MB：现在的文件留得住，1.5.0 下载的留不住
+        XCTAssertTrue(try hasRoom(current, limit: 77, used: 45))
+        XCTAssertFalse(try hasRoom(earlier, limit: 77, used: 53))
+        // 键盘自己用得比平时多，多的也算上
+        XCTAssertFalse(try hasRoom(current, limit: 77, used: 55))
+        XCTAssertFalse(try hasRoom(current, limit: 66, used: 45))
     }
 
     func testResidentModelReusesAfterPeerControllerDeallocated() async throws {
@@ -1153,7 +1247,13 @@ final class AIWiringTests: XCTestCase {
             "keys=2 decode=p50:1.4/p95:3.2/max:3.2ms aiWait=n:1,p50:48/p95:48/max:48ms spaceAI=2/3(total=4,unreq=1,pend=1,held=0,miss=0)"
         )
         let fixedDate = Date(timeIntervalSince1970: 1_797_500_000)
-        let snap = stats.makeSnapshot(lexiconKind: "完整词库（已下载）", aiRoute: "本地模型（通义千问 2.5）", at: fixedDate)
+        let snap = stats.makeSnapshot(
+            lexiconKind: "完整词库（已下载）", aiRoute: "本地模型（通义千问 2.5）", memory: (52.6, 124.4), at: fixedDate
+        )
+        XCTAssertEqual(snap.memoryUsedMB, 53)
+        XCTAssertEqual(snap.memoryAvailableMB, 124)
+        // 模拟器没有内存上限
+        XCTAssertNil(stats.makeSnapshot(lexiconKind: "", aiRoute: "", memory: (52.6, nil)).memoryAvailableMB)
         XCTAssertEqual(snap.spaceHitRatePercent, 67)
         XCTAssertEqual(snap.spaceCommits, 4)
         XCTAssertEqual(snap.spaceHitRefreshed, 2)
@@ -1172,7 +1272,7 @@ final class AIWiringTests: XCTestCase {
         let loaded = DiagnosticsSnapshot.load(from: file)
         XCTAssertEqual(loaded, snap)
 
-        // 兼容旧版诊断快照 JSON（不含新增四项细分字段）：正常解码且 spaceAINotRequested 为 nil
+        // 兼容旧版诊断快照 JSON（没有后来加的字段）：正常解码，缺的是 nil
         let legacyJSON = """
         {
           "updatedAt": "2026-12-17T00:00:00Z",
@@ -1191,6 +1291,7 @@ final class AIWiringTests: XCTestCase {
         XCTAssertNotNil(legacy)
         XCTAssertNil(legacy?.spaceAINotRequested)
         XCTAssertNil(legacy?.spaceAIPending)
+        XCTAssertNil(legacy?.memoryUsedMB)
         XCTAssertEqual(legacy?.spaceCommits, 2)
 
         DiagnosticsSnapshot.clear(at: file)
@@ -1200,7 +1301,7 @@ final class AIWiringTests: XCTestCase {
     func testAIControllerYieldForTemporaryTaskSynchronouslyUnloadsAndImmediatelyRestoresWithoutCooldown() async throws {
         let queue = DispatchQueue(label: "test.local-model.yield-task")
         var clock: TimeInterval = 200
-        // 剩余 80 MiB：高于 keepModelHeadroomBytes (48 MiB)，但低于 SenseVoice 所需的 88 MiB
+        // 剩余 80 MiB：高于 keepModelHeadroomBytes，但不够和 SenseVoice 一起用
         var memory: UInt64 = 80 * 1024 * 1024
         var cacheReleasedCount = 0
         let coordinator = LocalModelCoordinator(
@@ -1235,7 +1336,7 @@ final class AIWiringTests: XCTestCase {
         await poll(loader, until: .loaded)
         XCTAssertTrue(engine.isLocalModelLoaded)
 
-        // 进入本地 SenseVoice 语音识别前让出模型：即使当前剩余 80 MiB >= 48 MiB，也必须**同步**卸载并释放缓存
+        // 进入本地 SenseVoice 语音识别前让出模型：即使当前剩余 80 MiB、不算紧张，也必须**同步**卸载并释放缓存
         cacheReleasedCount = 0
         memory = 80 * 1024 * 1024
         ai.yieldForTemporaryTask()

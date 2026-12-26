@@ -7,6 +7,9 @@ struct LocalModel: Identifiable, Equatable {
         let id: String
         let fileName: String
         let bytes: Int64
+        /// 用这个文件时的 `LocalModel.residentMiB`、`voicePolishMiB`；nil 表示和现在的文件一样
+        var residentMiB: Int? = nil
+        var voicePolishMiB: Int? = nil
     }
 
     /// 和文件一一对应：换文件就换 id，旧的记进 earlierFiles。
@@ -17,21 +20,28 @@ struct LocalModel: Identifiable, Equatable {
     let downloadURL: URL
     /// 文件字节数（用于进度与校验）
     let bytes: Int64
-    /// 键盘加载这个模型、打过分之后的总内存（MiB，含键盘本身；上限 177）。
-    /// iPhone 16 Pro Max / iOS 27.2 上用 UITests/KeyboardMemoryTests 实测，见 README「真机评测」
+    /// 键盘带着这个模型连着打很久时的总内存（MiB，含键盘本身），真机上实测的最高值（iPhone 16 Pro Max，iOS 27.3.1，2026-12-26，
+    /// 见 README「真机评测」）。键盘按它判断能不能加载（`ProcessMemory.hasRoom`），改小之前要在手机上重量
     let residentMiB: Int
     let note: String
     /// 文件的 SHA-256（十六进制小写）。下载完先核对它再交给键盘；nil 表示不核对
     var sha256: String? = nil
-    /// 从没加载到整理完一段语音，一共要用的内存（MiB）。Qwen3 的推理环境每个 token 占 112 KiB，Qwen2.5 只占 12 KiB
-    var voicePolishMiB: Int = 76
+    /// 从没加载到整理完语音，键盘多用的内存（MiB，同一台手机上放 60 秒录音实测）。
+    /// Qwen3 的推理环境每个 token 占 112 KiB，Qwen2.5 只占 12 KiB
+    var voicePolishMiB: Int = 72
     /// 可选的语音整理 LoRA 适配器文件名（GGUF；存在时仅在语音整理期间临时挂载，不影响打分）
     var voicePolishLoraFileName: String? = nil
     var earlierFiles: [EarlierFile] = []
 
-    /// 加载前要求的最小剩余可用内存（MiB）：真机 Jetsam 日志实测峰值比稳态高约 20–25 MiB，
-    /// 必须预留至少 25 MiB 瞬时余量（Qwen2.5 ≥ 95 MiB、Qwen3 ≥ 118 MiB），避免刚呼出键盘加载模型瞬间触碰内存红线被系统切回自带输入法
-    var minimumAvailableMiB: Int { max(95, residentMiB + 25) }
+    /// 键盘用某个文件（这一版或旧版）打字时的总内存
+    func residentMiB(forFile fileName: String) -> Int {
+        earlierFiles.first { $0.fileName == fileName }?.residentMiB ?? residentMiB
+    }
+
+    /// 用某个文件（这一版或旧版）整理一段语音要用的内存
+    func voicePolishMiB(forFile fileName: String) -> Int {
+        earlierFiles.first { $0.fileName == fileName }?.voicePolishMiB ?? voicePolishMiB
+    }
 
     /// 这一版下载好后放在这里
     var installURL: URL? { AppGroup.modelsDirectory?.appendingPathComponent(fileName) }
@@ -89,28 +99,35 @@ enum ModelCatalog {
     /// 第一次见到的 389 条中文用例 373 对 Qwen3 的 377，习惯词测试 58 对 54（共 63），
     /// 教会的词换个上文仍在首位 29/37 对 25/34、反过来 33/37 对 30/34（只算经过改选的组，Mac 上测），
     /// 会话模拟只差 1–2 条。
-    /// 差别在内存：键盘总内存 67 MB 对 93 MB（上限 177 MB，11-12 重测）。多出的 26 MB 基本就是 KV 缓存
+    /// 差别在内存：键盘打字时的总内存 47 MB 对 78 MB（上限 177 MB）。多出的主要是 KV 缓存
     /// （上下文 256 个 token，每个 token 12 KiB 对 112 KiB），Qwen2.5 留给键盘的余量更大。
     ///
     /// Qwen2.5 的文件是用官方权重自己量化的（做法见 scripts/package-local-model.sh）。官方的 q4_k_m 因为层宽 896
     /// 不是 256 的倍数，一半以上的权重存成了手机上算得慢的 Q5_0。换成 Q8_0、Q4_0、Q4_K 混用后，文件小 117 MB，
     /// 打完最后一键等 AI 的时间中位从 258 ms 降到 153 ms，选词用的电少三分之一（iPhone 16 Pro Max，iOS 27.3，2026-12-23），
-    /// 准确率不变（3,668 句没见过的 76.1% 对 76.0%）
+    /// 准确率不变（3,668 句没见过的 76.1% 对 76.0%）。
+    ///
+    /// 2026.12.26 裁小了词表（15.2 万词 → 10.6 万词，留哪些见 scripts/finish-local-model.py）：文件再小 46 MB，
+    /// 键盘少占约 8 MB，每打一次分少算约 5%；选词和语音整理的结果不变
     static let all: [LocalModel] = [
         LocalModel(
-            id: "qwen2.5-0.5b-2026.12.23",
+            id: "qwen2.5-0.5b-2026.12.26",
             title: "通义千问 2.5 · 0.5B",
-            fileName: "qwen2.5-0.5b-instruct-ime-2026.12.23.gguf",
-            downloadURL: URL(string: "https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/releases/download/model-qwen2.5-0.5b-2026.12.23/qwen2.5-0.5b-instruct-ime-2026.12.23.gguf")!,
-            bytes: 374_176_224,
-            residentMiB: 67,
+            fileName: "qwen2.5-0.5b-instruct-ime-2026.12.26.gguf",
+            downloadURL: URL(string: "https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/releases/download/model-qwen2.5-0.5b-2026.12.26/qwen2.5-0.5b-instruct-ime-2026.12.26.gguf")!,
+            bytes: 328_681_472,
+            residentMiB: 47,
             note: "推荐。键盘内存占用最小",
-            sha256: "310d270b952cb7a72fb1015d0185757a45a9b879410df6216668a0eeeb399c2e",
-            voicePolishMiB: 36,
+            sha256: "c5cad4eb3b82ea1f6b44b1559f3f4d40143c653633e06a5319b64ae943db94c3",
+            voicePolishMiB: 28,
             voicePolishLoraFileName: "qwen2.5-0.5b-voice-polish-lora.gguf",
-            // 1.4.0 及以前从 Hugging Face 下载的官方文件
             earlierFiles: [
-                .init(id: "qwen2.5-0.5b-q4km", fileName: "qwen2.5-0.5b-instruct-q4_k_m.gguf", bytes: 491_400_032),
+                // 1.5.0 下载的，词表没有裁过
+                .init(id: "qwen2.5-0.5b-2026.12.23", fileName: "qwen2.5-0.5b-instruct-ime-2026.12.23.gguf", bytes: 374_176_224,
+                      residentMiB: 55, voicePolishMiB: 32),
+                // 1.4.0 及以前从 Hugging Face 下载的官方文件
+                .init(id: "qwen2.5-0.5b-q4km", fileName: "qwen2.5-0.5b-instruct-q4_k_m.gguf", bytes: 491_400_032,
+                      residentMiB: 55, voicePolishMiB: 32),
             ]
         ),
         LocalModel(
@@ -119,10 +136,10 @@ enum ModelCatalog {
             fileName: "Qwen3-0.6B-Q4_K_M.gguf",
             downloadURL: URL(string: "https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/resolve/main/Qwen3-0.6B-Q4_K_M.gguf")!,
             bytes: 396_705_472,
-            residentMiB: 93,
-            note: "部分口语新句略强；语音整理无专用优化，键盘内存多约 25 MB",
+            residentMiB: 78,
+            note: "部分口语新句略强；语音整理无专用优化，键盘内存多约 30 MB",
             sha256: "ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a",
-            voicePolishMiB: 76
+            voicePolishMiB: 72
         ),
     ]
 

@@ -378,7 +378,7 @@ final class KeyboardSmokeTests: XCTestCase {
         app.terminate()
         app.launchEnvironment["HOST_TEST_TEXT"] = "我对天发誓这是我的"
         app.launchEnvironment["HOST_TEST_MODEL"] = modelPath
-        app.launchEnvironment["HOST_TEST_MODEL_ID"] = environment["HOST_TEST_MODEL_ID"] ?? "qwen2.5-0.5b-2026.12.23"
+        app.launchEnvironment["HOST_TEST_MODEL_ID"] = environment["HOST_TEST_MODEL_ID"] ?? "qwen2.5-0.5b-2026.12.26"
         app.launch()
         XCTAssertTrue(field.waitForExistence(timeout: 5))
         field.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
@@ -609,7 +609,7 @@ final class KeyboardSmokeTests: XCTestCase {
         app.terminate()
         forgetDismissedUpdates()
         app.launchEnvironment["HOST_TEST_MODEL"] = modelPath
-        app.launchEnvironment["HOST_TEST_MODEL_ID"] = "qwen2.5-0.5b-2026.12.23"
+        app.launchEnvironment["HOST_TEST_MODEL_ID"] = "qwen2.5-0.5b-2026.12.26"
         app.launch()
         focusAndWaitForKeyboard()
         let notice = app.buttons["keyboardNotice"].firstMatch

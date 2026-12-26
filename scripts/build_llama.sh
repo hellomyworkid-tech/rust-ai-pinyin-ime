@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # 构建固定版本的 llama.cpp 静态库（仅 CPU 后端），供 crates/ime-llm 的 `llama` 特性链接。
+# 源码准备好以后会套上 scripts/llama-packed-vocab.patch（词表少占约 25 MB 内存，切词结果不变，说明见补丁开头）。
 #
 # 用法:
 #   scripts/build_llama.sh [macos] [ios] [ios-sim] [xcframework]     # 不带参数 = 全部
@@ -26,7 +27,7 @@
 #                                       <提交号>              LLAMA_CPP_ALLOW_UNPINNED=1 时用的其它提交（工作区干净）
 #                                       <提交号>-dirty        LLAMA_CPP_ALLOW_UNPINNED=1 时用的、带未提交改动的工作区
 #                                       unverified            LLAMA_CPP_SRC 不是 git 仓库，无法核对
-#                                     内容不是固定提交号时，下次运行会重新准备源码（重新复制或克隆）
+#                                     后面接「+补丁的指纹」。不是固定提交号，或补丁改过，下次运行会重新准备源码（重新复制或克隆）
 #
 # 构建配置（与 iPhone 键盘扩展内存实测结论一致）:
 #   - 仅 CPU：GGML_METAL=OFF（加载 Metal 后端本身就多占约 90 MiB）、GGML_BLAS=OFF、GGML_ACCELERATE=OFF、GGML_OPENMP=OFF
@@ -38,6 +39,8 @@ PIN_COMMIT="0d9eacadf2e19ff5d49df29800afc88a8e844123"
 PIN_REPO="https://github.com/ggml-org/llama.cpp.git"
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PATCH_FILE="$REPO_ROOT/scripts/llama-packed-vocab.patch"
+PATCH_ID="$(shasum -a 256 "$PATCH_FILE" | cut -c1-12)"
 OUT="${IME_LLAMA_OUT:-$REPO_ROOT/third_party/llama}"
 SRC="$OUT/src"
 IOS_MIN="${IME_LLAMA_IOS_MIN:-16.4}"
@@ -72,11 +75,25 @@ reset_source_dir() {
     mkdir -p "$SRC"
 }
 
+# 套上补丁，再记下来历。先删记录：套到一半失败时，不能把改了一半的源码当成好的
+patch_source() {
+    rm -f "$OUT/PINNED_COMMIT"
+    patch -p1 -s -f -d "$SRC" < "$PATCH_FILE" \
+        || { echo "补丁套不上，换了 llama.cpp 的提交就要先更新它: $PATCH_FILE" >&2; exit 1; }
+    echo "$1+$PATCH_ID" > "$OUT/PINNED_COMMIT"
+}
+
 prepare_source() {
-    if [[ -f "$OUT/PINNED_COMMIT" && -f "$SRC/CMakeLists.txt" ]] \
-        && [[ "$(cat "$OUT/PINNED_COMMIT")" == "$PIN_COMMIT" ]]; then
-        echo "==> 源码已就绪: $SRC ($PIN_COMMIT)"
-        return
+    if [[ -f "$OUT/PINNED_COMMIT" && -f "$SRC/CMakeLists.txt" ]]; then
+        case "$(cat "$OUT/PINNED_COMMIT")" in
+            "$PIN_COMMIT+$PATCH_ID")
+                echo "==> 源码已就绪: $SRC ($PIN_COMMIT)"
+                return ;;
+            "$PIN_COMMIT")  # 以前准备好的原版源码
+                echo "==> 源码已就绪，套上补丁: $SRC ($PIN_COMMIT)"
+                patch_source "$PIN_COMMIT"
+                return ;;
+        esac
     fi
     # 写进 PINNED_COMMIT 的内容：只有核对过的源码才记提交号
     local recorded="$PIN_COMMIT"
@@ -127,7 +144,7 @@ prepare_source() {
         git -C "$SRC" fetch -q --depth 1 origin "$PIN_COMMIT"
         git -C "$SRC" checkout -q FETCH_HEAD
     fi
-    echo "$recorded" > "$OUT/PINNED_COMMIT"
+    patch_source "$recorded"
 }
 
 # ---------------------------------------------------------------- 头文件

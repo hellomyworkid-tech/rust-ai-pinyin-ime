@@ -58,6 +58,63 @@ final class VoiceInputPanelViewTests: XCTestCase {
         XCTAssertFalse(panel.hasTranscriptFadeMask)
     }
 
+    /// 说得再久，画的也只是露出来的那几行，而且和整段画出来再滚过去一模一样
+    func testLongTranscriptDrawsOnlyWhatIsVisible() throws {
+        let panel = VoiceInputPanelView(frame: CGRect(x: 0, y: 0, width: 393, height: 216))
+        let text = (1...60).map { "第\($0)句，今天下午三点在三楼会议室开评审会。" }.joined()
+        panel.apply(.init(phase: .listening, transcript: text, landscape: false))
+        panel.layoutIfNeeded()
+
+        let label = try XCTUnwrap(Self.find(UILabel.self, in: panel) { $0.attributedText?.string == text })
+        let scroll = try XCTUnwrap(Self.find(UIScrollView.self, in: panel) { $0.contentSize.height > 1000 })
+        XCTAssertEqual(label.bounds.size, scroll.bounds.size, "画的那张图和露出来的地方一样大，不随字数变")
+
+        let whole = UILabel(frame: CGRect(x: 6, y: 2, width: scroll.bounds.width - 12, height: scroll.contentSize.height - 4))
+        whole.numberOfLines = 0
+        whole.attributedText = label.attributedText
+        let page = UIView(frame: CGRect(origin: .zero, size: scroll.contentSize))
+        page.addSubview(whole)
+        for offset in [scroll.contentOffset.y, 0, 400] {
+            scroll.contentOffset.y = offset
+            let shown = Self.pixels(of: label, from: 0, size: label.bounds.size)
+            XCTAssertGreaterThan(Set(shown).count, 8, "偏移 \(offset) 没有画出字")
+            XCTAssertEqual(shown, Self.pixels(of: page, from: offset, size: label.bounds.size), "偏移 \(offset)")
+        }
+    }
+
+    private static func find<View: UIView>(_ type: View.Type, in root: UIView, where matches: (View) -> Bool) -> View? {
+        if let view = root as? View, matches(view) { return view }
+        for child in root.subviews {
+            if let found = find(type, in: child, where: matches) { return found }
+        }
+        return nil
+    }
+
+    private static func pixels(of view: UIView, from top: CGFloat, size: CGSize) -> [UInt8] {
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 3
+        let image = UIGraphicsImageRenderer(size: size, format: format).image { context in
+            context.cgContext.translateBy(x: 0, y: -top)
+            view.layer.render(in: context.cgContext)
+        }
+        return image.cgImage?.dataProvider?.data.map { [UInt8]($0 as Data) } ?? []
+    }
+
+    /// 暂停、正在识别时下面多一行说明，文字区变矮：刚说的最后一行仍要看得见
+    func testLastLineStaysVisibleWhenTheHintAppears() {
+        let panel = VoiceInputPanelView(frame: CGRect(x: 0, y: 0, width: 390, height: 266))
+        let text = String(repeating: "今天下午三点在三楼会议室开评审会。", count: 40)
+        panel.apply(.init(phase: .listening, transcript: text))
+        panel.layoutIfNeeded()
+        let whileListening = panel.transcriptMaxOffsetY
+        for phase in [VoiceInputController.Phase.paused, .finalizing] {
+            panel.apply(.init(phase: phase, transcript: text))
+            panel.layoutIfNeeded()
+            XCTAssertGreaterThan(panel.transcriptMaxOffsetY, whileListening, "\(phase)：文字区应当变矮")
+            XCTAssertEqual(panel.transcriptContentOffsetY, panel.transcriptMaxOffsetY, accuracy: 1, "\(phase)")
+        }
+    }
+
     func testLandscapeLayoutSupportsLongStreamingTranscript() {
         let panel = VoiceInputPanelView(frame: CGRect(x: 0, y: 0, width: 852, height: 160))
         panel.horizontalInset = 44

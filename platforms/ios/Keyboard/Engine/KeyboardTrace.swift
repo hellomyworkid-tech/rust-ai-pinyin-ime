@@ -90,7 +90,7 @@ enum KeyboardTrace {
         Int(((now - start) * 1000).rounded())
     }
 
-    /// 异步写入本机匿名诊断快照（仅含词库/AI 路由与纯数字耗时统计，不含任何输入内容）
+    /// 异步写入本机匿名诊断快照（只有词库、AI 路由和纯数字的耗时、命中率、内存统计，不含任何输入内容）
     static func saveDiagnostics(_ snapshot: DiagnosticsSnapshot) {
         fileQueue.async {
             DiagnosticsSnapshot.save(snapshot)
@@ -188,7 +188,9 @@ enum KeyboardTrace {
             return parts.isEmpty ? nil : parts.joined(separator: " ")
         }
 
-        func makeSnapshot(lexiconKind: String, aiRoute: String, at date: Date = Date()) -> DiagnosticsSnapshot {
+        func makeSnapshot(
+            lexiconKind: String, aiRoute: String, memory: (used: Double, available: Double?)? = nil, at date: Date = Date()
+        ) -> DiagnosticsSnapshot {
             let d = Self.percentiles(decodeSamplesMs)
             let a = Self.percentiles(aiWaitSamplesMs)
             return DiagnosticsSnapshot(
@@ -206,7 +208,9 @@ enum KeyboardTrace {
                 spaceAIPending: spaceAIPending,
                 spaceAIHeld: spaceAIHeld,
                 spaceAINotApplied: spaceAINotApplied,
-                spaceAINotRequested: spaceAINotRequested
+                spaceAINotRequested: spaceAINotRequested,
+                memoryUsedMB: memory.map { Int($0.used.rounded()) },
+                memoryAvailableMB: memory?.available.map { Int($0.rounded()) }
             )
         }
 
@@ -233,15 +237,20 @@ enum KeyboardTrace {
         }
     }
 
-    static var memorySummary: String {
+    /// 键盘进程用了多少内存、离系统的上限还有多少（MB）。模拟器没有上限，后一项是 nil
+    static var memory: (used: Double, available: Double?) {
         let megabyte = 1024.0 * 1024.0
-        let footprint = Double(RustEngine.memoryFootprint) / megabyte
+        let used = Double(RustEngine.memoryFootprint) / megabyte
         #if targetEnvironment(simulator)
-        return String(format: "fp=%.1f", footprint)
+        return (used, nil)
         #else
-        let available = Double(max(0, os_proc_available_memory())) / megabyte
-        return String(format: "fp=%.1f avail=%.1f", footprint, available)
+        return (used, Double(max(0, os_proc_available_memory())) / megabyte)
         #endif
+    }
+
+    static var memorySummary: String {
+        let memory = memory
+        return String(format: "fp=%.1f", memory.used) + (memory.available.map { String(format: " avail=%.1f", $0) } ?? "")
     }
 
     // MARK: - 滚动日志文件（上限 maxBytes，超出时轮转为 .prev.log）
