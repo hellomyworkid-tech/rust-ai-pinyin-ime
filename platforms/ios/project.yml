@@ -1,5 +1,5 @@
 # iOS 工程由 XcodeGen 生成：cd platforms/ios && xcodegen generate
-# Bundle ID、App Group、团队 ID 只在这里定义，改名时改这一处（以及 Shared/AppGroup.swift 里的 group 标识）。
+# Bundle ID、App Group、团队 ID 只在这里定义，改名时改这一处（自定义组可在两端 Info.plist 设置 APP_GROUP_ID）。
 name: AIPinyin
 options:
   bundleIdPrefix: com.zengji
@@ -46,7 +46,7 @@ targets:
     entitlements:
       path: Generated/App.entitlements
       properties:
-        com.apple.security.application-groups: [group.com.zengji.aipinyin]
+        com.apple.security.application-groups: &app_groups [group.com.zengji.aipinyin]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zengji.aipinyin
@@ -214,7 +214,7 @@ targets:
     entitlements:
       path: Generated/Keyboard.entitlements
       properties:
-        com.apple.security.application-groups: [group.com.zengji.aipinyin]
+        com.apple.security.application-groups: *app_groups
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zengji.aipinyin.keyboard

@@ -5,12 +5,36 @@ import Foundation
 /// 真机实测（iOS 27.2）：键盘在未开启「允许完全访问」时对 App Group **只读**——能读、能 mmap，不能写。
 /// 所以这里的文件一律由 App 写、键盘读；键盘自己要写的东西（用户词频等）放在键盘自己的容器里。
 enum AppGroup {
-    static let identifier = "group.com.zengji.aipinyin"
+    private static func resolveContainer() -> (url: URL, shared: Bool) {
+        let bundle = Bundle.main
+        let fm = FileManager.default
+        var candidates: [String] = []
+        if let value = bundle.object(forInfoDictionaryKey: "APP_GROUP_ID") as? String {
+            let id = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !id.isEmpty { candidates.append(id) }
+        }
+        if var id = bundle.bundleIdentifier {
+            if (bundle.bundleURL.pathExtension.lowercased() == "appex" || id.lowercased().hasSuffix(".keyboard")),
+               let dot = id.lastIndex(of: ".") {
+                id = String(id[..<dot])
+            }
+            if !id.isEmpty { candidates.append("group." + id) }
+        }
+        candidates.append("group.com.zengji.aipinyin")
+        var seen = Set<String>()
+        for id in candidates where seen.insert(id).inserted {
+            if let url = fm.containerURL(forSecurityApplicationGroupIdentifier: id) {
+                return (url, true)
+            }
+        }
+        // 无 App Group 权限时，App 与键盘分别保存，不跨沙盒同步。
+        return (fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!, false)
+    }
 
-    static let root: URL? = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: identifier)
-
-    /// App 写、键盘读的数据目录（设置、下载的模型）
-    static let sharedDirectory: URL? = root?.appendingPathComponent("Library/Application Support/AIPinyin", isDirectory: true)
+    private static let container = resolveContainer()
+    static let root = container.url
+    static let sharedDirectory: URL? = root.appendingPathComponent(
+        container.shared ? "Library/Application Support/AIPinyin" : "AIPinyin", isDirectory: true)
 
     static var settingsURL: URL? { sharedDirectory?.appendingPathComponent("settings.json") }
     /// 键盘退场时写入的匿名纯数字性能诊断快照（仅在已开启「允许完全访问」时写入，App 侧只读展示）
