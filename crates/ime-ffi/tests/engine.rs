@@ -525,6 +525,85 @@ fn configure_applies_fuzzy_and_scene_and_rejects_bad_json() {
     assert!(has(&engine, "是"));
 }
 
+/// 双拼时视图里的拼音、音节、光标和候选长度都按换成的全拼算，和敲全拼时一样
+#[test]
+fn shuangpin_views_look_like_full_pinyin() {
+    let full = engine();
+    let double = engine();
+    double.configure(r#"{"pinyin_scheme":"xiaohe"}"#).unwrap();
+    let expected = type_letters(&full, "womenxiawujian");
+    let shown = type_letters(&double, "womfxxwujm");
+    assert_eq!(top_text(&shown), "我们下午见");
+    for field in ["preedit_text", "cursor_byte_pos", "composed_full_sentence"] {
+        assert_eq!(shown["view"][field], expected["view"][field], "{field}");
+    }
+    let codes = |v: &Value| -> Vec<(Value, Value, Value)> {
+        let spans = v["view"]["syllable_spans"].as_array().unwrap();
+        spans.iter().map(|s| (s["start"].clone(), s["end"].clone(), s["code_key"].clone())).collect()
+    };
+    assert_eq!(codes(&shown), codes(&expected));
+    // 前缀候选的长度也是全拼的字母数；分页接着要的候选和视图里的一样
+    let list = json(&double.candidates(0, 200));
+    let prefix = list["candidates"].as_array().unwrap().iter().find(|c| c["text"] == "我们").unwrap();
+    assert_eq!(prefix["consumed_len"], "women".len());
+    assert_eq!(list["candidates"][0], shown["view"]["visible_candidates"][0]);
+
+    // 退格一次退一个键，再敲完
+    assert_eq!(json(&double.key(IME_KEY_BACKSPACE, 0))["view"]["preedit_text"], "wo'men'xia'wu'j");
+    assert_eq!(json(&double.key(IME_KEY_CHAR, 'm' as u32))["view"], shown["view"]);
+    assert_eq!(json(&double.key(IME_KEY_SPACE, 0))["text"], "我们下午见");
+
+    // 换回全拼（空的和不认识的方案都是全拼），放弃没上屏的输入
+    for scheme in ["", "no-such-scheme"] {
+        double.configure(r#"{"pinyin_scheme":"xiaohe"}"#).unwrap();
+        type_letters(&double, "ni");
+        double.configure(&format!(r#"{{"pinyin_scheme":"{scheme}"}}"#)).unwrap();
+        assert!(!double.is_composing());
+        assert_eq!(top_text(&type_letters(&double, "women")), "我们");
+    }
+    // 别的设置不动方案，也不打断输入
+    double.configure(r#"{"pinyin_scheme":"xiaohe"}"#).unwrap();
+    type_letters(&double, "womf");
+    double.configure(r#"{"emoji_candidates":false,"pinyin_scheme":"xiaohe"}"#).unwrap();
+    assert_eq!(json(&double.view())["preedit_text"], "wo'men");
+}
+
+/// 长度上限管的是解码要处理的字母数，双拼也按换成的全拼算
+#[test]
+fn shuangpin_length_is_capped_by_letters() {
+    let engine = engine();
+    engine.configure(r#"{"pinyin_scheme":"xiaohe"}"#).unwrap();
+    // 双 ul：两个键，六个字母
+    let full = type_letters(&engine, &"ul".repeat(MAX_COMPOSITION_BYTES));
+    let letters = full["view"]["preedit_text"].as_str().unwrap().replace('\'', "");
+    assert!((MAX_COMPOSITION_BYTES..MAX_COMPOSITION_BYTES + 6).contains(&letters.len()), "{}", letters.len());
+    assert_eq!(json(&engine.key(IME_KEY_CHAR, 'n' as u32))["view"], full["view"]);
+}
+
+/// 设置里列方案、键帽上标韵母用的表
+#[test]
+fn shuangpin_schemes_list_what_each_key_types() {
+    let text = unsafe {
+        let raw = ime_shuangpin_schemes();
+        let text = CStr::from_ptr(raw).to_str().unwrap().to_string();
+        ime_string_free(raw);
+        text
+    };
+    let schemes = json(&text);
+    let xiaohe = &schemes[0];
+    assert_eq!((&xiaohe["id"], &xiaohe["name"]), (&Value::from("xiaohe"), &Value::from("小鹤双拼")));
+    assert_eq!(xiaohe["keys"].as_object().unwrap().len(), 26);
+    assert_eq!(xiaohe["keys"]["v"], serde_json::json!({"initial": "zh", "finals": ["ui", "ü"]}));
+    assert_eq!(xiaohe["keys"]["l"], serde_json::json!({"initial": null, "finals": ["iang", "uang"]}));
+    // 每个方案都能用它的 id 打开
+    let engine = engine();
+    for scheme in schemes.as_array().unwrap() {
+        engine.configure(&serde_json::json!({ "pinyin_scheme": scheme["id"] }).to_string()).unwrap();
+        type_letters(&engine, "v");
+        assert_eq!(json(&engine.view())["preedit_text"], "zh", "{}", scheme["id"]);
+    }
+}
+
 #[test]
 fn context_changes_the_ranking() {
     let engine = engine();

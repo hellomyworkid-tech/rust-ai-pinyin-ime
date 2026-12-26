@@ -175,6 +175,8 @@ struct MacSettings: Codable, Equatable {
             "com.runningwithcrayons.Alfred",
         ]
 
+        /// 双拼方案：引擎里方案的 id（`MacRustEngine.shuangpinSchemes`），空串是全拼
+        var pinyinScheme: String = ""
         var shiftTogglesEnglish: Bool = true
         var smartPunctuation: Bool = true
         var commaPeriodPaging: Bool = false
@@ -189,6 +191,7 @@ struct MacSettings: Codable, Equatable {
         init(from decoder: Decoder) throws {
             let c = try decoder.container(keyedBy: CodingKeys.self)
             let d = InputBehavior()
+            pinyinScheme = c.safeValue(.pinyinScheme) ?? d.pinyinScheme
             shiftTogglesEnglish = c.safeValue(.shiftTogglesEnglish) ?? d.shiftTogglesEnglish
             smartPunctuation = c.safeValue(.smartPunctuation) ?? d.smartPunctuation
             commaPeriodPaging = c.safeValue(.commaPeriodPaging) ?? d.commaPeriodPaging

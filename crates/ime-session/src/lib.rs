@@ -12,6 +12,8 @@ use ime_ai::inprocess::ignoring_person;
 use ime_ai::{DualModeAiOrchestrator, OpenAiCompatibleConfig, UserMemory};
 
 pub mod emoji;
+mod shuangpin;
+use ime_core::shuangpin::{Reading, ShuangpinScheme, TypedPinyin};
 use ime_core::user_dict::{SentenceChoice, UserWordRecord};
 use ime_core::{AppScene, Candidate, FuzzyPinyinConfig, ImeCoreEngine, SegmentSpan, T9SyllableOption};
 use serde::{Deserialize, Serialize};
@@ -156,7 +158,7 @@ pub struct CandidateWindowViewModel {
     pub syllable_spans: Vec<SegmentSpan>,
     /// 首选整句的分词块列表
     pub top_segments: Vec<SegmentSpan>,
-    /// 当前拼音编辑光标在 `input_buffer` 中的精确字节偏移 (`0..=input_buffer.len()`)
+    /// 当前拼音编辑光标在拼音里的精确字节偏移。拼音是 `input_buffer`，双拼时是换成的全拼（下面和上面的区间也是）
     pub cursor_byte_pos: usize,
     /// 当前光标所在的活跃音节下标（`Some(idx)` 时预编辑栏高亮该音节，且候选列表展示该音节对应的选词）
     pub active_syllable_index: Option<usize>,
@@ -191,6 +193,12 @@ pub struct CompositionSnapshot {
     /// 拍快照时所处的输入模式（`Some(true)` = 九宫格 T9，`Some(false)` = 26 键全拼，`None` = 旧版快照按内容推断）
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub t9_mode: Option<bool>,
+    /// 拍快照时的双拼方案（`None` = 全拼）。上面的位置都是按键位置，换了方案不能恢复
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shuangpin: Option<String>,
+    /// 见 `KeySession::key_breaks`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub key_breaks: Vec<usize>,
 }
 
 /// TSF 按键处理后的动作响应（对应 `ITfKeyEventSink` 的 `*pfEaten` 与 `ITfComposition` 提交）
@@ -392,6 +400,12 @@ pub struct KeySession {
     pending_t9_touch_hint: Option<(u8, f32)>,
     /// 九宫格音节筛选栏当前展示的可选音节列表
     pub last_t9_syllables: Vec<T9SyllableOption>,
+    /// 全键盘的双拼方案，`None` 是全拼。见 [`Self::set_pinyin_scheme`]
+    shuangpin: Option<&'static ShuangpinScheme>,
+    /// 双拼：在句子中间改过按键以后，这些按键位置一定是音节的开头
+    key_breaks: Vec<usize>,
+    /// 双拼：`input_buffer` 换成的全拼，每次重算时更新；全拼和九宫格是 `None`
+    reading: Option<Reading>,
 }
 
 impl KeySession {
@@ -433,6 +447,9 @@ impl KeySession {
             t9_touch_hints: HashMap::new(),
             pending_t9_touch_hint: None,
             last_t9_syllables: Vec::new(),
+            shuangpin: None,
+            key_breaks: Vec::new(),
+            reading: None,
         }
     }
 
@@ -492,10 +509,12 @@ impl KeySession {
             // 快照会落盘，不带输入框里光标前的文字（隐私）；恢复时由宿主先按当前输入框设置上文
             host_context: None,
             t9_mode: Some(self.t9_mode),
+            shuangpin: self.shuangpin_scheme().map(|scheme| scheme.id.to_string()),
+            key_breaks: self.key_breaks.clone(),
         })
     }
 
-    /// 从快照恢复未上屏的组合并重算候选；快照为空、非法或与当前布局（全键盘/九宫格）不匹配时返回 `None`
+    /// 从快照恢复未上屏的组合并重算候选；快照为空、非法或与当前布局（全键盘/九宫格）、拼音方案不匹配时返回 `None`
     pub fn restore_composition_snapshot(
         &mut self,
         snapshot: CompositionSnapshot,
@@ -538,7 +557,7 @@ impl KeySession {
                 }
             }
         };
-        if snapshot_is_t9 != self.t9_mode {
+        if snapshot_is_t9 != self.t9_mode || snapshot.shuangpin.as_deref() != self.shuangpin_scheme().map(|s| s.id) {
             return None;
         }
         self.reset_input_state();
@@ -574,6 +593,7 @@ impl KeySession {
             }
         }
         self.sentence_before_pins = snapshot.sentence_before_pins;
+        self.key_breaks = snapshot.key_breaks;
         if let Some(ctx) = snapshot.host_context {
             self.set_context_before_cursor(&ctx);
         }
@@ -899,7 +919,7 @@ impl KeySession {
             && self.active_syllable_index().is_some()
     }
 
-    /// 触屏模式下当前点选音节占用的字节数；未点选音节时返回 0。
+    /// 触屏模式下当前点选音节占用的字节数（双拼是换成的全拼的字母数）；未点选音节时返回 0。
     /// 用于判断继续输入字母改写该音节后是否超过总长度上限。
     pub fn tapped_syllable_byte_len(&self) -> usize {
         if !self.on_tapped_syllable() {
@@ -907,12 +927,7 @@ impl KeySession {
         }
         self.active_syllable_index()
             .and_then(|i| self.last_syllable_spans.get(i))
-            .map(|s| {
-                let start = s.start.min(self.input_buffer.len());
-                let end = s.end.min(self.input_buffer.len());
-                end.saturating_sub(start)
-            })
-            .unwrap_or(0)
+            .map_or(0, |s| self.pinyin_of_keys(s.start.min(s.end), s.end).len())
     }
 
     /// 光标左侧最近的音节起点（用于 ← 键按整音节跳跃）
@@ -1029,6 +1044,7 @@ impl KeySession {
 
     /// 当在位置 `pos` 插入 `delta` 字节时，平移 `pos` 之后的已锁定分词块，并清除被插入点切开的锁定块
     fn shift_pins_on_insert(&mut self, pos: usize, delta: usize) {
+        self.shift_breaks_on_insert(pos, delta);
         // 拼音改了：锁定之前记下的整句对应的是改之前的拼音，不能再拿来比较
         self.sentence_before_pins.clear();
         let mut next = HashMap::new();
@@ -1073,6 +1089,7 @@ impl KeySession {
 
     /// 当删除位置 `del_idx` 处的 1 个字节时，平移其后的已锁定分词块，并解除包含被删字母的锁定块
     fn shift_pins_on_delete(&mut self, del_idx: usize) {
+        self.shift_breaks_on_delete(del_idx);
         // 同 `shift_pins_on_insert`：拼音改了，锁定之前记下的整句作废
         self.sentence_before_pins.clear();
         let mut next = HashMap::new();
@@ -1135,6 +1152,8 @@ impl KeySession {
         self.pending_t9_touch_hint = None;
         self.last_t9_syllables.clear();
         self.sentence_before_pins.clear();
+        self.key_breaks.clear();
+        self.reading = None;
         self.last_full_sentence.clear();
         self.last_full_segments.clear();
         self.last_syllable_spans.clear();
@@ -1815,11 +1834,10 @@ impl KeySession {
         self.learning_code_for_span(start, end, preedit_hint)
     }
 
-    /// 供个人词库学习使用的纯净小写拼音串：九宫格模式下从解码后的音节表或候选 `preedit` 提取真实拼音（不把数字串写进词库）
+    /// 供个人词库学习使用的纯净小写拼音串：双拼是换成的全拼；九宫格模式下从解码后的音节表或候选 `preedit` 提取真实拼音（不把数字串写进词库）
     fn learning_code_for_span(&self, start: usize, end: usize, preedit_hint: Option<&str>) -> String {
         if !self.is_t9_composing() {
-            let n = self.input_buffer.len();
-            return self.input_buffer[start.min(n)..end.min(n)].to_string();
+            return self.pinyin_of_keys(start, end).to_string();
         }
         if let Some(hint) = preedit_hint {
             let clean: String = hint
@@ -1846,8 +1864,13 @@ impl KeySession {
 
     /// 用户改过的整句不在候选里（当时是一段段拼出来的）：照当时的分段把每一段都锁定，再解码一次拼回来。
     /// 九宫格下用户锁定了音节时不拼，免得越过锁定的读音
-    fn rebuild_corrected_sentence(&self, choice: &SentenceChoice, context: &str) -> Option<Candidate> {
-        if !self.t9_locked_syllables.is_empty() {
+    fn rebuild_corrected_sentence(
+        &self,
+        choice: &SentenceChoice,
+        typed: TypedPinyin<'_>,
+        context: &str,
+    ) -> Option<Candidate> {
+        if !self.t9_locked_syllables.is_empty() || !typed.fits_sentence(choice) {
             return None;
         }
         let pins = choice.pins()?;
@@ -1862,14 +1885,18 @@ impl KeySession {
                 &self.t9_touch_hints,
             )
         } else {
-            self.core.decode_with_pins(&self.input_buffer, self.active_scene, context, &pins)
+            self.core.decode_with_pins(typed, self.active_scene, context, &pins)
         };
-        let n = self.input_buffer.len();
+        let n = typed.len();
         decoded.candidates.into_iter().find(|c| c.consumed_len == n && c.text == choice.text)
     }
 
     pub fn recompute_candidates(&mut self) {
         self.cursor_pos = self.cursor_pos.min(self.input_buffer.len());
+        let reading = self.read_keys();
+        self.reading = reading.clone();
+        // 双拼：从这里到 AI 排完序，位置都是换成的全拼的字母位置
+        let typed = shuangpin::typed_pinyin(reading.as_ref(), &self.input_buffer);
         let context: &str = self
             .host_context
             .as_deref()
@@ -1887,10 +1914,10 @@ impl KeySession {
             )
         } else {
             self.core.decode_with_pins(
-                &self.input_buffer,
+                typed,
                 self.active_scene,
                 context,
-                &self.pinned_segments,
+                &self.pins_in_letters(reading.as_ref()),
             )
         };
         let user_dict = &self.core.user_dict;
@@ -1907,18 +1934,18 @@ impl KeySession {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| self.input_buffer.clone())
         } else {
-            self.input_buffer.clone()
+            typed.to_string()
         };
         let code = top_pinyin_owned.as_str();
         let mut l1_candidates = l1.candidates;
         // 用户敲这些键时改过的整句
         let mut corrected: Option<&SentenceChoice> = None;
         if self.context_memory_enabled && self.pinned_segments.is_empty() {
-            let n = self.input_buffer.len();
-            corrected = user_dict.sentence_choice(&self.input_buffer);
+            let n = typed.len();
+            corrected = user_dict.sentence_choice(&typed);
             let position_of = |list: &[Candidate], text: &str| list.iter().position(|c| c.consumed_len == n && c.text == text);
             if let Some(choice) = corrected.filter(|choice| position_of(&l1_candidates, &choice.text).is_none()) {
-                l1_candidates.extend(self.rebuild_corrected_sentence(choice, context));
+                l1_candidates.extend(self.rebuild_corrected_sentence(choice, typed, context));
             }
             // 用户曾在同样的上文末尾为这串拼音改选过：直接把那个词放到首位
             let same_context = if is_t9 {
@@ -1996,9 +2023,8 @@ impl KeySession {
                 code
             };
             let recalled = jianpin.get_or_init(|| {
-                let mut v = user_dict.jianpin_matches(code);
-                v.extend(user_dict.prefix_matches(code));
-                v
+                let typed = if is_t9 { code.into() } else { typed };
+                typed.recalled_records(user_dict)
             });
             let word = user_memory(user_dict, eff_code, text, recalled);
             let sentence = match corrected {
@@ -2017,7 +2043,12 @@ impl KeySession {
             l1_candidates,
             &memory,
         );
-        if let Some(first) = l2.candidates.first() {
+        let mut ranked = l2.candidates;
+        if let Some(reading) = &reading {
+            shuangpin::to_key_positions(&mut ranked, reading, 0);
+            self.place_typed_english(reading, &mut ranked);
+        }
+        if let Some(first) = ranked.first() {
             self.last_full_sentence = first.text.clone();
             self.last_full_segments = first.segment_spans.clone();
             self.last_syllable_spans = first.syllable_spans.clone();
@@ -2074,7 +2105,7 @@ impl KeySession {
                             .filter(|(_, (end, _))| *end <= *p_start)
                             .max_by_key(|(_, (end, _))| *end)
                             .map(|(&s, &(e, ref txt))| {
-                                (txt.clone(), self.input_buffer[s..e].to_string())
+                                (txt.clone(), self.pinyin_of_keys(s, e).to_string())
                             })
                             .or_else(|| {
                                 self.last_full_segments
@@ -2097,15 +2128,22 @@ impl KeySession {
                         Some((syl_span.text.as_str(), syl_span.code_key.as_str())),
                     )
                 } else {
-                    self.core.query_segment_alternatives_with_context(
-                        &self.input_buffer,
-                        syl_span.start,
-                        syl_span.end,
+                    let start = self.pinyin_position(syl_span.start);
+                    let end = self.pinyin_position(syl_span.end);
+                    let mut found = self.core.query_segment_alternatives_with_context(
+                        typed,
+                        start,
+                        end,
                         prev_entry.as_ref().map(|(_, pw)| pw.as_str()),
                         earlier_entry
                             .as_ref()
                             .map(|(ew, ec)| (ew.as_str(), Some(ec.as_str()))),
-                    )
+                    );
+                    if let Some(reading) = &reading {
+                        shuangpin::to_key_positions(&mut found, reading, start);
+                        self.push_typed_letters(syl_span.start, syl_span.end, &mut found);
+                    }
+                    found
                 };
                 if !self.pinned_segments.is_empty() {
                     local_cands.retain(|c| {
@@ -2262,7 +2300,7 @@ impl KeySession {
             }
         }
 
-        self.current_candidates = l2.candidates;
+        self.current_candidates = ranked;
         self.last_ai_hint = l2.active_semantic_hint;
         // 表情放在 AI 重排之后：不进打分池；句中逐段选词（有固定的词块）时不插
         if self.emoji_candidates_enabled && self.pinned_segments.is_empty() {
@@ -2341,20 +2379,20 @@ impl KeySession {
             return KeyAction::EatAndUpdateUi(self.build_view_model());
         }
         let full_text = self.last_full_sentence.clone();
-        let full_code = self.learning_code_for_span(0, self.input_buffer.len(), None);
-        let full_syl_code = self.learning_syllable_code_for_span(
-            0,
-            self.input_buffer.len(),
-            None,
-            None,
-        );
+        let typed_english = self.typed_english_code(&full_text, 0, self.input_buffer.len());
+        let full_code = typed_english
+            .clone()
+            .unwrap_or_else(|| self.learning_code_for_span(0, self.input_buffer.len(), None));
+        let full_syl_code = typed_english.unwrap_or_else(|| {
+            self.learning_syllable_code_for_span(0, self.input_buffer.len(), None, None)
+        });
         let has_pins = !self.pinned_segments.is_empty();
         // 主动改选：上屏的整句与第一次锁定之前显示的整句不同。只是逐段接受了显示的结果（选了前缀「我来」再按空格），
         // 与空格上屏没有区别
         let changed_by_user =
             has_pins && strip_whitespace(&full_text) != strip_whitespace(&self.sentence_before_pins);
         self.ai.invalidate_cache_for_pinyin(&full_code);
-        self.ai.invalidate_cache_for_pinyin(&self.input_buffer);
+        self.ai.invalidate_cache_for_pinyin(self.pinyin());
         let full_segments = self.last_full_segments.clone();
         // 仅在用户从句首起主动逐段选字造词（`!had_auto_prefix_lock` 且总长 <= 4 字）或单段短词（<= 4 字）时将整串记入词表；
         // 若用户只是把光标移到句中改字（自动锁定了前面未选的默认前缀）或输入多段长句，则只学习相邻词块的二元搭配（Bigram），
@@ -2376,8 +2414,9 @@ impl KeySession {
             }
         }
         for seg in &full_segments {
-            if seg.start < seg.end && seg.end <= full_code.len() {
-                let seg_code = &full_code[seg.start..seg.end];
+            let (start, end) = (self.pinyin_position(seg.start), self.pinyin_position(seg.end));
+            if start < end && end <= full_code.len() {
+                let seg_code = &full_code[start..end];
                 if seg_code != full_code {
                     self.ai.invalidate_cache_for_pinyin(seg_code);
                 }
@@ -2405,9 +2444,13 @@ impl KeySession {
         self.core.learn_context_choice(&context, code, text);
         let segments = segments
             .iter()
-            .map(|s| (s.start, s.end, s.text.chars().filter(|c| !c.is_whitespace()).count()))
+            .map(|s| {
+                let char_count = s.text.chars().filter(|c| !c.is_whitespace()).count();
+                (self.pinyin_position(s.start), self.pinyin_position(s.end), char_count)
+            })
             .collect();
-        self.core.learn_sentence_choice(&self.input_buffer, text, segments);
+        let keys = self.pinyin().to_string();
+        self.core.learn_sentence_choice(&keys, text, segments);
     }
 
     fn commit_candidate_at_visible_index(&mut self, visible_idx: usize) -> KeyAction {
@@ -2443,7 +2486,7 @@ impl KeySession {
                 .filter(|c| c.is_ascii_alphabetic())
                 .map(|c| c.to_ascii_lowercase())
                 .collect();
-            self.ai.invalidate_cache_for_pinyin(&self.input_buffer);
+            self.ai.invalidate_cache_for_pinyin(self.pinyin());
             if !full_pinyin.is_empty() && chosen.text.chars().count() <= 6 {
                 self.ai.invalidate_cache_for_pinyin(&full_pinyin);
                 self.core
@@ -2525,14 +2568,18 @@ impl KeySession {
                     self.pinned_segments
                         .insert(s_start, (s_end, seg.text.clone()));
                 }
-                let slice_code =
-                    self.learning_code_for_span(span_start, span_end, Some(&chosen.preedit));
-                let slice_syl_code = self.learning_syllable_code_for_span(
-                    span_start,
-                    span_end,
-                    Some(&chosen.preedit),
-                    Some(&chosen.syllable_spans),
-                );
+                let typed_english = self.typed_english_code(&chosen.text, span_start, span_end);
+                let slice_code = typed_english.clone().unwrap_or_else(|| {
+                    self.learning_code_for_span(span_start, span_end, Some(&chosen.preedit))
+                });
+                let slice_syl_code = typed_english.unwrap_or_else(|| {
+                    self.learning_syllable_code_for_span(
+                        span_start,
+                        span_end,
+                        Some(&chosen.preedit),
+                        Some(&chosen.syllable_spans),
+                    )
+                });
                 let prev_word = self
                     .last_full_segments
                     .iter()
@@ -2544,9 +2591,9 @@ impl KeySession {
                             .find(|(_, &(e, _))| e == span_start)
                             .map(|(_, (_, txt))| txt.clone())
                     });
-                let is_single_syllable = ime_core::pinyin::is_valid_or_alias_syllable(&slice_code)
-                    || slice_code.len() <= 1
-                    || chosen.text.chars().count() <= 1;
+                let is_single_syllable = chosen.text.chars().count() <= 1
+                    || self.reading.is_none()
+                        && (ime_core::pinyin::is_valid_or_alias_syllable(&slice_code) || slice_code.len() <= 1);
                 if is_single_syllable {
                     // 句中单字改选：只学习「上一个词 + 这个字」的搭配，不全局提升该字，
                     // 避免一次把 `de` 选成「得」后所有句子里的「的」都变成「得」
@@ -2565,7 +2612,7 @@ impl KeySession {
                     );
                 }
                 self.ai.invalidate_cache_for_pinyin(&slice_code);
-                self.ai.invalidate_cache_for_pinyin(&self.input_buffer);
+                self.ai.invalidate_cache_for_pinyin(self.pinyin());
             }
 
             let first_unpinned = self.first_unpinned_offset();
@@ -2607,13 +2654,18 @@ impl KeySession {
         }
 
         let consumed = chosen.consumed_len.min(n);
-        let consumed_code = self.learning_code_for_span(0, consumed, Some(&chosen.preedit));
-        let consumed_syl_code = self.learning_syllable_code_for_span(
-            0,
-            consumed,
-            Some(&chosen.preedit),
-            Some(&chosen.syllable_spans),
-        );
+        let typed_english = self.typed_english_code(&chosen.text, 0, consumed);
+        let consumed_code = typed_english
+            .clone()
+            .unwrap_or_else(|| self.learning_code_for_span(0, consumed, Some(&chosen.preedit)));
+        let consumed_syl_code = typed_english.unwrap_or_else(|| {
+            self.learning_syllable_code_for_span(
+                0,
+                consumed,
+                Some(&chosen.preedit),
+                Some(&chosen.syllable_spans),
+            )
+        });
         // 按选词来学（只有一段或不超过 6 个字的整句也记下，多段时再学相邻词块的搭配和其中的词；
         // 不然只记 4 个字以内的单段词）：没要首选；或者有锁定词块（回到整句后选整句）
         let learn_as_choice = global_idx > 0 || !self.pinned_segments.is_empty();
@@ -2628,7 +2680,7 @@ impl KeySession {
         }
 
         self.ai.invalidate_cache_for_pinyin(&consumed_code);
-        self.ai.invalidate_cache_for_pinyin(&self.input_buffer);
+        self.ai.invalidate_cache_for_pinyin(self.pinyin());
 
         let chosen_char_cnt = chosen.text.chars().count();
         if !consumed_code.is_empty()
@@ -2707,12 +2759,7 @@ impl KeySession {
             };
         }
         let start = self.current_page * self.page_size;
-        let end = (start + self.page_size).min(self.current_candidates.len());
-        let visible_candidates = if start < end {
-            self.current_candidates[start..end].to_vec()
-        } else {
-            Vec::new()
-        };
+        let visible_candidates = self.shown_candidates(start, start + self.page_size).into_owned();
         let selected_idx = if visible_candidates.is_empty() {
             0
         } else {
@@ -2727,7 +2774,7 @@ impl KeySession {
                 .collect::<Vec<_>>()
                 .join("'")
         } else {
-            self.input_buffer.clone()
+            self.pinyin().to_string()
         };
 
         let mut full_sentence_parts: Vec<(String, bool)> = Vec::new();
@@ -2795,7 +2842,7 @@ impl KeySession {
 
         let edited_byte_range = self.touch_edit_range.and_then(|(s, e)| {
             let n = self.input_buffer.len();
-            let (s, e) = (s.min(n), e.min(n));
+            let (s, e) = (self.shown_position(s.min(n)), self.shown_position(e.min(n)));
             (s < e).then_some((s, e))
         });
 
@@ -2813,9 +2860,9 @@ impl KeySession {
             ghost_text_preview: None,
             composed_full_sentence: self.last_full_sentence.clone(),
             full_sentence_parts,
-            syllable_spans: self.last_syllable_spans.clone(),
-            top_segments: self.last_full_segments.clone(),
-            cursor_byte_pos: self.cursor_pos,
+            syllable_spans: self.shown_spans(&self.last_syllable_spans),
+            top_segments: self.shown_spans(&self.last_full_segments),
+            cursor_byte_pos: self.shown_position(self.cursor_pos),
             active_syllable_index: active_syl,
             edited_byte_range,
             t9_syllables: self.last_t9_syllables.clone(),

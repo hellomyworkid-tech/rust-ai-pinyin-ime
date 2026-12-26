@@ -31,6 +31,27 @@ struct IMESettings: Codable, Equatable {
         case nineKey
     }
 
+    /// 双拼方案。原始值是引擎里方案的名字（`crates/ime-core/src/shuangpin.rs` 的 `SCHEMES`）。
+    /// App 不链接引擎，所以名字在这里再写一份，由 ShuangpinTests 核对两边一致
+    enum ShuangpinScheme: String, Codable, CaseIterable {
+        case xiaohe
+
+        var title: String {
+            switch self {
+            case .xiaohe: return "小鹤双拼"
+            }
+        }
+    }
+
+    /// 怎么打拼音：键盘快捷设置里三选一
+    enum PinyinInputMode: CaseIterable {
+        /// 26 键，全拼
+        case full
+        /// 26 键，双拼（方案是 `shuangpinScheme`）
+        case shuangpin
+        case nineKey
+    }
+
     /// 模糊音开关，字段和默认值都与 Rust 侧 FuzzyPinyinConfig 一一对应
     /// （平翘舌、前后鼻音默认开，n/l、f/h 默认关——和 Windows 版一致，词库回归也是在这组默认值下做的）
     struct Fuzzy: Codable, Equatable {
@@ -82,6 +103,10 @@ struct IMESettings: Codable, Equatable {
     var splitUnfoldedKeyboard = true
     /// 中文拼音键盘布局（默认全键盘，可在键盘快捷设置或 App 设置中切换九宫格）
     var keyboardLayout: KeyboardLayoutMode = .qwerty
+    /// 26 键上用双拼（默认全拼；九宫格不受影响，切回 26 键时还是原来的打法）
+    var shuangpin = false
+    /// 用双拼时的方案
+    var shuangpinScheme: ShuangpinScheme = .xiaohe
     /// iPhone Duo 展开态九宫格时按键区是否靠右（true = 左候选右九宫格；false = 左九宫格右候选）
     var nineKeyRightHanded = true
     /// 在键盘顶部工具栏显示离线语音输入麦克风按钮
@@ -109,11 +134,35 @@ struct IMESettings: Codable, Equatable {
         portraitIdleNextWordBar = c.value(.portraitIdleNextWordBar) ?? d.portraitIdleNextWordBar
         splitUnfoldedKeyboard = c.value(.splitUnfoldedKeyboard) ?? d.splitUnfoldedKeyboard
         keyboardLayout = c.value(.keyboardLayout) ?? d.keyboardLayout
+        shuangpin = c.value(.shuangpin) ?? d.shuangpin
+        shuangpinScheme = c.value(.shuangpinScheme) ?? d.shuangpinScheme
         nineKeyRightHanded = c.value(.nineKeyRightHanded) ?? d.nineKeyRightHanded
         voiceInput = c.value(.voiceInput) ?? d.voiceInput
         voiceASRMode = c.value(.voiceASRMode) ?? d.voiceASRMode
         voicePolish = c.value(.voicePolish) ?? d.voicePolish
         downloadSource = c.value(.downloadSource) ?? d.downloadSource
+    }
+
+    var inputMode: PinyinInputMode {
+        get { keyboardLayout == .nineKey ? .nineKey : shuangpin ? .shuangpin : .full }
+        set {
+            keyboardLayout = newValue == .nineKey ? .nineKey : .qwerty
+            if newValue != .nineKey { shuangpin = newValue == .shuangpin }
+        }
+    }
+
+    /// 26 键上的拼音方案，nil 是全拼
+    var pinyinScheme: ShuangpinScheme? {
+        get { shuangpin ? shuangpinScheme : nil }
+        set {
+            shuangpin = newValue != nil
+            if let newValue { shuangpinScheme = newValue }
+        }
+    }
+
+    /// 现在按哪种双拼方案打字；全拼和九宫格是 nil
+    var activeShuangpinScheme: ShuangpinScheme? {
+        inputMode == .shuangpin ? shuangpinScheme : nil
     }
 
     static func load() -> IMESettings {

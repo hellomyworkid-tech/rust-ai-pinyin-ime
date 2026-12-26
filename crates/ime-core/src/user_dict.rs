@@ -503,17 +503,16 @@ impl UserDict {
                 if norm.len() < k || norm.len() > k * 7 {
                     return true;
                 }
-                let is_xiaohe = norm.len() == k * 2
-                    && norm.as_bytes().chunks_exact(2).all(|p| {
-                        std::str::from_utf8(p)
-                            .ok()
-                            .and_then(|s| crate::pinyin::ShuangpinScheme::Xiaohe.decode_pair(s))
-                            .is_some()
-                    });
-                if !is_xiaohe
-                    && crate::pinyin::split_pinyin_into_k_cuts(&norm, k, false).is_none()
-                    && crate::pinyin::split_pinyin_into_k_cuts(&norm, k, true).is_none()
-                {
+                let splits_into = |code: &str, k: usize| {
+                    crate::pinyin::split_pinyin_into_k_cuts(code, k, false).is_some()
+                        || crate::pinyin::split_pinyin_into_k_cuts(code, k, true).is_some()
+                };
+                // 敲 `z'hou` 选的「在后」：编码不存 `'`，看上去是 zhou 一个音节，按 z 和 hou 再切一次。
+                // 只认平均两个字母一个字的；更长的还是截断的残片（`zhong` 中共）
+                let is_lone_initial_before_h = norm.len() == k * 2
+                    && matches!(norm.as_bytes(), [b'z' | b'c' | b's', b'h', ..])
+                    && splits_into(&norm[1..], k - 1);
+                if !splits_into(&norm, k) && !is_lone_initial_before_h {
                     return true;
                 }
             }

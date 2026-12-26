@@ -4,6 +4,7 @@ pub mod corrector;
 pub mod decoder;
 pub mod lattice;
 pub mod pinyin;
+pub mod shuangpin;
 pub mod supplement;
 pub mod t9;
 pub mod trigram_decoder;
@@ -15,7 +16,8 @@ pub use decoder::{
     BilingualDecoder, Candidate, DecoderConfig, SegmentSpan,
 };
 pub use lattice::{BilingualLattice, EdgeKind, LatticeEdge};
-pub use pinyin::{FuzzyPinyinConfig, PhonotacticDetector, ShuangpinScheme};
+pub use pinyin::{FuzzyPinyinConfig, PhonotacticDetector};
+pub use shuangpin::{ShuangpinScheme, TypedPinyin};
 pub use t9::T9SyllableOption;
 pub use trigram_decoder::TRIGRAM_POOL_MAX_GAP;
 pub use user_dict::{FileStamp, UserDict};
@@ -28,7 +30,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// 候选是模糊音 / 错键纠错猜出来的，不是用户原样敲出来的
-fn is_fuzzy_or_misread(c: &Candidate) -> bool {
+pub fn is_fuzzy_or_misread(c: &Candidate) -> bool {
     c.tag.starts_with("[纠错") || c.tag.starts_with("[错音")
 }
 
@@ -147,12 +149,11 @@ pub struct ImeCoreEngine {
     pub trigram_lm: Option<TrigramLm>,
     pub user_dict: UserDict,
     pub fuzzy_config: FuzzyPinyinConfig,
-    pub shuangpin: ShuangpinScheme,
     pub decoder_config: DecoderConfig,
     /// 个人词库的持久化状态（`None` 表示不持久化，单元测试与体验台默认如此）
     persistence: Option<UserDictPersistence>,
     /// 最近一次输入串对应的晶格图缓存（避免 `decode_with_pins` 与 `query_segment_alternatives` 及左右移动光标时重复构图）
-    lattice_cache: std::sync::Mutex<Option<(String, u32, Arc<BilingualLattice>)>>,
+    lattice_cache: std::sync::Mutex<Option<(u32, Arc<BilingualLattice>)>>,
     /// 最近一次九宫格（T9）输入串对应的晶格图缓存（键包含个人词库版本号、条目数、锁定音节与触摸落点提示，Arc 零深拷贝复用）
     #[allow(clippy::type_complexity)]
     t9_lattice_cache: std::sync::Mutex<
@@ -176,7 +177,6 @@ impl ImeCoreEngine {
             trigram_lm: None,
             user_dict: UserDict::new(),
             fuzzy_config: FuzzyPinyinConfig::default(),
-            shuangpin: ShuangpinScheme::None,
             decoder_config: DecoderConfig::default(),
             persistence: None,
             lattice_cache: std::sync::Mutex::new(None),
@@ -216,30 +216,21 @@ impl ImeCoreEngine {
         if f.en_eng { bits |= 1 << 6; }
         if f.an_ang { bits |= 1 << 7; }
         if f.typo_correction { bits |= 1 << 8; }
-        let sp = match self.shuangpin {
-            ShuangpinScheme::None => 0,
-            ShuangpinScheme::Xiaohe => 1,
-        };
-        bits | (sp << 16)
+        bits
     }
 
-    fn get_or_build_lattice(&self, input: &str) -> Arc<BilingualLattice> {
+    fn get_or_build_lattice(&self, input: TypedPinyin<'_>) -> Arc<BilingualLattice> {
         let fp = self.config_fingerprint();
         if let Ok(guard) = self.lattice_cache.lock() {
-            if let Some((cached_input, cached_fp, cached_lattice)) = guard.as_ref() {
-                if cached_input == input && *cached_fp == fp {
+            if let Some((cached_fp, cached_lattice)) = guard.as_ref() {
+                if cached_lattice.typed() == input && *cached_fp == fp {
                     return Arc::clone(cached_lattice);
                 }
             }
         }
-        let lattice = Arc::new(BilingualLattice::build(
-            input,
-            &self.lexicon,
-            &self.fuzzy_config,
-            self.shuangpin,
-        ));
+        let lattice = Arc::new(BilingualLattice::build(input, &self.lexicon, &self.fuzzy_config));
         if let Ok(mut guard) = self.lattice_cache.lock() {
-            *guard = Some((input.to_string(), fp, Arc::clone(&lattice)));
+            *guard = Some((fp, Arc::clone(&lattice)));
         }
         lattice
     }
@@ -376,7 +367,7 @@ impl ImeCoreEngine {
         );
         if t9_soft_anchors.is_empty() {
             self.apply_trigram_postprocess_with_pins(
-                input,
+                input.into(),
                 surrounding_context,
                 true,
                 pinned_segments,
@@ -567,9 +558,9 @@ impl ImeCoreEngine {
     }
 
     /// 执行 L1 毫秒级中英混合解码
-    pub fn decode(
+    pub fn decode<'a>(
         &self,
-        input: &str,
+        input: impl Into<TypedPinyin<'a>>,
         scene: AppScene,
         surrounding_context: &str,
     ) -> DecodeOutput {
@@ -577,14 +568,15 @@ impl ImeCoreEngine {
     }
 
     /// 执行带局部锁定片段 (`pinned_segments: start_pos -> (end_pos, text)`) 的混合解码
-    pub fn decode_with_pins(
+    pub fn decode_with_pins<'a>(
         &self,
-        input: &str,
+        input: impl Into<TypedPinyin<'a>>,
         scene: AppScene,
         surrounding_context: &str,
         pinned_segments: &HashMap<usize, (usize, String)>,
     ) -> DecodeOutput {
         let start = Instant::now();
+        let input = input.into();
         let lattice = self.get_or_build_lattice(input);
         let lattice_edge_count: usize = lattice.edges_from.iter().map(|v| v.len()).sum();
         let mut candidates = BilingualDecoder::decode_with_pins(
@@ -596,17 +588,14 @@ impl ImeCoreEngine {
             &self.decoder_config,
             pinned_segments,
         );
-        if self.shuangpin == ShuangpinScheme::None {
-            let empty_locks = HashMap::new();
-            self.apply_trigram_postprocess_with_pins(
-                input,
-                surrounding_context,
-                false,
-                pinned_segments,
-                &empty_locks,
-                &mut candidates,
-            );
-        }
+        self.apply_trigram_postprocess_with_pins(
+            input,
+            surrounding_context,
+            false,
+            pinned_segments,
+            &HashMap::new(),
+            &mut candidates,
+        );
         DecodeOutput {
             input: input.to_string(),
             candidates,
@@ -619,7 +608,7 @@ impl ImeCoreEngine {
     /// 对剩余未锁定拼音 `input[pin_end..]` 继续运行三元语言模型，解决「选了第一个词以后三元停用」的问题。
     fn apply_trigram_postprocess_with_pins(
         &self,
-        input: &str,
+        input: TypedPinyin<'_>,
         surrounding_context: &str,
         is_t9: bool,
         pinned_segments: &HashMap<usize, (usize, String)>,
@@ -669,12 +658,12 @@ impl ImeCoreEngine {
         if pin_end == 0 || pin_end >= input.len() {
             return;
         }
-        let rem_input = &input[pin_end..];
+        let rem_input = input.skip(pin_end);
         if rem_input.len() < 2 {
             return;
         }
         if is_t9 {
-            if !crate::t9::is_t9_input(rem_input) {
+            if !crate::t9::is_t9_input(&rem_input) {
                 return;
             }
         } else if !rem_input
@@ -813,7 +802,7 @@ impl ImeCoreEngine {
                 }
             };
 
-        let rule0_has_explicit_user_choice = self.uses_explicit_user_choice(input, &candidates[0], pin_end);
+        let rule0_has_explicit_user_choice = self.uses_explicit_user_choice(&input, &candidates[0], pin_end);
         let rule0_uses_supplement_word = self.uses_word_unknown_to_trigram(&candidates[0], pin_end);
 
         let rule0_l1_cost = candidates[0].l1_cost;
@@ -926,7 +915,7 @@ impl ImeCoreEngine {
     /// 首选是纠错结果时也照做（只要另有完整的精确候选），但不改首帧首选：用户多半没打错，大模型要有精确的整句可选。
     fn apply_trigram_postprocess(
         &self,
-        input: &str,
+        input: TypedPinyin<'_>,
         surrounding_context: &str,
         is_t9: bool,
         locked_syllables: &HashMap<usize, (usize, String)>,
@@ -939,7 +928,7 @@ impl ImeCoreEngine {
             return;
         }
         if is_t9 {
-            if !crate::t9::is_t9_input(input) {
+            if !crate::t9::is_t9_input(&input) {
                 return;
             }
         } else if !input.bytes().all(|b| b.is_ascii_lowercase() || b == b'\'') {
@@ -1000,8 +989,8 @@ impl ImeCoreEngine {
             let r0 = &candidates[0];
             let clean_input: String = input.bytes().filter(|&b| b != b'\'').map(|b| b as char).collect();
             let whole_exp = self.user_dict.explicit_choice_count(&clean_input, &r0.text) > 0
-                || self.user_dict.explicit_choice_count(input, &r0.text) > 0;
-            whole_exp || self.uses_explicit_user_choice(input, r0, 0)
+                || self.user_dict.explicit_choice_count(&input, &r0.text) > 0;
+            whole_exp || self.uses_explicit_user_choice(&input, r0, 0)
         };
 
         // 规则首选用了三元模型看不到的词时，首帧不应盲目覆盖
@@ -1074,9 +1063,9 @@ impl ImeCoreEngine {
     }
 
     /// 查询长句中指定起始字节位置 `start_pos` 的所有可选替换词（支持用户点击任意分词块局部改词/改英文）
-    pub fn query_segment_alternatives(
+    pub fn query_segment_alternatives<'a>(
         &self,
-        input: &str,
+        input: impl Into<TypedPinyin<'a>>,
         start_pos: usize,
         preferred_end: usize,
     ) -> Vec<Candidate> {
@@ -1084,9 +1073,9 @@ impl ImeCoreEngine {
     }
 
     /// 查询长句中指定起始字节位置 `start_pos` 的所有可选替换词，并结合前序已锁定/已解码词 `prev_word` 进行二元语法与构词搭配消歧
-    pub fn query_segment_alternatives_with_prev(
+    pub fn query_segment_alternatives_with_prev<'a>(
         &self,
-        input: &str,
+        input: impl Into<TypedPinyin<'a>>,
         start_pos: usize,
         preferred_end: usize,
         prev_word: Option<&str>,
@@ -1095,14 +1084,15 @@ impl ImeCoreEngine {
     }
 
     /// 查询长句中指定起始字节位置 `start_pos` 的所有可选替换词，支持跨状语前驱词 `earlier_word`（如 `胃部 + 偶尔 + |bu'shi`）
-    pub fn query_segment_alternatives_with_context(
+    pub fn query_segment_alternatives_with_context<'a>(
         &self,
-        input: &str,
+        input: impl Into<TypedPinyin<'a>>,
         start_pos: usize,
         preferred_end: usize,
         prev_word: Option<&str>,
         earlier_word: Option<(&str, Option<&str>)>,
     ) -> Vec<Candidate> {
+        let input = input.into();
         if start_pos >= input.len() {
             return Vec::new();
         }
@@ -1159,7 +1149,7 @@ impl ImeCoreEngine {
         let lattice = self.get_or_build_t9_lattice(input, locked_syllables, &empty_touches);
         self.query_segment_alternatives_in_lattice(
             &lattice,
-            input,
+            input.into(),
             start_pos,
             preferred_end,
             prev_word,
@@ -1173,7 +1163,7 @@ impl ImeCoreEngine {
     fn query_segment_alternatives_in_lattice(
         &self,
         lattice: &BilingualLattice,
-        input: &str,
+        input: TypedPinyin<'_>,
         start_pos: usize,
         preferred_end: usize,
         prev_word: Option<&str>,
@@ -1307,13 +1297,7 @@ impl ImeCoreEngine {
             }
         } else {
             let lower_slice = raw_slice.to_ascii_lowercase();
-            let canon_slice = crate::pinyin::canonical_syllable(&lower_slice);
-            let exact_ids = self.lexicon.syllable_trie().exact_lookup(canon_slice);
-            let (lookup_ids, is_abbrev_initial) = if exact_ids.is_empty() && lower_slice.len() == 1 {
-                (self.lexicon.abbrev_trie().exact_lookup(&lower_slice), true)
-            } else {
-                (exact_ids, false)
-            };
+            let (lookup_ids, is_abbrev_initial) = input.char_ids(start_pos, end_clamped, &self.lexicon);
             for id in lookup_ids {
                 let entry = self.lexicon.entry(id);
                 let entry_text = entry.text();
@@ -1346,8 +1330,7 @@ impl ImeCoreEngine {
         let full_single_syl_end = ((end_clamped + 1)..=(start_pos + 6).min(input.len()))
             .rev()
             .find(|&cand_end| {
-                crate::pinyin::is_unapostrophed_single_syllable(&input[start_pos..cand_end])
-                    && crate::pinyin::is_unapostrophed_single_syllable(&input[end_clamped..cand_end])
+                input.is_single_syllable(start_pos, cand_end) && input.is_single_syllable(end_clamped, cand_end)
             });
         if let Some(full_end) = full_single_syl_end {
             let full_canon = crate::pinyin::canonical_syllable(&input[start_pos..full_end]);
@@ -1381,12 +1364,10 @@ impl ImeCoreEngine {
         if clamped_target_end > start_pos + 1 {
             for short_end in ((start_pos + 1)..clamped_target_end).rev() {
                 let short_raw = &input[start_pos..short_end];
-                if !crate::pinyin::is_unapostrophed_single_syllable(short_raw) {
+                if !input.is_single_syllable(start_pos, short_end) {
                     continue;
                 }
-                let rem_is_valid_syl = crate::pinyin::is_unapostrophed_single_syllable(
-                    &input[short_end..clamped_target_end],
-                );
+                let rem_is_valid_syl = input.is_single_syllable(short_end, clamped_target_end);
                 let rem_starts_full_pinyin = lattice.edges_from.get(short_end).is_some_and(|es| {
                     es.iter().any(|e| {
                         !e.is_fuzzy
@@ -1430,11 +1411,14 @@ impl ImeCoreEngine {
         // 2) 当前音节精确对应的全部同音单字（`e.end == preferred_end`，如 `ni` -> "你", "尼", "泥", "逆", "拟"；或简拼首字母单字）
         // 3) 模糊音/纠错词与单字兜底
         let n = input.len();
-        let has_full_pinyin_at_start = edges.iter().any(|e| {
-            !e.is_fuzzy
-                && (e.kind == EdgeKind::ChineseWord
-                    || (e.kind == EdgeKind::ChineseChar && e.end > start_pos + 1))
-        });
+        let has_full_pinyin_at_start = match input.unit_at(start_pos) {
+            Some(unit) => !unit.is_open(),
+            None => edges.iter().any(|e| {
+                !e.is_fuzzy
+                    && (e.kind == EdgeKind::ChineseWord
+                        || (e.kind == EdgeKind::ChineseChar && e.end > start_pos + 1))
+            }),
+        };
         let rank_cost = |e: &LatticeEdge| -> f32 {
             let raw = &input[e.start..e.end.min(n)];
             let ctx_bonus = if let Some(pw) = prev_word {
@@ -1497,7 +1481,7 @@ impl ImeCoreEngine {
         let is_unapostrophed_split = |e: &LatticeEdge| -> bool {
             e.kind == EdgeKind::ChineseWord
                 && e.syllable_count >= 2
-                && crate::pinyin::is_unapostrophed_single_syllable(&input[e.start..e.end.min(n)])
+                && input.is_single_syllable(e.start, e.end.min(n))
         };
         let mut multi_syl_words: Vec<LatticeEdge> = edges
             .iter()
@@ -1677,20 +1661,20 @@ impl ImeCoreEngine {
         let raw_slice = &input[start_pos..end_clamped];
         let user_recs = if is_t9 {
             Vec::new()
-        } else {
-            let norm_slice = UserDict::normalize_key(raw_slice);
-            let mut recs = self.user_dict.top_user_records(raw_slice);
-            for jrec in self
-                .user_dict
-                .top_jianpin_records(raw_slice)
+        } else if let Some(slice) = input.slice(start_pos, end_clamped) {
+            let mut recs = slice.user_records(&self.user_dict);
+            for jrec in slice
+                .user_records_by_initials(&self.user_dict)
                 .into_iter()
-                .filter(|r| r.text.is_ascii() || r.text.chars().count() == norm_slice.len())
+                .filter(|r| r.text.is_ascii() || r.text.chars().count() == slice.initial_count())
             {
                 if !recs.iter().any(|r| r.text == jrec.text) {
                     recs.push(jrec);
                 }
             }
             recs
+        } else {
+            Vec::new()
         };
         for urec in user_recs.into_iter().take(4) {
             if (urec.dynamic_score >= 4.5
@@ -1775,8 +1759,9 @@ impl ImeCoreEngine {
             }
         }
 
-        // 末尾保底追加该音节区间的英文全大写与原样小写选项（仅全键盘模式；九宫格模式绝不把内部数字编码标成 [英文大写] 供点选）
-        if !is_t9 {
+        // 末尾保底追加该音节区间的英文全大写与原样小写选项（仅全键盘模式；九宫格模式绝不把内部数字编码标成 [英文大写] 供点选；
+        // 双拼这里的字母是换成的全拼，敲的键由会话层补）
+        if !is_t9 && !input.has_units() {
             for (en_variant, label) in [
                 (raw_slice.to_ascii_uppercase(), "[英文大写]"),
                 (raw_slice.to_ascii_lowercase(), "[英文原词]"),

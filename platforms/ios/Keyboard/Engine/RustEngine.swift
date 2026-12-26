@@ -208,10 +208,11 @@ final class RustEngine: IMEEngine {
     func apply(_ settings: IMESettings) {
         let f = settings.fuzzy
         let t9Mode = settings.keyboardLayout == .nineKey
+        let scheme = settings.activeShuangpinScheme?.rawValue ?? ""
         let json = """
         {"fuzzy":{"z_zh":\(f.zZh),"c_ch":\(f.cCh),"s_sh":\(f.sSh),"n_l":\(f.nL),"f_h":\(f.fH),\
         "in_ing":\(f.inIng),"en_eng":\(f.enEng),"an_ang":\(f.anAng),"typo_correction":\(f.typoCorrection)},\
-        "emoji":\(settings.emojiCandidates),"t9_mode":\(t9Mode)}
+        "emoji":\(settings.emojiCandidates),"t9_mode":\(t9Mode),"pinyin_scheme":"\(scheme)"}
         """
         let status = ime_engine_configure(handle, json)
         assert(status == 0, "引擎不接受设置：\(json)")

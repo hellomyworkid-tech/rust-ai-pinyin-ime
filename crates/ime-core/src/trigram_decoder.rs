@@ -15,7 +15,8 @@ use crate::decoder::{
     SegmentSpan,
 };
 use crate::lattice::{EdgeKind, LatticeEdge};
-use crate::pinyin::{extract_syllable_spans, FuzzyPinyinConfig, ShuangpinScheme, SpanOrigin, SyllableSpan};
+use crate::pinyin::{FuzzyPinyinConfig, SpanOrigin, SyllableSpan};
+use crate::shuangpin::TypedPinyin;
 use crate::t9::extract_t9_syllable_spans;
 use ime_lexicon::{CompiledLexicon, DomainTag, TrigramLm};
 use std::collections::{HashMap, HashSet};
@@ -158,7 +159,7 @@ impl TrigramPath {
     pub(crate) fn into_candidate(
         &self,
         lexicon: &CompiledLexicon,
-        input: &str,
+        input: TypedPinyin<'_>,
         l1_cost: f32,
         tag: &str,
     ) -> Candidate {
@@ -260,7 +261,7 @@ pub(crate) fn context_tail_ids(lm: &TrigramLm, surrounding_context: &str) -> (u3
 pub(crate) fn decode_trigram(
     lm: &TrigramLm,
     lexicon: &CompiledLexicon,
-    input: &str,
+    input: TypedPinyin<'_>,
     surrounding_context: &str,
     is_t9: bool,
     locked_syllables: &HashMap<usize, (usize, String)>,
@@ -276,9 +277,9 @@ pub(crate) fn decode_trigram(
     }
 
     let raw_spans: Vec<SyllableSpan> = if is_t9 {
-        extract_t9_syllable_spans(input, &FuzzyPinyinConfig::disabled(), locked_syllables)
+        extract_t9_syllable_spans(&input, &FuzzyPinyinConfig::disabled(), locked_syllables)
     } else {
-        extract_syllable_spans(input, &FuzzyPinyinConfig::disabled(), ShuangpinScheme::None)
+        input.syllable_spans(&FuzzyPinyinConfig::disabled())
     };
     let mut syls_at: Vec<Vec<&SyllableSpan>> = vec![Vec::new(); n + 1];
     for sp in &raw_spans {

@@ -6,7 +6,8 @@
 //! 在不改动远端发布词库镜像（保持 SHA-256 完全兼容）的前提下，补齐词组检索、简拼与末尾半音节联想。
 
 use crate::lattice::{EdgeKind, LatticeEdge};
-use crate::pinyin::{is_unapostrophed_single_syllable, SyllableSpan};
+use crate::pinyin::SyllableSpan;
+use crate::shuangpin::TypedPinyin;
 use ime_lexicon::{DomainTag, FlatTrie};
 use std::sync::LazyLock;
 
@@ -415,45 +416,62 @@ pub fn has_english_prefix(lexicon: &ime_lexicon::CompiledLexicon, lower_suffix: 
             .is_empty()
 }
 
+/// 从 `lower_text` 的开头起，词库和补充词表里的英文词各有几个字母，从长到短
+pub(crate) fn english_word_lengths(lexicon: &ime_lexicon::CompiledLexicon, lower_text: &str) -> Vec<usize> {
+    let mut lengths: Vec<usize> = lexicon
+        .english_trie()
+        .common_prefix_search(lower_text)
+        .map(|(len, _)| len)
+        .chain(
+            SUPPLEMENT_INDEX
+                .english_trie
+                .common_prefix_search(lower_text)
+                .into_iter()
+                .map(|(len, _)| len),
+        )
+        .collect();
+    lengths.sort_unstable_by(|a, b| b.cmp(a));
+    lengths.dedup();
+    lengths
+}
+
+/// 词库或补充词表里有没有以 `lower_text` 开头的英文词
+pub(crate) fn begins_english_word(lexicon: &ime_lexicon::CompiledLexicon, lower_text: &str) -> bool {
+    !lexicon.english_trie().prefix_lookup(lower_text).is_empty()
+        || !SUPPLEMENT_INDEX.english_trie.prefix_lookup(lower_text).is_empty()
+}
+
 /// 查询主词库与补充词表中覆盖 `lower_key` 的最优（最低 cost）规范大小写英文词文本
 pub fn best_english_exact_text<'a>(
     lexicon: &'a ime_lexicon::CompiledLexicon,
     lower_key: &str,
 ) -> Option<&'a str> {
-    let lex_best = lexicon
-        .english_trie()
-        .exact_lookup(lower_key)
-        .first()
-        .map(|id| {
-            let e = lexicon.entry(id);
-            (e.cost(), e.text())
-        });
-    let sup_best = SUPPLEMENT_INDEX
-        .english_trie
-        .exact_lookup(lower_key)
-        .first()
-        .map(|&id| {
-            let e = &ENGLISH_SUPPLEMENT_ENTRIES[id as usize];
-            (e.cost, e.text)
-        });
-    match (lex_best, sup_best) {
-        (Some((lc, lt)), Some((sc, st))) => {
-            if sc < lc {
-                Some(st)
-            } else {
-                Some(lt)
-            }
-        }
-        (Some((_, lt)), None) => Some(lt),
-        (None, Some((_, st))) => Some(st),
-        (None, None) => None,
+    best_english_exact(lexicon, lower_key).map(|(_, text)| text)
+}
+
+/// 同上，连同它的 cost
+pub fn best_english_exact<'a>(
+    lexicon: &'a ime_lexicon::CompiledLexicon,
+    lower_key: &str,
+) -> Option<(f32, &'a str)> {
+    let listed = lexicon.english_trie().exact_lookup(lower_key).first().map(|id| {
+        let entry = lexicon.entry(id);
+        (entry.cost(), entry.text())
+    });
+    let supplement = SUPPLEMENT_INDEX.english_trie.exact_lookup(lower_key).first().map(|&id| {
+        let entry = &ENGLISH_SUPPLEMENT_ENTRIES[id as usize];
+        (entry.cost, entry.text)
+    });
+    match (listed, supplement) {
+        (Some(listed), Some(supplement)) if supplement.0 < listed.0 => Some(supplement),
+        (listed, supplement) => listed.or(supplement),
     }
 }
 
 /// 收集补充词表的全拼/模糊音及末尾不完整音节边
 pub fn collect_supplement_edges(
     origin_start: usize,
-    input: &str,
+    input: TypedPinyin<'_>,
     spans_at: &[Vec<&SyllableSpan>],
     out_edges: &mut Vec<LatticeEdge>,
 ) {
@@ -476,7 +494,7 @@ fn collect_dfs(
     curr_node: u32,
     depth: usize,
     accum_fuzzy: f32,
-    input: &str,
+    input: TypedPinyin<'_>,
     spans_at: &[Vec<&SyllableSpan>],
     out_edges: &mut Vec<LatticeEdge>,
 ) {
@@ -513,8 +531,7 @@ fn collect_dfs(
         };
         let hit_ids = &trie.nodes[next_node as usize].exact_entries;
         if !hit_ids.is_empty() {
-            let raw_span = &input[origin_start..sp.end];
-            let splits_single_syl = syl_count >= 2 && is_unapostrophed_single_syllable(raw_span);
+            let splits_single_syl = syl_count >= 2 && input.is_single_syllable(origin_start, sp.end);
             if !(splits_single_syl && new_fuzzy > 0.0) {
                 let split_pen = if splits_single_syl { 0.70 } else { 0.0 };
                 let fuzzy_pen = if new_fuzzy > 0.0 { new_fuzzy * 1.10 } else { 0.0 };
@@ -559,6 +576,12 @@ fn collect_dfs(
         );
     }
 
+    if input.has_units() {
+        if depth >= 1 && accum_fuzzy == 0.0 {
+            collect_open_tail(origin_start, effective_pos, base_node, syl_count, input, out_edges);
+        }
+        return;
+    }
     // 末尾不完整音节补全（如 `gongh` -> `公户`、`jiew` -> `接娃`、`furenq` -> `富人区`）
     let whole_slice_lower = input[origin_start..n].to_ascii_lowercase();
     if depth >= 1
@@ -597,6 +620,45 @@ fn collect_dfs(
                     });
                 }
             }
+        }
+    }
+}
+
+/// 双拼末尾只敲了第一个键时的补全：补成这个键能开头的音节
+fn collect_open_tail(
+    origin_start: usize,
+    tail_start: usize,
+    base_node: u32,
+    syl_count: usize,
+    input: TypedPinyin<'_>,
+    out_edges: &mut Vec<LatticeEdge>,
+) {
+    let n = input.len();
+    let trie = &SUPPLEMENT_INDEX.syllable_trie;
+    let Some(syllables) = input.open_syllables(tail_start, n) else {
+        return;
+    };
+    let mut entries: Vec<&SupplementEntry> = syllables
+        .iter()
+        .filter_map(|syllable| trie.advance_node(base_node, syllable))
+        .flat_map(|node| &trie.nodes[node as usize].exact_entries)
+        .map(|&id| &SUPPLEMENT_ENTRIES[id as usize])
+        .collect();
+    entries.sort_by(|a, b| a.cost.total_cmp(&b.cost));
+    for entry in entries.into_iter().take(4) {
+        if !out_edges.iter().any(|e| e.start == origin_start && e.end == n && e.text == entry.text) {
+            out_edges.push(LatticeEdge {
+                start: origin_start,
+                end: n,
+                text: entry.text.to_string(),
+                code_key: entry.syllable_key.to_string(),
+                kind: EdgeKind::ChineseWord,
+                base_cost: entry.cost + 0.95,
+                domain: entry.domain,
+                syllable_count: syl_count,
+                is_fuzzy: false,
+                pronunciation_hint: None,
+            });
         }
     }
 }

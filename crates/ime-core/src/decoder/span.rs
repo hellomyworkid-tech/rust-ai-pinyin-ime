@@ -2,6 +2,7 @@
 
 use super::SegmentSpan;
 use crate::lattice::{EdgeKind, LatticeEdge};
+use crate::shuangpin::TypedPinyin;
 
 /// 智能盘古之白格式化：在中英文 Token 交界处自动插入半角空格
 pub(super) fn format_segments<T: std::borrow::Borrow<LatticeEdge>>(edges: &[T], auto_space: bool) -> String {
@@ -33,7 +34,7 @@ pub(super) fn format_segments<T: std::borrow::Borrow<LatticeEdge>>(edges: &[T], 
 
 /// 将无 `'` 分隔符的用户词条原始拼音区间 `[start..end]` 按汉字个数拆分为逐字对应的 `SegmentSpan`
 pub(crate) fn split_raw_pinyin_to_char_spans(
-    input: &str,
+    input: TypedPinyin<'_>,
     start: usize,
     end: usize,
     text: &str,
@@ -42,6 +43,9 @@ pub(crate) fn split_raw_pinyin_to_char_spans(
     let k = chars.len();
     if k < 2 || text.is_ascii() || start >= end || end > input.len() {
         return None;
+    }
+    if input.has_units() {
+        return input.char_spans(start, end, text);
     }
     let raw = &input[start..end];
     let cuts = crate::pinyin::split_pinyin_into_k_cuts(raw, k, false)
@@ -73,8 +77,18 @@ pub(crate) fn split_raw_pinyin_to_char_spans(
 
 /// 将单条晶格图边（如多字中文词 `0..9 "wo'shi'yong" -> "我使用"`）拆解为逐个独立音节区间
 /// 这样预编辑音节栏中的每一个拼音音节都有精确对应的 `[start..end]` 字节范围与单字
-pub(crate) fn split_edge_into_syllables(input: &str, edge: &LatticeEdge) -> Vec<SegmentSpan> {
-    let is_t9 = crate::t9::is_t9_input(input);
+pub(crate) fn split_edge_into_syllables(input: TypedPinyin<'_>, edge: &LatticeEdge) -> Vec<SegmentSpan> {
+    if input.has_units() {
+        return input.char_spans(edge.start, edge.end, &edge.text).unwrap_or_else(|| {
+            vec![SegmentSpan {
+                start: edge.start,
+                end: edge.end,
+                text: edge.text.clone(),
+                code_key: input[edge.start..edge.end].to_string(),
+            }]
+        });
+    }
+    let is_t9 = crate::t9::is_t9_input(&input);
     if !edge.code_key.contains('\'') {
         if !is_t9 {
             if let Some(spans) =

@@ -5,8 +5,9 @@
 
 use crate::pinyin::{
     extract_syllable_spans, lookup_adjacent_valid_horizontal, FuzzyPinyinConfig,
-    PhonotacticDetector, ShuangpinScheme, SpanOrigin, SyllableSpan,
+    PhonotacticDetector, SpanOrigin, SyllableSpan,
 };
+use crate::shuangpin::{TypedPinyin, Unit, UnitKind};
 use ime_lexicon::{CompiledLexicon, DomainTag};
 use serde::{Deserialize, Serialize};
 
@@ -56,28 +57,34 @@ pub struct LatticeEdge {
 #[derive(Debug, Clone)]
 pub struct BilingualLattice {
     pub input: String,
+    /// 双拼：`input` 里每个音节的起止
+    units: Option<Vec<Unit>>,
     /// `edges_from[i]` 存储所有从字符下标 `i` 出发的候选边
     pub edges_from: Vec<Vec<LatticeEdge>>,
 }
 
 impl BilingualLattice {
+    /// 输入和它已知的音节起止
+    pub(crate) fn typed(&self) -> TypedPinyin<'_> {
+        TypedPinyin::new(&self.input, self.units.as_deref())
+    }
+
     /// 构建中英统一晶格图
-    pub fn build(
-        input: &str,
-        lexicon: &CompiledLexicon,
-        fuzzy: &FuzzyPinyinConfig,
-        shuangpin: ShuangpinScheme,
-    ) -> Self {
+    pub fn build(input: TypedPinyin<'_>, lexicon: &CompiledLexicon, fuzzy: &FuzzyPinyinConfig) -> Self {
+        if let Some(units) = input.units() {
+            return Self::build_shuangpin(input, units, lexicon, fuzzy);
+        }
         let n = input.len();
         let mut edges_from: Vec<Vec<LatticeEdge>> = vec![Vec::new(); n + 1];
         if n == 0 {
             return Self {
                 input: String::new(),
+                units: None,
                 edges_from,
             };
         }
 
-        // 1. 提取所有合法的全拼/模糊音/顺序手误/QWERTY 邻键纠错/双拼/单字母简拼音节步
+        // 1. 提取所有合法的全拼/模糊音/顺序手误/QWERTY 邻键纠错/单字母简拼音节步
         let lower_input = input.to_ascii_lowercase();
         let whole_input_is_english = crate::supplement::has_english_entry(lexicon, &lower_input);
         // 标记中英混输中明确嵌入的英文词区间（如 `chadaoyeyingchains` 中的 `chains`、`wozaiyongrustxieapi` 中的 `rust`）：
@@ -129,7 +136,7 @@ impl BilingualLattice {
                 }
             }
         }
-        let spans = extract_syllable_spans(input, fuzzy, shuangpin);
+        let spans = extract_syllable_spans(&input, fuzzy);
         let mut spans_at: Vec<Vec<&SyllableSpan>> = vec![Vec::new(); n + 1];
         for sp in &spans {
             if sp.is_abbrev {
@@ -465,212 +472,8 @@ impl BilingualLattice {
         }
 
         // 4. 扫描英文与程序员规范词库 (`english_trie` + 专名补充树 + 形态合成)，实现无空格中英混输
-        let detector = PhonotacticDetector::global();
-
         for start_pos in 0..n {
-            let (Some(lower_suffix), Some(orig_suffix)) =
-                (lower_input.get(start_pos..), input.get(start_pos..))
-            else {
-                continue;
-            };
-            if !orig_suffix.as_bytes()[0].is_ascii_alphabetic() {
-                continue;
-            }
-
-            let starts_with_upper = orig_suffix.as_bytes()[0].is_ascii_uppercase();
-            let push_or_upgrade_eng = |edges: &mut Vec<LatticeEdge>,
-                                       end_pos: usize,
-                                       text: String,
-                                       code_key: String,
-                                       base_cost: f32,
-                                       domain: DomainTag| {
-                if let Some(existing) = edges.iter_mut().find(|e| {
-                    e.end == end_pos
-                        && e.kind == EdgeKind::EnglishWord
-                        && e.text.eq_ignore_ascii_case(&text)
-                }) {
-                    if base_cost < existing.base_cost {
-                        existing.text = text;
-                        existing.code_key = code_key;
-                        existing.base_cost = base_cost;
-                        existing.domain = domain;
-                    }
-                    return;
-                }
-                edges.push(LatticeEdge {
-                    start: start_pos,
-                    end: end_pos,
-                    text,
-                    code_key,
-                    kind: EdgeKind::EnglishWord,
-                    base_cost,
-                    domain,
-                    syllable_count: 1,
-                    is_fuzzy: false,
-                    pronunciation_hint: None,
-                });
-            };
-
-            // 4.1 精确前缀匹配词典中的英文词（如 `rust`, `api`, `github`, `open`, `source`, `bug`）
-            for (matched_len, entry_ids) in lexicon.english_trie().common_prefix_search(lower_suffix) {
-                let end_pos = start_pos + matched_len;
-                let raw_slice = &input[start_pos..end_pos];
-                let cluster_score = detector.english_cluster_score(raw_slice);
-
-                // 如果该英文词包含非拼音辅音簇（如 `rust` 含 `st`、`python` 含 `th`、`github` 含 `th/hb`）
-                // 或以大写字母引导，则给予强力的音系学英文奖励，使其在长句混输中击败碎片化拼音
-                let phonotactic_bonus = (cluster_score * 0.85).min(3.2)
-                    + if starts_with_upper { 2.5 } else { 0.0 };
-
-                // 短英文词（2~3字母如 `ai`, `ui`, `ok`, `api`, `bug`, `app`）在长句中间若完全符合合法拼音，需略微克制，交由 Bigram 或场景提权决胜
-                let short_overlap_penalty = if matched_len <= 2 && !starts_with_upper && n > 2 {
-                    2.6
-                } else if matched_len == 3 && cluster_score == 0.0 && !starts_with_upper && n > 3 {
-                    0.85
-                } else {
-                    0.0
-                };
-
-                for id in entry_ids.iter().take(4) {
-                    let entry = lexicon.entry(id);
-                    push_or_upgrade_eng(
-                        &mut edges_from[start_pos],
-                        end_pos,
-                        entry.text().to_string(),
-                        entry.flat_key().into_owned(),
-                        (entry.cost() - phonotactic_bonus + short_overlap_penalty).max(0.2),
-                        entry.domain(),
-                    );
-                }
-            }
-
-            // 4.1b 扫描专有名词、数码品牌与互联网高频缩写补充树（如 `iPhone`, `iPad`, `AirPods`, `MacBook`, `WeChat`, `YouTube`, `URL`, `HDMI`）
-            for (matched_len, sup_ids) in crate::supplement::english_supplement_trie().common_prefix_search(lower_suffix) {
-                let end_pos = start_pos + matched_len;
-                let raw_slice = &input[start_pos..end_pos];
-                let cluster_score = detector.english_cluster_score(raw_slice);
-                let phonotactic_bonus = (cluster_score * 0.85).min(3.2)
-                    + if starts_with_upper { 2.5 } else { 0.0 };
-                let short_overlap_penalty = if matched_len <= 2 && !starts_with_upper && n > 2 {
-                    2.6
-                } else if matched_len == 3 && cluster_score == 0.0 && !starts_with_upper && n > 3 {
-                    0.85
-                } else {
-                    0.0
-                };
-                for &id in sup_ids.iter().take(4) {
-                    let sup = crate::supplement::english_supplement_entry(id);
-                    push_or_upgrade_eng(
-                        &mut edges_from[start_pos],
-                        end_pos,
-                        sup.text.to_string(),
-                        sup.lower_key.to_string(),
-                        (sup.cost - phonotactic_bonus + short_overlap_penalty).max(0.2),
-                        sup.domain,
-                    );
-                }
-            }
-
-            // 4.1c 英语高产形态构词规则：`i` + 词库已知英文词根 -> 驼峰专名 `i<Stem>`（如 `iMovie`, `iBook`, `iWork`, `iLife`, `iCare`, `iPhoto`）。
-            //      汉语拼音没有任何音节以 `i` 开头；当整词本身不在普通英文词典中（排除 `ideal`, `image`, `input` 等原生普通词），
-            //      且不处于前接汉字复韵母 `ai/ei/ui/oi` 内部时，自动合成规范驼峰词边。
-            if lower_suffix.starts_with('i')
-                && lower_suffix.len() >= 4
-                && (start_pos == 0
-                    || !matches!(
-                        lower_input.as_bytes()[start_pos - 1],
-                        b'a' | b'e' | b'u' | b'o'
-                    ))
-            {
-                for (stem_len, stem_ids) in lexicon.english_trie().common_prefix_search(&lower_suffix[1..]) {
-                    if stem_len < 3 {
-                        continue;
-                    }
-                    let whole_len = 1 + stem_len;
-                    let whole_lower = &lower_suffix[..whole_len];
-                    if crate::supplement::has_english_entry(lexicon, whole_lower) {
-                        continue;
-                    }
-                    let Some(top_stem_id) = stem_ids.first() else {
-                        continue;
-                    };
-                    let stem_entry = lexicon.entry(top_stem_id);
-                    let stem_text = stem_entry.text();
-                    if stem_entry.cost() > 16.5 || !stem_text.is_ascii() || stem_text.len() < 3 {
-                        continue;
-                    }
-                    let mut chars = stem_text.chars();
-                    let Some(first_ch) = chars.next() else {
-                        continue;
-                    };
-                    if !first_ch.is_ascii_alphabetic() {
-                        continue;
-                    }
-                    let camel = format!("i{}{}", first_ch.to_ascii_uppercase(), chars.as_str());
-                    let end_pos = start_pos + whole_len;
-                    let cluster_score = detector.english_cluster_score(&input[start_pos..end_pos]);
-                    let phonotactic_bonus = (cluster_score * 0.85).min(3.2)
-                        + if starts_with_upper { 2.0 } else { 0.8 };
-                    push_or_upgrade_eng(
-                        &mut edges_from[start_pos],
-                        end_pos,
-                        camel,
-                        whole_lower.to_string(),
-                        (stem_entry.cost().min(10.8) - phonotactic_bonus).max(0.5),
-                        DomainTag::Tech,
-                    );
-                }
-            }
-
-            // 4.2 句尾长英文前缀自动补全（如输入 `typesc` 自动补全 `TypeScript`、`iphon` 自动补全 `iPhone`）
-            if start_pos == 0 && n >= 4 {
-                let mut prefix_cands: Vec<(f32, String, String, DomainTag)> = Vec::new();
-                for id in lexicon.english_trie().prefix_lookup(lower_suffix).iter().take(4) {
-                    let entry = lexicon.entry(id);
-                    if entry.flat_key().len() > n {
-                        prefix_cands.push((
-                            entry.cost(),
-                            entry.text().to_string(),
-                            entry.flat_key().into_owned(),
-                            entry.domain(),
-                        ));
-                    }
-                }
-                for &id in crate::supplement::english_supplement_trie()
-                    .prefix_lookup(lower_suffix)
-                    .iter()
-                    .take(4)
-                {
-                    let sup = crate::supplement::english_supplement_entry(id);
-                    if sup.lower_key.len() > n
-                        && !prefix_cands
-                            .iter()
-                            .any(|(_, t, _, _)| t.eq_ignore_ascii_case(sup.text))
-                    {
-                        prefix_cands.push((
-                            sup.cost,
-                            sup.text.to_string(),
-                            sup.lower_key.to_string(),
-                            sup.domain,
-                        ));
-                    }
-                }
-                prefix_cands.sort_by(|a, b| a.0.total_cmp(&b.0));
-                for (cost, text, code_key, domain) in prefix_cands.into_iter().take(4) {
-                    edges_from[0].push(LatticeEdge {
-                        start: 0,
-                        end: n,
-                        text,
-                        code_key,
-                        kind: EdgeKind::EnglishPrefixCompletion,
-                        base_cost: cost + 1.5,
-                        domain,
-                        syllable_count: 1,
-                        is_fuzzy: false,
-                        pronunciation_hint: None,
-                    });
-                }
-            }
+            collect_english_edges(start_pos, input, &lower_input, |_| true, lexicon, &mut edges_from[start_pos]);
         }
 
         // 4.3 未登录英文词整串音系学兜底边：
@@ -697,7 +500,7 @@ impl BilingualLattice {
             && !min_abbrev_letters_to_cover(&has_base_syl_at, &spans_at, &edges_from, n)
                 .is_some_and(|k| 2 * k <= n)
             && (matches!(lower_input.as_bytes()[0], b'i' | b'u' | b'v')
-                || detector.english_cluster_score(&lower_input) >= 2.0
+                || PhonotacticDetector::global().english_cluster_score(&lower_input) >= 2.0
                 || input
                     .bytes()
                     .any(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
@@ -780,6 +583,87 @@ impl BilingualLattice {
 
         Self {
             input: input.to_string(),
+            units: None,
+            edges_from,
+        }
+    }
+
+    /// 构建双拼的晶格图。字母和敲全拼时一样，但每个音节的起止是已知的：只有敲的那些音节，
+    /// 不用猜怎么切，也不用防着把一个音节拆成两个，所以没有全拼的那些取舍规则。按错邻近键的纠正是按全拼字母设计的，这里不做
+    fn build_shuangpin(
+        input: TypedPinyin<'_>,
+        units: &[Unit],
+        lexicon: &CompiledLexicon,
+        fuzzy: &FuzzyPinyinConfig,
+    ) -> Self {
+        let n = input.len();
+        let mut edges_from: Vec<Vec<LatticeEdge>> = vec![Vec::new(); n + 1];
+        let spans = input.unit_spans(fuzzy);
+        let mut spans_at: Vec<Vec<&SyllableSpan>> = vec![Vec::new(); n + 1];
+        for sp in &spans {
+            spans_at[sp.start].push(sp);
+        }
+
+        // 1. 中文词和单字
+        let no_embedded_en = vec![false; n];
+        for (i, unit) in units.iter().enumerate() {
+            let start = unit.letters.0;
+            let edges = &mut edges_from[start];
+            match unit.kind {
+                UnitKind::Syllable(_) => {
+                    collect_chinese_edges(
+                        start, start, 0, 0, 0.0, 0, false, false, false, false, false, false, &no_embedded_en, input,
+                        &spans_at, lexicon, edges,
+                    );
+                    crate::supplement::collect_supplement_edges(start, input, &spans_at, edges);
+                    crate::corrector::collect_misread_edges(start, input, &spans_at, edges);
+                }
+                UnitKind::Open(syllables) => collect_open_unit_chars(unit, syllables, input, lexicon, edges),
+                UnitKind::English => continue,
+            }
+            collect_open_unit_words(&units[i..], n, lexicon, edges);
+        }
+        if lexicon.bigram_count() > 0 && n > 6 {
+            rescue_pruned_edges_with_bigrams(input, &spans_at, lexicon, &mut edges_from, false);
+        }
+
+        // 2. 英文：只在字母和敲的键一样的地方找
+        let lower_input = input.to_ascii_lowercase();
+        for unit in units {
+            let (start, end) = unit.letters;
+            let edges = &mut edges_from[start];
+            let may_end_at = |end: usize| input.may_be_english(start, end);
+            collect_english_edges(start, input, &lower_input, may_end_at, lexicon, edges);
+
+            // 词表里没有的英文，和词库里没有字的音节：照原样
+            let raw_cost = if input.as_bytes()[start].is_ascii_uppercase() {
+                Some(4.5)
+            } else if unit.kind == UnitKind::English && !edges.iter().any(|e| e.end == end && e.kind == EdgeKind::EnglishWord) {
+                Some(14.5 + (end - start) as f32 * 1.15)
+            } else if edges.is_empty() {
+                Some(14.0)
+            } else {
+                None
+            };
+            if let Some(base_cost) = raw_cost {
+                edges.push(LatticeEdge {
+                    start,
+                    end,
+                    text: input[start..end].to_string(),
+                    code_key: input[start..end].to_string(),
+                    kind: EdgeKind::EnglishRaw,
+                    base_cost,
+                    domain: DomainTag::Tech,
+                    syllable_count: 1,
+                    is_fuzzy: false,
+                    pronunciation_hint: None,
+                });
+            }
+        }
+
+        Self {
+            input: input.to_string(),
+            units: Some(units.to_vec()),
             edges_from,
         }
     }
@@ -810,6 +694,7 @@ impl BilingualLattice {
         if n == 0 {
             return Self {
                 input: String::new(),
+                units: None,
                 edges_from,
             };
         }
@@ -861,20 +746,20 @@ impl BilingualLattice {
                     false,
                     true,
                     &no_embedded_en,
-                    input,
+                    input.into(),
                     &spans_at,
                     lexicon,
                     &mut edges_from[start_pos],
                 );
                 crate::supplement::collect_supplement_edges(
                     start_pos,
-                    input,
+                    input.into(),
                     &spans_at,
                     &mut edges_from[start_pos],
                 );
                 crate::corrector::collect_misread_edges(
                     start_pos,
-                    input,
+                    input.into(),
                     &spans_at,
                     &mut edges_from[start_pos],
                 );
@@ -883,7 +768,7 @@ impl BilingualLattice {
 
         // 2.5 长句上下文感知 Bigram 边打捞
         if lexicon.bigram_count() > 0 && n > 6 {
-            rescue_pruned_edges_with_bigrams(input, &spans_at, lexicon, &mut edges_from, true);
+            rescue_pruned_edges_with_bigrams(input.into(), &spans_at, lexicon, &mut edges_from, true);
         }
 
         // 3. T9 简拼（声母/首字母）召回与句尾不完整音节前缀补全
@@ -1087,6 +972,7 @@ impl BilingualLattice {
 
         Self {
             input: input.to_string(),
+            units: None,
             edges_from,
         }
     }
@@ -1374,6 +1260,348 @@ fn collect_t9_abbrev_edges(
     }
 }
 
+/// 双拼只敲了第一个键的音节：它能开头的常用单字。代价和全拼只敲声母时一样
+fn collect_open_unit_chars(
+    unit: &Unit,
+    syllables: &[&str],
+    input: TypedPinyin<'_>,
+    lexicon: &CompiledLexicon,
+    out_edges: &mut Vec<LatticeEdge>,
+) {
+    let n = input.len();
+    let (start, end) = unit.letters;
+    let (take, penalty) = if start == 0 && end == n {
+        (30, 0.5)
+    } else if n <= 6 {
+        (6, 2.6)
+    } else if end == n {
+        (6, 3.2)
+    } else {
+        (3, 4.2)
+    };
+    let mut chars: Vec<_> = syllables
+        .iter()
+        .flat_map(|syllable| lexicon.syllable_trie().exact_lookup(syllable).iter().take(take))
+        .map(|id| lexicon.entry(id))
+        .collect();
+    chars.sort_by(|a, b| a.cost().total_cmp(&b.cost()));
+    for entry in chars.into_iter().take(take) {
+        out_edges.push(LatticeEdge {
+            start,
+            end,
+            text: entry.text().to_string(),
+            code_key: input[start..end].to_string(),
+            kind: EdgeKind::ChineseChar,
+            base_cost: entry.cost() + penalty,
+            domain: entry.domain(),
+            syllable_count: 1,
+            is_fuzzy: false,
+            pronunciation_hint: None,
+        });
+    }
+}
+
+/// 双拼里有音节只敲了第一个键的词：`wm` 我们、`b'jk` 北京。按声母查简拼树，再逐个音节对。
+/// 整串只有最后一个音节没敲完的（`nih` 你好）由 [`collect_chinese_edges`] 补全，不在这里
+fn collect_open_unit_words(units: &[Unit], n: usize, lexicon: &CompiledLexicon, out_edges: &mut Vec<LatticeEdge>) {
+    let start = units[0].letters.0;
+    let trie = lexicon.abbrev_trie();
+    let mut nodes = vec![0u32];
+    let mut initials = String::new();
+    let mut open_count = 0;
+    for (i, unit) in units.iter().enumerate().take(6) {
+        let (UnitKind::Syllable(syllables) | UnitKind::Open(syllables)) = unit.kind else {
+            return;
+        };
+        // 一个键能开头的音节大多是同一个字母开头；微软双拼的 `o` 键是 a、e、o 三个
+        let mut letters: Vec<&str> = syllables.iter().map(|s| &s[..1]).collect();
+        letters.dedup();
+        nodes = nodes.iter().flat_map(|&node| letters.iter().filter_map(move |c| trie.advance_node(node, c))).collect();
+        initials.push_str(letters[0]);
+        open_count += usize::from(unit.is_open());
+
+        let end = unit.letters.1;
+        let count = i + 1;
+        let is_only_tail_open = open_count == 1 && unit.is_open() && end == n;
+        if count < 2 || open_count == 0 || is_only_tail_open {
+            continue;
+        }
+        let is_whole_input = start == 0 && end == n;
+        let is_all_open = open_count == count;
+        let penalty = match (is_all_open, is_whole_input) {
+            (true, true) => 1.6 + count as f32 * 0.25,
+            (true, false) => 2.2 + count as f32 * 0.35,
+            (false, true) => 1.35,
+            (false, false) => 2.4,
+        };
+        let fits = |syllables: &mut dyn Iterator<Item = &str>| units.iter().zip(syllables).all(|(u, s)| u.accepts(s));
+        let mut found: Vec<(f32, String, String, DomainTag)> = nodes
+            .iter()
+            .flat_map(|&node| trie.exact_entries(node))
+            .map(|id| lexicon.entry(id))
+            .filter(|entry| entry.syllable_count() == count && fits(&mut entry.syllables()))
+            .map(|entry| {
+                let cost = if is_all_open {
+                    entry.cost()
+                } else {
+                    calibrated_exact_word_cost(lexicon, entry.text(), count, entry.cost())
+                };
+                (cost, entry.text().to_string(), entry.syllable_key().to_string(), entry.domain())
+            })
+            .collect();
+        if is_all_open && is_whole_input {
+            found.extend(
+                crate::supplement::lookup_supplement_abbrev(&initials)
+                    .into_iter()
+                    .filter(|sup| fits(&mut sup.syllable_key.split('\'')))
+                    .map(|sup| (sup.cost, sup.text.to_string(), sup.syllable_key.to_string(), sup.domain)),
+            );
+        }
+        found.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (cost, text, code_key, domain) in found.into_iter().take(24) {
+            if out_edges.iter().any(|e| e.end == end && e.text == text) {
+                continue;
+            }
+            out_edges.push(LatticeEdge {
+                start,
+                end,
+                text,
+                code_key,
+                kind: if is_all_open { EdgeKind::AbbrevPinyin } else { EdgeKind::ChineseWord },
+                base_cost: cost + penalty,
+                domain,
+                syllable_count: count,
+                is_fuzzy: false,
+                pronunciation_hint: None,
+            });
+        }
+    }
+}
+
+/// 从 `start_pos` 起的英文边：词典里的词、专名、`i` 开头的驼峰专名，以及整串是开头时的补全。
+/// 只收终点满足 `may_end_at` 的
+fn collect_english_edges(
+    start_pos: usize,
+    input: TypedPinyin<'_>,
+    lower_input: &str,
+    may_end_at: impl Fn(usize) -> bool,
+    lexicon: &CompiledLexicon,
+    out_edges: &mut Vec<LatticeEdge>,
+) {
+    let n = input.len();
+    let detector = PhonotacticDetector::global();
+    let (Some(lower_suffix), Some(orig_suffix)) = (lower_input.get(start_pos..), input.get(start_pos..)) else {
+        return;
+    };
+    if !orig_suffix.as_bytes()[0].is_ascii_alphabetic() {
+        return;
+    }
+
+    let starts_with_upper = orig_suffix.as_bytes()[0].is_ascii_uppercase();
+    let push_or_upgrade_eng = |edges: &mut Vec<LatticeEdge>,
+                               end_pos: usize,
+                               text: String,
+                               code_key: String,
+                               base_cost: f32,
+                               domain: DomainTag| {
+        if let Some(existing) = edges.iter_mut().find(|e| {
+            e.end == end_pos
+                && e.kind == EdgeKind::EnglishWord
+                && e.text.eq_ignore_ascii_case(&text)
+        }) {
+            if base_cost < existing.base_cost {
+                existing.text = text;
+                existing.code_key = code_key;
+                existing.base_cost = base_cost;
+                existing.domain = domain;
+            }
+            return;
+        }
+        edges.push(LatticeEdge {
+            start: start_pos,
+            end: end_pos,
+            text,
+            code_key,
+            kind: EdgeKind::EnglishWord,
+            base_cost,
+            domain,
+            syllable_count: 1,
+            is_fuzzy: false,
+            pronunciation_hint: None,
+        });
+    };
+
+    // 4.1 精确前缀匹配词典中的英文词（如 `rust`, `api`, `github`, `open`, `source`, `bug`）
+    for (matched_len, entry_ids) in lexicon.english_trie().common_prefix_search(lower_suffix) {
+        let end_pos = start_pos + matched_len;
+        if !may_end_at(end_pos) {
+            continue;
+        }
+        let raw_slice = &input[start_pos..end_pos];
+        let cluster_score = detector.english_cluster_score(raw_slice);
+
+        // 如果该英文词包含非拼音辅音簇（如 `rust` 含 `st`、`python` 含 `th`、`github` 含 `th/hb`）
+        // 或以大写字母引导，则给予强力的音系学英文奖励，使其在长句混输中击败碎片化拼音
+        let phonotactic_bonus = (cluster_score * 0.85).min(3.2)
+            + if starts_with_upper { 2.5 } else { 0.0 };
+
+        // 短英文词（2~3字母如 `ai`, `ui`, `ok`, `api`, `bug`, `app`）在长句中间若完全符合合法拼音，需略微克制，交由 Bigram 或场景提权决胜
+        let short_overlap_penalty = if matched_len <= 2 && !starts_with_upper && n > 2 {
+            2.6
+        } else if matched_len == 3 && cluster_score == 0.0 && !starts_with_upper && n > 3 {
+            0.85
+        } else {
+            0.0
+        };
+
+        for id in entry_ids.iter().take(4) {
+            let entry = lexicon.entry(id);
+            push_or_upgrade_eng(
+                out_edges,
+                end_pos,
+                entry.text().to_string(),
+                entry.flat_key().into_owned(),
+                (entry.cost() - phonotactic_bonus + short_overlap_penalty).max(0.2),
+                entry.domain(),
+            );
+        }
+    }
+
+    // 4.1b 扫描专有名词、数码品牌与互联网高频缩写补充树（如 `iPhone`, `iPad`, `AirPods`, `MacBook`, `WeChat`, `YouTube`, `URL`, `HDMI`）
+    for (matched_len, sup_ids) in crate::supplement::english_supplement_trie().common_prefix_search(lower_suffix) {
+        let end_pos = start_pos + matched_len;
+        if !may_end_at(end_pos) {
+            continue;
+        }
+        let raw_slice = &input[start_pos..end_pos];
+        let cluster_score = detector.english_cluster_score(raw_slice);
+        let phonotactic_bonus = (cluster_score * 0.85).min(3.2)
+            + if starts_with_upper { 2.5 } else { 0.0 };
+        let short_overlap_penalty = if matched_len <= 2 && !starts_with_upper && n > 2 {
+            2.6
+        } else if matched_len == 3 && cluster_score == 0.0 && !starts_with_upper && n > 3 {
+            0.85
+        } else {
+            0.0
+        };
+        for &id in sup_ids.iter().take(4) {
+            let sup = crate::supplement::english_supplement_entry(id);
+            push_or_upgrade_eng(
+                out_edges,
+                end_pos,
+                sup.text.to_string(),
+                sup.lower_key.to_string(),
+                (sup.cost - phonotactic_bonus + short_overlap_penalty).max(0.2),
+                sup.domain,
+            );
+        }
+    }
+
+    // 4.1c 英语高产形态构词规则：`i` + 词库已知英文词根 -> 驼峰专名 `i<Stem>`（如 `iMovie`, `iBook`, `iWork`, `iLife`, `iCare`, `iPhoto`）。
+    //      汉语拼音没有任何音节以 `i` 开头；当整词本身不在普通英文词典中（排除 `ideal`, `image`, `input` 等原生普通词），
+    //      且不处于前接汉字复韵母 `ai/ei/ui/oi` 内部时，自动合成规范驼峰词边。
+    if lower_suffix.starts_with('i')
+        && lower_suffix.len() >= 4
+        && (start_pos == 0
+            || !matches!(
+                lower_input.as_bytes()[start_pos - 1],
+                b'a' | b'e' | b'u' | b'o'
+            ))
+    {
+        for (stem_len, stem_ids) in lexicon.english_trie().common_prefix_search(&lower_suffix[1..]) {
+            if stem_len < 3 {
+                continue;
+            }
+            let whole_len = 1 + stem_len;
+            if !may_end_at(start_pos + whole_len) {
+                continue;
+            }
+            let whole_lower = &lower_suffix[..whole_len];
+            if crate::supplement::has_english_entry(lexicon, whole_lower) {
+                continue;
+            }
+            let Some(top_stem_id) = stem_ids.first() else {
+                continue;
+            };
+            let stem_entry = lexicon.entry(top_stem_id);
+            let stem_text = stem_entry.text();
+            if stem_entry.cost() > 16.5 || !stem_text.is_ascii() || stem_text.len() < 3 {
+                continue;
+            }
+            let mut chars = stem_text.chars();
+            let Some(first_ch) = chars.next() else {
+                continue;
+            };
+            if !first_ch.is_ascii_alphabetic() {
+                continue;
+            }
+            let camel = format!("i{}{}", first_ch.to_ascii_uppercase(), chars.as_str());
+            let end_pos = start_pos + whole_len;
+            let cluster_score = detector.english_cluster_score(&input[start_pos..end_pos]);
+            let phonotactic_bonus = (cluster_score * 0.85).min(3.2)
+                + if starts_with_upper { 2.0 } else { 0.8 };
+            push_or_upgrade_eng(
+                out_edges,
+                end_pos,
+                camel,
+                whole_lower.to_string(),
+                (stem_entry.cost().min(10.8) - phonotactic_bonus).max(0.5),
+                DomainTag::Tech,
+            );
+        }
+    }
+
+    // 4.2 句尾长英文前缀自动补全（如输入 `typesc` 自动补全 `TypeScript`、`iphon` 自动补全 `iPhone`）
+    if start_pos == 0 && n >= 4 && may_end_at(n) {
+        let mut prefix_cands: Vec<(f32, String, String, DomainTag)> = Vec::new();
+        for id in lexicon.english_trie().prefix_lookup(lower_suffix).iter().take(4) {
+            let entry = lexicon.entry(id);
+            if entry.flat_key().len() > n {
+                prefix_cands.push((
+                    entry.cost(),
+                    entry.text().to_string(),
+                    entry.flat_key().into_owned(),
+                    entry.domain(),
+                ));
+            }
+        }
+        for &id in crate::supplement::english_supplement_trie()
+            .prefix_lookup(lower_suffix)
+            .iter()
+            .take(4)
+        {
+            let sup = crate::supplement::english_supplement_entry(id);
+            if sup.lower_key.len() > n
+                && !prefix_cands
+                    .iter()
+                    .any(|(_, t, _, _)| t.eq_ignore_ascii_case(sup.text))
+            {
+                prefix_cands.push((
+                    sup.cost,
+                    sup.text.to_string(),
+                    sup.lower_key.to_string(),
+                    sup.domain,
+                ));
+            }
+        }
+        prefix_cands.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for (cost, text, code_key, domain) in prefix_cands.into_iter().take(4) {
+            out_edges.push(LatticeEdge {
+                start: 0,
+                end: n,
+                text,
+                code_key,
+                kind: EdgeKind::EnglishPrefixCompletion,
+                base_cost: cost + 1.5,
+                domain,
+                syllable_count: 1,
+                is_fuzzy: false,
+                pronunciation_hint: None,
+            });
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_chinese_edges<'a>(
     origin_start: usize,
@@ -1389,7 +1617,7 @@ fn collect_chinese_edges<'a>(
     typo_correction: bool,
     t9_mode: bool,
     in_embedded_english: &[bool],
-    input: &str,
+    input: TypedPinyin<'_>,
     spans_at: &[Vec<&'a SyllableSpan>],
     lexicon: &CompiledLexicon,
     out_edges: &mut Vec<LatticeEdge>,
@@ -1469,9 +1697,7 @@ fn collect_chinese_edges<'a>(
         // 在 Trie 上直接推进一个音节，若词库中根本不存在以该音节序列为前缀的词条，立即剪枝！
         if let Some(next_node) = lexicon.syllable_trie().advance_node(base_node, &sp.syllable) {
             let hit_ids = lexicon.syllable_trie().exact_entries(next_node);
-            let raw_span = &input[origin_start..sp.end];
-            let splits_single_syl =
-                syl_count >= 2 && crate::pinyin::is_unapostrophed_single_syllable(raw_span);
+            let splits_single_syl = syl_count >= 2 && input.is_single_syllable(origin_start, sp.end);
             // 无隔音符强拆合法单音节惩罚（如 `jie -> ji'e 饥饿`、`yue -> yu'e 余额`、`tuan -> tu'an 图案`）：
             // 适度回补词库构建期对双音节词预扣的长度加成，使高频单音节字（接/解…、越/月/约/乐、先/现、团）稳居前排，
             // 同时让常用拆分词（饥饿、余额、西安、提案、企鹅）保留在靠后的合理位置而不被挤没；
@@ -1542,10 +1768,14 @@ fn collect_chinese_edges<'a>(
                 };
                 // 多音节词条的纠错惩罚校准到 AIMELX03 百万词尺度（`cost < 13.8`，对应 `wt >= ~2500`，涵盖「趁现在」「豪绅」「公家」「分账」）：
                 // 当起始位置已存在精确多音节词条，或同一词累计了 2 次以上模糊音替换时，不给模糊音打折，杜绝「呈现再爱」「辞工甲方的」「骑缝章」反超精确输入
+                // 双拼一律不打折。全拼的一串字母能切出好几种准确词，这里几乎总是有；双拼的切法是定的，常常没有，
+                // 打折的话模糊音会顶掉准确的词（11,702 句不打折多对 15 句、一句没变差；敲错平翘舌、前后鼻音的 1,000 句
+                // 首选对 390 句，全拼 393 句，打折 399 句）
                 let has_common_exact_word_at_origin = new_fuzzy > 0.0
-                    && out_edges
-                        .iter()
-                        .any(|e| !e.is_fuzzy && e.syllable_count >= 2 && e.base_cost < 13.6);
+                    && (input.has_units()
+                        || out_edges
+                            .iter()
+                            .any(|e| !e.is_fuzzy && e.syllable_count >= 2 && e.base_cost < 13.6));
                 let has_common_exact_same_span = adj_valid_used
                     && out_edges.iter().any(|e| {
                         !e.is_fuzzy && e.end == sp.end && e.syllable_count >= 2
@@ -1711,9 +1941,7 @@ fn collect_chinese_edges<'a>(
                 };
                 if syl_count >= 2 {
                     let hit_ids = lexicon.syllable_trie().exact_entries(nb_node);
-                    let raw_span = &input[origin_start..sp.end];
-                    let splits_single_syl =
-                        crate::pinyin::is_unapostrophed_single_syllable(raw_span);
+                    let splits_single_syl = input.is_single_syllable(origin_start, sp.end);
                     if !hit_ids.is_empty() && !splits_single_syl {
                         let has_common_exact_same_span = out_edges.iter().any(|e| {
                             !e.is_fuzzy && e.end == sp.end && e.syllable_count >= 2
@@ -1766,6 +1994,36 @@ fn collect_chinese_edges<'a>(
                 );
             }
         }
+    }
+
+    if input.has_units() {
+        // 双拼：最后一个音节只敲了第一个键时补全（`nih` 你好）。敲完了的音节不再往长里猜
+        if let Some(syllables) = input.open_syllables(effective_pos, n).filter(|_| depth >= 1 && accum_fuzzy == 0.0) {
+            let trie = lexicon.syllable_trie();
+            let mut words: Vec<_> = syllables
+                .iter()
+                .filter_map(|syllable| trie.advance_node(base_node, syllable))
+                .flat_map(|node| trie.exact_entries(node))
+                .map(|id| lexicon.entry(id))
+                .map(|entry| (calibrated_exact_word_cost(lexicon, entry.text(), syl_count, entry.cost()), entry))
+                .collect();
+            words.sort_by(|a, b| a.0.total_cmp(&b.0));
+            for (cost, entry) in words.into_iter().take(8) {
+                out_edges.push(LatticeEdge {
+                    start: origin_start,
+                    end: n,
+                    text: entry.text().to_string(),
+                    code_key: entry.syllable_key().to_string(),
+                    kind: EdgeKind::ChineseWord,
+                    base_cost: cost + 0.95,
+                    domain: entry.domain(),
+                    syllable_count: syl_count,
+                    is_fuzzy: false,
+                    pronunciation_hint: None,
+                });
+            }
+        }
+        return;
     }
 
     // 多音节词末尾不完整音节/声母补全（如 `keyiyouhuadedif` 中的 `di` + `f` -> `地方`，`zenm` -> `怎么`，`weishenm` -> `为什么`，`zenmy` -> `怎么样`）
@@ -2008,7 +2266,7 @@ fn collect_chinese_edges_from_sep<'a>(
     sep_node: u32,
     depth: usize,
     base_penalty: f32,
-    input: &str,
+    input: TypedPinyin<'_>,
     spans_at: &[Vec<&'a SyllableSpan>],
     lexicon: &CompiledLexicon,
     out_edges: &mut Vec<LatticeEdge>,
@@ -2138,7 +2396,7 @@ pub(crate) fn calibrated_exact_word_cost(
 /// 2) 对因静态单字/双字频排名靠后而被 `take_limit` 截断的精确候选，只要与相邻边存在统计 Bigram 支撑
 ///    或与前序 `V了/V过/V完/V着` 组成词库真高频离合词（`cost < 12.6`），即自动接回晶格图，不再依赖硬编码单字白名单。
 fn rescue_pruned_edges_with_bigrams(
-    input: &str,
+    input: TypedPinyin<'_>,
     spans_at: &[Vec<&SyllableSpan>],
     lexicon: &CompiledLexicon,
     edges_from: &mut [Vec<LatticeEdge>],
@@ -2410,8 +2668,7 @@ fn rescue_pruned_edges_with_bigrams(
                         if sp2.fuzzy_penalty > 0.0 || sp2.end > n {
                             continue;
                         }
-                        let raw_span = &input[start_pos..sp2.end];
-                        if crate::pinyin::is_unapostrophed_single_syllable(raw_span) {
+                        if input.is_single_syllable(start_pos, sp2.end) {
                             continue;
                         }
                         let Some(nd2) = syl_trie.advance_node(sep_nd, &sp2.syllable) else {
@@ -2478,7 +2735,7 @@ fn rescue_pruned_edges_with_bigrams(
 /// 当存在光标前上文 `context_tail` 时，在句首 `pos = 0` 打捞与上文有强二元语法支撑、但因句首 `take_limit = 4` 被截断的单字
 /// （例如上文为「尾款」、输入 `fuleba` 时自动打捞「付」）。
 pub(crate) fn rescue_start_edges_with_context(
-    input: &str,
+    input: TypedPinyin<'_>,
     lexicon: &CompiledLexicon,
     context_tail: &[String],
     edges_at_0: &mut Vec<LatticeEdge>,
@@ -2486,7 +2743,7 @@ pub(crate) fn rescue_start_edges_with_context(
     if context_tail.is_empty() || lexicon.bigram_count() == 0 || input.len() <= 6 {
         return;
     }
-    let spans = extract_syllable_spans(input, &FuzzyPinyinConfig::default(), ShuangpinScheme::None);
+    let spans = input.syllable_spans(&FuzzyPinyinConfig::default());
     let syl_trie = lexicon.syllable_trie();
     let mut to_add: Vec<LatticeEdge> = Vec::new();
     for sp in spans.iter().filter(|sp| sp.start == 0 && !sp.is_abbrev && sp.fuzzy_penalty == 0.0) {

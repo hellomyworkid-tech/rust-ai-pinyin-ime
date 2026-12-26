@@ -8,7 +8,8 @@
 //! 3. 用户输入正确读音时（如 `huntun` -> `馄饨`、`juese` -> `角色`）不走本表，不显示冗余读音提示。
 
 use crate::lattice::{EdgeKind, LatticeEdge};
-use crate::pinyin::{is_unapostrophed_single_syllable, SyllableSpan};
+use crate::pinyin::SyllableSpan;
+use crate::shuangpin::TypedPinyin;
 use ime_lexicon::{DomainTag, FlatTrie};
 use std::collections::HashMap;
 use std::sync::LazyLock;
@@ -314,7 +315,7 @@ pub fn is_near_synonym_misread(misread_key: &str, text: &str) -> bool {
 /// 从 `origin_start` 出发沿精确全拼音节步（`fuzzy_penalty == 0.0`）检索常见易错音词条并注入晶格图。
 pub fn collect_misread_edges(
     origin_start: usize,
-    input: &str,
+    input: TypedPinyin<'_>,
     spans_at: &[Vec<&SyllableSpan>],
     out_edges: &mut Vec<LatticeEdge>,
 ) {
@@ -326,7 +327,7 @@ fn collect_dfs(
     pos: usize,
     curr_node: u32,
     depth: usize,
-    input: &str,
+    input: TypedPinyin<'_>,
     spans_at: &[Vec<&SyllableSpan>],
     out_edges: &mut Vec<LatticeEdge>,
 ) {
@@ -361,8 +362,7 @@ fn collect_dfs(
         };
         let hit_ids = &trie.nodes[next_node as usize].exact_entries;
         if !hit_ids.is_empty() {
-            let raw_span = &input[origin_start..sp.end];
-            let splits_single_syl = syl_count >= 2 && is_unapostrophed_single_syllable(raw_span);
+            let splits_single_syl = syl_count >= 2 && input.is_single_syllable(origin_start, sp.end);
             if !splits_single_syl {
                 let best_exact_cost = out_edges
                     .iter()

@@ -861,6 +861,7 @@ final class KeyboardViewController: UIInputViewController {
         config.split = split
         config.nineKey = nineKey
         config.t9SideRailMode = t9RailMode
+        config.shuangpin = chinese ? settings.activeShuangpinScheme : nil
         config.isComposing = composing
         rootView.keyboard.apply(config)
 
@@ -1360,21 +1361,26 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
         render()
     }
 
-    func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectKeyboardLayout layout: IMESettings.KeyboardLayoutMode) {
+    func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectInputMode mode: IMESettings.PinyinInputMode) {
         guard panelAcceptsTouches else { return }
         feedback.keyDown()
         panelNotice = nil
         settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
-        guard settings.keyboardLayout != layout else { return }
-        settings.keyboardLayout = layout
+        guard settings.inputMode != mode else { return }
+        settings.inputMode = mode
         settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         input.apply(settings)
-        if layout == .nineKey && !traits.startsInEnglish && !input.isChineseMode {
+        // 九宫格和双拼的键面只在中文下才有
+        if mode != .full && !traits.startsInEnglish && !input.isChineseMode {
             input.toggleLanguage()
         }
         page = .letters
         shift.reset()
-        panelNotice = layout == .nineKey ? "已切换为九宫格拼音" : "已切换为 26 键全键盘"
+        switch mode {
+        case .full: panelNotice = "已切换为 26 键全拼"
+        case .shuangpin: panelNotice = "已切换为\(settings.shuangpinScheme.title)"
+        case .nineKey: panelNotice = "已切换为九宫格拼音"
+        }
         render()
     }
 
@@ -1395,7 +1401,7 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
         case .emoji:
             settings.emojiCandidates.toggle()
         case .typoCorrection:
-            guard settings.keyboardLayout != .nineKey else { return }
+            guard settings.inputMode == .full else { return }
             settings.fuzzy.typoCorrection.toggle()
         case .keyClickSound:
             settings.keyClickSound.toggle()

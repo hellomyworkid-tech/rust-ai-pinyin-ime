@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 输入设置：键盘布局、折叠屏适配、拼音与纠错（模糊音收进二级页）、表情候选及按键反馈。
+/// 输入设置：键盘布局与拼音方案、折叠屏适配、拼音与纠错（模糊音收进二级页）、表情候选及按键反馈。
 struct InputSettingsView: View {
     @EnvironmentObject private var settings: SettingsStore
 
@@ -13,10 +13,19 @@ struct InputSettingsView: View {
                 }
                 .pickerStyle(.segmented)
                 .accessibilityIdentifier("picker-keyboardLayout")
+
+                Picker("拼音方案", selection: settings.binding(\.pinyinScheme)) {
+                    Text("全拼").tag(IMESettings.ShuangpinScheme?.none)
+                    ForEach(IMESettings.ShuangpinScheme.allCases, id: \.self) { scheme in
+                        Text(scheme.title).tag(IMESettings.ShuangpinScheme?.some(scheme))
+                    }
+                }
+                .disabled(settings.settings.keyboardLayout == .nineKey)
+                .accessibilityIdentifier("picker-pinyinScheme")
             } header: {
                 Text("键盘布局")
             } footer: {
-                Text("也可随时点击键盘左上角齿轮按钮切换全键盘与九宫格。九宫格模式下切换到英文，或进入网址、邮箱、密码输入框时，会自动切回 26 键英文全键盘。")
+                Text("双拼仅用于全键盘。也可随时点击键盘左上角齿轮按钮切换全拼、双拼与九宫格。九宫格模式下切换到英文，或进入网址、邮箱、密码输入框时，会自动切回 26 键英文全键盘。")
             }
 
             Section {
@@ -72,7 +81,7 @@ struct InputSettingsView: View {
             } header: {
                 Text("拼音与纠错")
             } footer: {
-                Text("韵母字母打反仅用于 26 键全键盘的邻键与字母顺序手误纠正；九宫格模式使用模糊音与音节筛选栏。")
+                Text("韵母字母打反仅用于全拼，纠正邻键与字母顺序的手误；双拼和九宫格使用模糊音。")
             }
 
             Section {

@@ -65,6 +65,8 @@ final class KeyView: UIView {
         var badgeSuffix: String? = nil
         /// 键帽顶部的上划副符号提示
         var subTitle: String? = nil
+        /// 双拼：标在字母下面的声母和韵母
+        var shuangpin: ShuangpinKeymap.Key? = nil
         var symbolName: String?
         var fontSize: CGFloat
         var subFontSize: CGFloat = 10.5
@@ -78,6 +80,8 @@ final class KeyView: UIView {
     private let subLabel = UILabel()
     private let label = UILabel()
     private let icon = UIImageView()
+    /// 只有用双拼时才创建
+    private var shuangpinLabel: UILabel?
     private(set) var face: Face?
 
     var isPressed = false {
@@ -91,6 +95,7 @@ final class KeyView: UIView {
             let alpha: CGFloat = isTrackpadDimmed ? 0 : 1
             subLabel.alpha = alpha
             label.alpha = alpha
+            shuangpinLabel?.alpha = alpha
             icon.alpha = alpha
         }
     }
@@ -134,6 +139,7 @@ final class KeyView: UIView {
         self.accessibilityHint = accessibilityHint
         guard newFace != face else { return }
         let layoutChanged = (newFace.subTitle != nil) != (face?.subTitle != nil)
+            || (newFace.shuangpin != nil) != (face?.shuangpin != nil)
             || newFace.fontSize != face?.fontSize
             || newFace.subFontSize != face?.subFontSize
             || newFace.symbolName != face?.symbolName
@@ -144,6 +150,11 @@ final class KeyView: UIView {
         if newFace.subTitle != nil {
             subLabel.font = KeyTypography.font(ofSize: newFace.subFontSize, weight: .regular, for: newFace.subTitle)
         }
+
+        if newFace.shuangpin != nil, shuangpinLabel == nil {
+            shuangpinLabel = makeShuangpinLabel()
+        }
+        shuangpinLabel?.isHidden = newFace.shuangpin == nil
 
         label.isHidden = newFace.title == nil
         if let name = newFace.symbolName,
@@ -158,10 +169,33 @@ final class KeyView: UIView {
         updateColors()
     }
 
+    private func makeShuangpinLabel() -> UILabel {
+        let new = UILabel()
+        new.textAlignment = .center
+        new.adjustsFontSizeToFitWidth = true
+        // 375 点宽的手机上「iang uang」要缩到七成多；窄体字越小字距越宽，不是按比例缩的
+        new.minimumScaleFactor = 0.7
+        new.baselineAdjustment = .alignCenters
+        new.alpha = isTrackpadDimmed ? 0 : 1
+        addSubview(new)
+        return new
+    }
+
     override func layoutSubviews() {
         super.layoutSubviews()
-        if face?.subTitle != nil {
-            let compact = bounds.height < 36
+        let compact = bounds.height < 36
+        if face?.shuangpin != nil {
+            // 从上到下：上划符号、字母、韵母
+            let top: CGFloat = compact ? 0.5 : 1.5
+            let subHeight: CGFloat = compact ? 9 : 12
+            let finalsHeight: CGFloat = compact ? 9.5 : 11.5
+            let width = max(0, bounds.width - 2)
+            subLabel.frame = CGRect(x: 1, y: top, width: width, height: subHeight)
+            let finalsTop = bounds.height - finalsHeight - (compact ? 0.5 : 2)
+            shuangpinLabel?.frame = CGRect(x: 1, y: finalsTop, width: width, height: finalsHeight)
+            let letterTop = top + subHeight - 1
+            label.frame = CGRect(x: 1, y: letterTop, width: width, height: max(0, finalsTop + 1 - letterTop))
+        } else if face?.subTitle != nil {
             let subTop: CGFloat = compact ? 1.5 : 2.5
             let subHeight: CGFloat = compact ? 10 : 13
             subLabel.frame = CGRect(x: 2, y: subTop, width: max(0, bounds.width - 4), height: subHeight)
@@ -215,7 +249,26 @@ final class KeyView: UIView {
             label.font = KeyTypography.font(ofSize: face.fontSize, weight: .regular, for: face.title)
             label.textColor = foreground
         }
+        if let key = face.shuangpin {
+            shuangpinLabel?.attributedText = shuangpinText(for: key, fontSize: face.subFontSize - 0.5, initialColor: foreground)
+        }
         icon.tintColor = foreground
         layer.shadowColor = KeyboardTheme.keyShadow.resolvedColor(with: traitCollection).cgColor
+    }
+
+    /// 「zh ui ü」：声母和字母一个颜色，韵母浅一些。用窄体，最长的「iang uang」也在一行里
+    private func shuangpinText(for key: ShuangpinKeymap.Key, fontSize: CGFloat, initialColor: UIColor) -> NSAttributedString {
+        let text = NSMutableAttributedString()
+        if let initial = key.initial {
+            text.append(NSAttributedString(string: initial + " ", attributes: [
+                .font: UIFont.systemFont(ofSize: fontSize, weight: .medium, width: .condensed),
+                .foregroundColor: initialColor,
+            ]))
+        }
+        text.append(NSAttributedString(string: key.finals.joined(separator: " "), attributes: [
+            .font: UIFont.systemFont(ofSize: fontSize, weight: .regular, width: .condensed),
+            .foregroundColor: KeyboardTheme.keyHintText,
+        ]))
+        return text
     }
 }

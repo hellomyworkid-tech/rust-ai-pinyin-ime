@@ -193,6 +193,22 @@ private struct PinyinSettingsTab: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
+                GroupBox("拼音输入") {
+                    HStack {
+                        Text("拼音方案")
+                        Spacer()
+                        Picker("", selection: $settings.input.pinyinScheme) {
+                            Text("全拼").tag("")
+                            ForEach(MacRustEngine.shuangpinSchemes) { scheme in
+                                Text(scheme.name).tag(scheme.id)
+                            }
+                        }
+                        .labelsHidden()
+                        .fixedSize()
+                    }
+                    .padding(8)
+                }
+
                 GroupBox("模糊音与容错纠错") {
                     VStack(alignment: .leading, spacing: 10) {
                         LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], alignment: .leading, spacing: 10) {
@@ -206,7 +222,8 @@ private struct PinyinSettingsTab: View {
                             Toggle("f ↔ h", isOn: $settings.fuzzy.fH)
                         }
                         Divider()
-                        Toggle("键盘相邻键误触容错（QWERTY 纠错，保持精确输入绝对优先）", isOn: $settings.fuzzy.typoCorrection)
+                        Toggle("键盘相邻键误触容错（仅用于全拼，保持精确输入绝对优先）", isOn: $settings.fuzzy.typoCorrection)
+                            .disabled(!settings.input.pinyinScheme.isEmpty)
                     }
                     .padding(8)
                 }

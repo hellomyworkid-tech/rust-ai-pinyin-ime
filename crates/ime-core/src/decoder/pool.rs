@@ -190,7 +190,7 @@ pub(super) fn collect_full_candidates(
         let syllable_spans = effective_edges
             .iter()
             .filter(|e| !e.text.is_empty())
-            .flat_map(|e| split_edge_into_syllables(&lattice.input, e))
+            .flat_map(|e| split_edge_into_syllables(lattice.typed(), e))
             .collect();
 
         // 在整句去重后、候选池截断前校正，连打和上文接续共用同一判定。
@@ -928,6 +928,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
     alt_sentences: Vec<Candidate>,
 ) -> (f32, f32) {
     let lattice = ctx.lattice;
+    let typed = lattice.typed();
     let lexicon = ctx.lexicon;
     let user_dict = ctx.user_dict;
     let pinned_segments = ctx.pinned_segments;
@@ -1036,11 +1037,14 @@ pub(super) fn append_prefix_and_fallback_candidates(
     };
     // 判断从 `unpinned_start` 起是否存在全拼多字母音节或全拼词组；
     // 若不存在（例如用户输入 `wzj` 等纯简拼串），则允许局部前缀简拼词（如 `wz` -> 我在/文章/位置/完整）进入前缀候选
-    let has_full_pinyin_at_start = prefix_edges.iter().any(|e| {
-        !e.is_fuzzy
-            && (e.kind == EdgeKind::ChineseWord
-                || (e.kind == EdgeKind::ChineseChar && e.end > unpinned_start + 1))
-    });
+    let has_full_pinyin_at_start = match typed.unit_at(unpinned_start) {
+        Some(unit) => !unit.is_open(),
+        None => prefix_edges.iter().any(|e| {
+            !e.is_fuzzy
+                && (e.kind == EdgeKind::ChineseWord
+                    || (e.kind == EdgeKind::ChineseChar && e.end > unpinned_start + 1))
+        }),
+    };
 
     // 补齐首音节在词库中的全部同音单字（或简拼首字母对应的全部常用单字）
     let first_syl_end = candidates
@@ -1063,13 +1067,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
     if let Some(syl_end) = first_syl_end {
         if syl_end > unpinned_start && syl_end <= n {
             let lower_syl = lattice.input[unpinned_start..syl_end].to_ascii_lowercase();
-            let canon_syl = crate::pinyin::canonical_syllable(&lower_syl);
-            let exact = lexicon.syllable_trie().exact_lookup(canon_syl);
-            let (lookup_ids, is_abbrev_initial) = if exact.is_empty() && lower_syl.len() == 1 {
-                (lexicon.abbrev_trie().exact_lookup(&lower_syl), true)
-            } else {
-                (exact, false)
-            };
+            let (lookup_ids, is_abbrev_initial) = typed.char_ids(unpinned_start, syl_end, lexicon);
             for id in lookup_ids {
                 let entry = lexicon.entry(id);
                 let entry_text = entry.text();
@@ -1106,15 +1104,12 @@ pub(super) fn append_prefix_and_fallback_candidates(
                 .unwrap_or(n);
             if syl_end == gap_end
                 && syl_end > unpinned_start + 1
-                && crate::pinyin::is_unapostrophed_single_syllable(
-                    &lattice.input[unpinned_start..syl_end],
-                )
+                && typed.is_single_syllable(unpinned_start, syl_end)
             {
                 for short_end in ((unpinned_start + 1)..syl_end).rev() {
                     let short_raw = &lattice.input[unpinned_start..short_end];
-                    let rem_raw = &lattice.input[short_end..syl_end];
-                    if !crate::pinyin::is_unapostrophed_single_syllable(short_raw)
-                        || !crate::pinyin::is_unapostrophed_single_syllable(rem_raw)
+                    if !typed.is_single_syllable(unpinned_start, short_end)
+                        || !typed.is_single_syllable(short_end, syl_end)
                     {
                         continue;
                     }
@@ -1236,9 +1231,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
         let splits_first_single_syl = edge.kind == EdgeKind::ChineseWord
             && edge.syllable_count >= 2
             && first_syl_end == Some(edge.end)
-            && crate::pinyin::is_unapostrophed_single_syllable(
-                &lattice.input[edge.start..edge.end],
-            );
+            && typed.is_single_syllable(edge.start, edge.end);
         if is_single_cjk || splits_first_single_syl {
             if is_single_cjk {
                 if let Some(syl_end) = first_syl_end {
@@ -1498,7 +1491,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
             return false;
         }
         let is_full_input = edge.start == 0 && edge.end == n;
-        let syl_spans = split_edge_into_syllables(&lattice.input, edge);
+        let syl_spans = split_edge_into_syllables(typed, edge);
         let tag = if edge.is_fuzzy {
             format!("[纠错 {}]", edge.code_key)
         } else if is_full_input && edge.pronunciation_hint.is_some() {
@@ -1752,6 +1745,7 @@ pub(super) fn apply_post_ranking_policies(
     max_beam_cost: f32,
 ) {
     let lattice = ctx.lattice;
+    let typed = lattice.typed();
     let lexicon = ctx.lexicon;
     let user_dict = ctx.user_dict;
     let config = ctx.config;
@@ -1764,8 +1758,7 @@ pub(super) fn apply_post_ranking_policies(
     // 拼音纠错备选位（Fuzzy Error-Correction Slot）：
     // 只为「整串对应一个完整词语（≥2 字）」的纠错项保留 1 个第一页位置（第 3 位），
     // 不为长句或单字（含单个合法完整音节）纠错占位，避免把正确输入的同音字词挤出第一页。
-    let whole_input_is_single_syl =
-        crate::pinyin::is_unapostrophed_single_syllable(&lattice.input);
+    let whole_input_is_single_syl = typed.is_single_syllable(0, n);
     let has_fuzzy_in_top3 = candidates
         .iter()
         .take(3)
@@ -1811,7 +1804,8 @@ pub(super) fn apply_post_ranking_policies(
     // 若整个输入串（3~12字母）恰好命中高频英文词表（如 `api`, `data`, `main`, `nice`, `bug`, `app`, `ssh`, `ssd`, `bilibili`）
     // 且第一候选为中文，则强制将该英文词提升至至多第 2 候选位（下标 1）。本来就在第 2 位的也打上标签：
     // 后面大模型换首选、移动其他整句时，凭标签让它留在第 2 位
-    if config.golden_second_slot_english && (3..=12).contains(&n) && candidates.len() >= 2 {
+    let may_be_english = typed.may_be_english(0, n);
+    if config.golden_second_slot_english && may_be_english && (3..=12).contains(&n) && candidates.len() >= 2 {
         let lower_key = lattice.input.to_ascii_lowercase();
         if let Some(eng_word) = crate::supplement::best_english_exact_text(lexicon, &lower_key) {
             if candidates[0].text != eng_word {
@@ -1832,6 +1826,7 @@ pub(super) fn apply_post_ranking_policies(
     //    在全长候选之后附带原样 `iphone` 备选（对齐主流输入法 `1. iPhone  2. iphone` 体验，且 `final_score < 89.5` 不干扰大模型池）；
     // 2) 当整串输入具备显著非拼音英文特征（以 `i/u/v` 开头或含强英文辅音簇）且列表中尚无原样英文串时，确保提供原样英文候选兜底。
     if pinned_segments.is_empty()
+        && may_be_english
         && (2..=28).contains(&n)
         && lattice.input.bytes().all(|b| b.is_ascii_alphanumeric())
         && lattice.input.bytes().any(|b| b.is_ascii_alphabetic())
@@ -1927,13 +1922,13 @@ pub(super) fn apply_post_ranking_policies(
             candidates.insert(0, item);
         }
     } else if pinned_segments.is_empty() {
-        let norm_input = crate::user_dict::UserDict::normalize_key(&lattice.input);
-        let mut user_recs = user_dict.top_user_records(&lattice.input);
+        let initial_count = typed.initial_count();
+        let mut user_recs = typed.user_records(user_dict);
         let mut jianpin_set = HashSet::new();
         let mut assoc_jp_recs = Vec::new();
-        for jrec in user_dict.top_jianpin_records(&lattice.input) {
+        for jrec in typed.user_records_by_initials(user_dict) {
             let is_longer_jp_prefix =
-                !jrec.text.is_ascii() && jrec.text.chars().count() > norm_input.len();
+                !jrec.text.is_ascii() && jrec.text.chars().count() > initial_count;
             if is_longer_jp_prefix {
                 if !assoc_jp_recs.iter().any(|r: &crate::user_dict::UserWordRecord| r.text == jrec.text) {
                     assoc_jp_recs.push(jrec);
@@ -1947,7 +1942,7 @@ pub(super) fn apply_post_ranking_policies(
         }
         // 敲的已经是完整的英文词：以前用过的更长的词（敲 `git`，用过 GitHub）不晋升
         let mut longer_words = Vec::new();
-        for prec in user_dict.top_prefix_records(&lattice.input) {
+        for prec in typed.user_records_by_beginning(user_dict) {
             if ctx.typed_english_word && prec.text.is_ascii() {
                 longer_words.push(prec);
                 continue;
@@ -1971,7 +1966,7 @@ pub(super) fn apply_post_ranking_policies(
                     candidates.insert(0, item);
                 } else {
                     let split_syls =
-                        split_raw_pinyin_to_char_spans(&lattice.input, 0, n, &urec.text);
+                        split_raw_pinyin_to_char_spans(typed, 0, n, &urec.text);
                     let fallback_syls = split_syls.unwrap_or_else(|| {
                         candidates
                             .first()
@@ -2174,9 +2169,7 @@ fn promote_exact_over_fuzzy(
             .segments
             .iter()
             .any(|s| s.chars().count() == 1 && !s.is_ascii());
-        let clean_full = crate::pinyin::can_segment_as_clean_full_syllables(
-            &lattice.input.to_ascii_lowercase(),
-        );
+        let clean_full = lattice.typed().is_all_full_syllables();
         if let Some(pos) = candidates.iter().position(|c| {
             should_protect_exact_over_fuzzy(
                 c,

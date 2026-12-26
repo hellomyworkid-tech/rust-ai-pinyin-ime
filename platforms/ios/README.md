@@ -25,6 +25,7 @@ Keyboard/
     IMEEngine.swift              界面与引擎之间唯一的边界（协议）
     RustEngine.swift             真引擎：C 接口 + JSON；回调一律转回主线程
     IMEEngineJSON.swift          引擎 JSON 的解码（以 Tests/Fixtures 为准）
+    ShuangpinKeymap.swift        引擎里双拼方案的键位表，键帽上标声母和韵母用
     EngineFactory.swift          唯一创建引擎的地方：按「App 下载的完整词库 → 调试构建自带的完整词库 →
                                  包里的基础词库」找词库，建 RustEngine；都没有或建不起来时 Release 用
                                  PassthroughEngine（只能打英文，不显示假候选），调试构建用 MockEngine
@@ -61,8 +62,18 @@ Keyboard/
 - **个人词库**：在键盘自己的容器里（`Application Support/AIPinyin/user_dict.json`），每段输入结束后
   后台写回。键盘每次出现时调用 `reloadUserDictionaryIfChanged()`：别的宿主里的键盘进程写过就重新读入，
   免得这里下次写盘把那边学到的词盖掉。
+- **双拼**：只管 26 键，九宫格和英文不受影响。设置（`shuangpin`、`shuangpinScheme`）作为 `pinyin_scheme` 交给引擎，
+  引擎（`crates/ime-session/src/shuangpin.rs`）把每两个按键换成一个全拼音节再解码。返回的视图和全拼一样：音节条显示全拼，
+  音节的 `start` / `end` 和 `cursorBytePos` 是全拼里的位置；退格删一个按键。个人词库按全拼记，换了方案仍然认得。
+  模糊音照常；拼写纠错认的是全拼字母，用双拼时不起作用。
+  - 按键正好也是英文词时，读得成通顺中文的中文在前、英文第二，读不成的英文在前（`home`、`the`）；
+    只有一个音节时总是中文在前（`ai` → 爱、AI）。整串都能按双拼读通时，不再猜开头是不是小写的英文：
+    「Mac 电脑」先打 `mac` 选词，再打 `dmnc`。
+  - 加一种方案：在 `crates/ime-core/src/shuangpin.rs` 里加一张键位表，放进 `SCHEMES`；再在 `IMESettings.ShuangpinScheme`
+    里加上它的 id 和名字（`ShuangpinTests` 核对两边一致；Mac 的偏好设置直接读引擎的列表）。
+    有韵母在 `;` 上的方案（微软双拼），iPhone 键盘还要加上这个键。
 - **设置与快捷面板**：App 写 App Group 里的 `settings.json`；键盘空闲工具栏左上角提供两级防误触快捷设置入口（展开键盘内
-  `QuickSettingsPanelView`，可直接切换 AI 选词模式、候选表情、拼写纠错、按键音与触感反馈，也可点击「打开 AI 拼音」经
+  `QuickSettingsPanelView`，可直接切换 AI 选词模式、全拼 / 双拼 / 九宫格、候选表情、拼写纠错、按键音与触感反馈，也可点击「打开 AI 拼音」经
   `aipinyin://` URL scheme 跳转到主应用对应页面）。开启「允许完全访问」时键盘直接写回 `settings.json`，主应用回到前台自动刷新；
   未开启完全访问时退回写入键盘容器内的 `settings_override.json`，读取时按修改时间与 `settings.json` 取较新的一份。逐个字段解码：
   缺字段、读不懂的值只让那一个字段回到默认值（加字段的新版本照样读得懂旧文件）。
@@ -305,9 +316,9 @@ xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyin \
 | 变量 | 用在哪 | 没有设置时 |
 | --- | --- | --- |
 | `TEST_RUNNER_IME_LLM_TEST_MODEL` | `RustEngineAITests` 的本地模型测试：经 `LocalModelLoader` 加载 GGUF，在「我对天发誓这是我的」后打 shiyan，模型把「誓言」排到首位；再模拟内存警告卸载 | 这条测试跳过 |
-| `TEST_RUNNER_HOST_TEST_MODEL`（可选 `TEST_RUNNER_HOST_TEST_MODEL_ID`，默认 Qwen2.5） | `KeyboardSmokeTests.testLocalModelPicksByContext`：`HostTestSetup` 把模型拷进 App Group 的模型目录、选中它，键盘真的在扩展进程里加载 | 这条测试跳过 |
+| `TEST_RUNNER_HOST_TEST_MODEL`（可选 `TEST_RUNNER_HOST_TEST_MODEL_ID`，默认 Qwen2.5） | `KeyboardSmokeTests.testLocalModelPicksByContext`：`HostTestSetup` 把模型拷进 App Group 的模型目录、选中它，键盘真的在扩展进程里加载；`ShuangpinUITests` 里的同名测试用双拼再试一次 | 这两条测试跳过 |
 | `TEST_RUNNER_HOST_TEST_EARLIER_MODEL` | 键盘的更新提示（`testUpdateNoticeComesBeforePredictions`、`testUpdateNoticeOpensAIPage`）：旧版模型文件的路径，比如官方的 `qwen2.5-0.5b-instruct-q4_k_m.gguf` | 这两条测试跳过 |
-| `TEST_RUNNER_SCREENSHOT_DIR` | 两组 UI 测试的截图目录 | 不写截图 |
+| `TEST_RUNNER_SCREENSHOT_DIR` | UI 测试的截图目录 | 不写截图 |
 
 单元测试里和引擎有关的部分：
 
@@ -315,6 +326,7 @@ xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyin \
   设置、上文、个人词库存取和跨引擎重新读入、按键耗时；
 - `RustEngineAITests`：真引擎上的 AI。宿主选词那条路把 Apple 模型换成 `FakeChoiceModel`
   （请求、作答、重排、作废通知、上屏后选词器立即停下、浏览候选时压着的结果），本地模型那条路用上面的 GGUF；
+- `ShuangpinTests`：双拼的设置与引擎的方案表一致、打字与退格、键帽标注（各种宽度下都放得下）、快捷面板；
 - `InputControllerTests` / `MockEngineTests` / `AIWiringTests` / `AppleModelChooserTests`：按键规则、假引擎、
   AI 接线（换模型、加载失败、模式切换都不留模型）、选词调度，用记录型假引擎和假模型，不依赖词库。
 
@@ -331,6 +343,8 @@ UI 测试里，宿主 App 以 `-hostTest` 启动时 `HostTestSetup` 先把设置
   点着已选定的音节按退格，撤销那里的选字。在候选栏里选前缀词（「他的名字」）仍是逐段选词：接着选剩下的部分。
 - `AppWalkthroughTests`（12 条）：宿主 App 逐屏截图（`build/screenshots/app/`）、下载暂停 / 继续 / 完成 / 删除、换成新版模型文件、换下载源、
   失败、大小不符、蜂窝网络提醒、空间不足，以及首页试打字框里键盘照常工作。
+
+- `ShuangpinUITests`（3 条）：在快捷面板和「输入设置」里切换双拼，打字、退格、点音节改写、中英切换、切回全拼，本地模型按上文选词。
 
 XCUITest 能直接看到键盘扩展里的键（`app.keys["q"]`、`app.buttons["你好"]`），靠的是键和候选的无障碍标签。
 截图（浅色 / 深色，空闲 / 输入中，数字页、符号页、候选网格、音节选词、AI 标记、本地模型、横屏）在 `build/screenshots/`。

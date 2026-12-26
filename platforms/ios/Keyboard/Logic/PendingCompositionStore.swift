@@ -16,7 +16,8 @@ final class PendingCompositionStore {
         let returnKeyTypeRaw: Int
         let contextTail: String
         let savedAt: Date
-        /// 快照所属输入布局（true = 九宫格 T9，false = 26 键全拼；旧版文件缺省为 nil，按快照内容推断）
+        /// 快照所属输入布局（true = 九宫格 T9，false = 26 键；旧版文件缺省为 nil，按快照内容推断）。
+        /// 26 键上换过拼音方案的不用在这里管：方案记在快照里，对不上时引擎不收
         let isT9: Bool?
 
         var effectiveIsT9: Bool {

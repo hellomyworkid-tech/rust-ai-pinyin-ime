@@ -377,12 +377,7 @@ fn run_interactive_repl(
             continue;
         }
         if let Some(raw) = input.strip_prefix("/dag ") {
-            let lat = BilingualLattice::build(
-                raw.trim(),
-                &core.lexicon,
-                &core.fuzzy_config,
-                core.shuangpin,
-            );
+            let lat = BilingualLattice::build(raw.trim().into(), &core.lexicon, &core.fuzzy_config);
             for (pos, edges) in lat.edges_from.iter().enumerate() {
                 for e in edges {
                     println!(

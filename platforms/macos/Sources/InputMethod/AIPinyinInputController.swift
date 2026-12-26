@@ -415,6 +415,12 @@ final class AIPinyinInputController: IMKInputController {
             return apply(result: engine.handle(.character(ch)), client: client)
         }
 
+        // 有的双拼方案有韵母在符号键上（微软双拼的 ;）：引擎正等着韵母就会收下，别的时候放行
+        if !hasShift, !settings.input.pinyinScheme.isEmpty, chars.count == 1, let ch = chars.first, ch.isASCII, ch.isPunctuation {
+            let result = engine.handle(.character(ch))
+            if case .passThrough = result {} else { return apply(result: result, client: client) }
+        }
+
         // 组合中途敲标点：先提交当前高亮候选（若为部分前缀则提交完整整句），再紧跟智能标点上屏（如 `nihao,` -> `你好，`）
         if chars.count == 1, let ch = chars.first, ch.isASCII && (ch.isPunctuation || ch.isSymbol) {
             let commitRes = engine.handle(.spaceSelected)

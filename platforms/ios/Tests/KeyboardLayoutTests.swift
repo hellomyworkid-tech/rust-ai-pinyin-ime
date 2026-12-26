@@ -640,7 +640,7 @@ final class KeyboardLayoutTests: XCTestCase {
     }
 
     func testQuickSettingsPanelAndUnfoldedNineKeyRootViewLayout() {
-        // 1) 快捷设置面板第三行：左侧全键盘/九宫格分段 + 右侧打开 AI 拼音入口，在直板竖屏与 Duo 展开态下均不重叠
+        // 1) 快捷设置面板第三行：左侧全拼/双拼/九宫格分段 + 右侧打开 AI 拼音入口，在直板竖屏与 Duo 展开态下均不重叠
         for (size, isUnfolded, layoutMode) in [
             (CGSize(width: 390, height: 216), false, IMESettings.KeyboardLayoutMode.qwerty),
             (CGSize(width: 390, height: 216), false, IMESettings.KeyboardLayoutMode.nineKey),
@@ -661,7 +661,7 @@ final class KeyboardLayoutTests: XCTestCase {
             let openBtn = allControls.first { $0.accessibilityLabel == "打开 AI 拼音设置" }
             XCTAssertNotNil(openBtn)
             let segmentContainer = allControls.first { view in
-                view.subviews.contains { $0.accessibilityIdentifier == "quickSettings-layout-nineKey" }
+                view.subviews.contains { $0.accessibilityIdentifier == "quickSettings-inputMode-nineKey" }
             }
             XCTAssertNotNil(segmentContainer)
             if let openBtn, let segmentContainer {
@@ -678,12 +678,12 @@ final class KeyboardLayoutTests: XCTestCase {
                               "展开态第二行应显示 \(expectedTile)")
             }
             if let typoTile = allControls.first(where: { $0.accessibilityLabel == "拼写纠错" }) as? UIControl {
-                XCTAssertEqual(typoTile.accessibilityValue, layoutMode == .nineKey ? "仅全键盘" : "已开启")
+                XCTAssertEqual(typoTile.accessibilityValue, layoutMode == .nineKey ? "仅全拼" : "已开启")
                 // H 回归：九宫格下拼写纠错磁贴不可点击、带 .notEnabled 特征，不会触发回调或翻转全键盘设置
                 final class SpyDelegate: QuickSettingsPanelDelegate {
                     var toggled: [QuickSettingsToggle] = []
                     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectAIMode mode: IMESettings.AIMode) {}
-                    func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectKeyboardLayout layout: IMESettings.KeyboardLayoutMode) {}
+                    func quickSettingsPanel(_ panel: QuickSettingsPanelView, didSelectInputMode mode: IMESettings.PinyinInputMode) {}
                     func quickSettingsPanel(_ panel: QuickSettingsPanelView, didToggle item: QuickSettingsToggle) { toggled.append(item) }
                     func quickSettingsPanelDidTapOpenApp(_ panel: QuickSettingsPanelView) {}
                     func quickSettingsPanelDidTouchDownLink(_ panel: QuickSettingsPanelView) {}

@@ -332,6 +332,7 @@ impl BilingualDecoder {
 /// 在晶格图上执行前向拓扑序 Beam Search，返回到达句尾 `ctx.n` 的全部完整路径状态
 fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
     let lattice = ctx.lattice;
+    let typed = lattice.typed();
     let lexicon = ctx.lexicon;
     let user_dict = ctx.user_dict;
     let scene = ctx.scene;
@@ -586,7 +587,7 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
         let mut edges_at_i = lattice.edges_from[i].clone();
         if i == 0 && !context_tail.is_empty() {
             crate::lattice::rescue_start_edges_with_context(
-                &lattice.input,
+                typed,
                 lexicon,
                 &context_tail,
                 &mut edges_at_i,
@@ -599,23 +600,26 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                 // 单音节记忆（如曾在某句中把 `de` 选成「得」）只在用户单独输入该音节时生效，
                 // 绝不注入到长句中间，否则会把所有句子里的「的」都替换成「得」
                 let is_whole_input = i == 0 && end_pos == n;
-                if !is_whole_input && (crate::pinyin::is_valid_syllable(raw_slice) || raw_slice.len() <= 1) {
+                if !is_whole_input && typed.is_lone_syllable(i, end_pos) {
                     continue;
                 }
-                let mut user_recs = user_dict.top_user_records(raw_slice);
+                let Some(typed_slice) = typed.slice(i, end_pos) else {
+                    continue;
+                };
+                let mut user_recs = typed_slice.user_records(user_dict);
                 if is_whole_input {
-                    let norm_slice = crate::user_dict::UserDict::normalize_key(raw_slice);
-                    for jrec in user_dict
-                        .top_jianpin_records(raw_slice)
+                    let initial_count = typed.initial_count();
+                    for jrec in typed
+                        .user_records_by_initials(user_dict)
                         .into_iter()
                         // 晶格图仅注入与简拼长度一致的精确简拼词（如 `wzj -> 文摘集`）；
                         // 更长词组的简拼前缀联想（如 `ssm -> 是什么印章`、`wzj -> 文摘集合`）交由末尾以 `[记忆联想]` 温和补位，绝不抢占首位或破坏音节切分
-                        .filter(|r| r.text.is_ascii() || r.text.chars().count() == norm_slice.len())
+                        .filter(|r| r.text.is_ascii() || r.text.chars().count() == initial_count)
                         // 敲的已经是完整的英文词：以前用过的更长的词（敲 `git`，用过 GitHub）不当成敲的这个词，
                         // 由 `apply_post_ranking_policies` 放在后面
                         .chain(
-                            user_dict
-                                .top_prefix_records(raw_slice)
+                            typed
+                                .user_records_by_beginning(user_dict)
                                 .into_iter()
                                 .filter(|r| !(ctx.typed_english_word && r.text.is_ascii())),
                         )
@@ -896,7 +900,7 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
             // 其在输入串上与单音节汉字跨越完全相同的区间，不能享受多音节跨步折扣（否则在 `sijie`/`dongyue` 中会反超单字 2.70 分）。
             let edge_splits_single_syl = edge.kind == EdgeKind::ChineseWord
                 && edge.syllable_count >= 2
-                && crate::pinyin::is_unapostrophed_single_syllable(raw_input_slice);
+                && typed.is_single_syllable(edge.start, edge.end);
             let step_transition_penalty = match edge.kind {
                 EdgeKind::ChineseWord if !edge_splits_single_syl => 0.55,
                 EdgeKind::EnglishWord => 0.65,

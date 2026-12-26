@@ -11,6 +11,7 @@
 //       {"action":"commit","text":"你好","ghost":null,"view":{…}}  把 text 写进输入框，再按 view 刷新
 //       {"action":"pass"}                                     引擎不处理，按键交还给键盘
 //   view 的字段见 crates/ime-ffi/src/view.rs（CandidateWindowViewModel 的精简版）。
+//   双拼时 view 里的拼音是换成的全拼，音节、光标、改写区间和候选长度也都按全拼的字母算，和敲全拼时一样画。
 // - 分页：触屏键盘的候选栏是一条可以一直滚动的列表，高亮的始终是全部候选里的第 0 个，所以让引擎停在第 0 页：
 //   「加载更多」用 ime_engine_candidates（不改引擎状态），不要用 IME_KEY_PAGE_DOWN。
 //   IME_KEY_PAGE_UP / IME_KEY_PAGE_DOWN 只移动视图里 visible_candidates 所在的那一页；
@@ -38,7 +39,8 @@ extern "C" {
 // 7：ime_local_llm_generate 新增 fixed_prefix（每次都一样的提示词开头，算好后留着复用）
 // 8：ime_local_llm_generate 新增 draft（预计输出会大段照抄的原文，拿来加快生成）；
 //    新增 ime_engine_hold_ai（手指按下字母键时先停下快要作废的 AI 计算）
-#define IME_FFI_ABI_VERSION 8
+// 9：新增双拼（pinyin_scheme 配置项、ime_shuangpin_schemes）
+#define IME_FFI_ABI_VERSION 9
 
 typedef struct ime_engine ime_engine;
 
@@ -46,8 +48,8 @@ typedef struct ime_engine ime_engine;
 enum {
     // value 是 Unicode 码点。中文模式下：小写字母进拼音串；大写字母在输入中途进拼音串（中英混输的词边界），
     // 空闲时 pass；单引号 ' 在输入中途是分词符（返回 update），空闲时 pass；其他字符（数字、标点、非 ASCII、
-    // 非法码点）一律 pass。英文模式下全部 pass。
-    // 拼音串最长 100 字节：到了上限，再来的字母和分词符被吃掉（返回 update，视图不变）。
+    // 非法码点）一律 pass，除非双拼方案拿它当韵母键、又正在等一个音节的第二个键。英文模式下全部 pass。
+    // 拼音串最长 100 字节（双拼按换成的全拼算）：到了上限，再来的字母和分词符被吃掉（返回 update，视图不变）。
     IME_KEY_CHAR = 0,
     // 提交全部候选里的第 0 个（先回到第 0 页，与之前有没有翻页无关）。第 0 个若只覆盖前一部分拼音，
     // 返回 update，剩下的继续选；没有任何候选时与 IME_KEY_ENTER 相同。空闲时 pass。
@@ -72,6 +74,11 @@ enum {
 };
 
 int32_t ime_ffi_abi_version(void);
+
+// 有哪些双拼方案，每个键上是什么（JSON，用 ime_string_free 释放）。设置里列方案、键帽上标韵母用：
+//   [{"id":"xiaohe","name":"小鹤双拼","keys":{"v":{"initial":"zh","finals":["ui","ü"]},"q":{"initial":null,"finals":["iu"]},…}}]
+// id 就是 pinyin_scheme 的值；initial 只有 zh、ch、sh 三个键有。
+char *ime_shuangpin_schemes(void);
 
 // 创建引擎。lexicon_path 是 AIMELX03 词库文件（只读 mmap，不占进程内存配额）。
 // user_dict_path 可为 NULL（个人词频只留在内存里）；否则从该文件读取，每次输入结束后由后台线程写回
@@ -157,7 +164,9 @@ void ime_engine_hold_ai(ime_engine *engine, bool held);
 //                                  记忆强度仍在门槛以上、而且没有争议时不问，其余有上文就问（默认）
 //    "touch_syllable_editing":true, 触屏音节改写语义（iOS 默认 true；macOS 桌面端设为 false）
 //    "ghost_text":false,         是否开启上屏后 Tab 续写预测（默认 false）
-//    "t9_mode":false             九宫格（T9 2–9 数字键）中文拼音模式（默认 false）
+//    "t9_mode":false,            九宫格（T9 2–9 数字键）中文拼音模式（默认 false）
+//    "pinyin_scheme":"xiaohe"    全键盘的拼音方案：双拼方案的 id（见 ime_shuangpin_schemes），空串或不认识的是全拼
+//                                （默认）。换方案会放弃没上屏的输入；九宫格打开时不起作用。个人记忆按全拼记，换了也认得
 //   }
 // 成功返回 0，JSON 解析失败返回 -1（设置保持不变）。
 int32_t ime_engine_configure(ime_engine *engine, const char *settings_json);

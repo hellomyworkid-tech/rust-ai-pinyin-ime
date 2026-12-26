@@ -104,14 +104,12 @@ struct CandidatesOut<'a> {
     candidates: Vec<CandidateOut<'a>>,
 }
 
-/// `all` 里的 `[offset, offset + count)`；越界的部分直接没有
-pub(crate) fn candidates_json(all: &[Candidate], offset: usize, count: usize) -> String {
-    let start = offset.min(all.len());
-    let end = offset.saturating_add(count).min(all.len());
+/// 全部 `total` 个候选里从 `offset` 起的一段
+pub(crate) fn candidates_json(total: usize, offset: usize, candidates: &[Candidate]) -> String {
     let out = CandidatesOut {
-        total: all.len(),
+        total,
         offset,
-        candidates: all[start..end].iter().map(CandidateOut::new).collect(),
+        candidates: candidates.iter().map(CandidateOut::new).collect(),
     };
     serde_json::to_string(&out).unwrap_or_else(|_| no_candidates_json())
 }

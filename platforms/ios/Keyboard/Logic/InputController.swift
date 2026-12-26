@@ -131,9 +131,11 @@ final class InputController {
     }
 
     func apply(_ newSettings: IMESettings) {
-        let layoutChanged = settings.keyboardLayout != newSettings.keyboardLayout
+        // 换了布局或拼音方案，同样的按键就不是一回事了
+        let keysChanged = settings.keyboardLayout != newSettings.keyboardLayout
+            || settings.activeShuangpinScheme != newSettings.activeShuangpinScheme
         settings = newSettings
-        if layoutChanged, isComposing {
+        if keysChanged, isComposing {
             resetComposition()
         }
         engine?.apply(newSettings)

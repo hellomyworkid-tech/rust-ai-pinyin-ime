@@ -39,7 +39,7 @@ fn syllables_for_record(code_key: &str, text: &str) -> Option<Vec<String>> {
     if norm.is_empty() || !is_all_han(text) {
         return None;
     }
-    let spans = split_raw_pinyin_to_char_spans(&norm, 0, norm.len(), text)?;
+    let spans = split_raw_pinyin_to_char_spans((&norm).into(), 0, norm.len(), text)?;
     if spans.iter().any(|sp| !is_valid_or_alias_syllable(&sp.code_key)) {
         return None;
     }

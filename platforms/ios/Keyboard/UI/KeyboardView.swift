@@ -45,6 +45,8 @@ final class KeyboardView: UIView {
         var split = false
         var nineKey = false
         var t9SideRailMode: T9SideRailView.Mode = .empty
+        /// 键帽上按这种双拼方案标声母和韵母；全拼、九宫格和英文是 nil
+        var shuangpin: IMESettings.ShuangpinScheme?
         var isComposing = false
     }
 
@@ -335,6 +337,10 @@ final class KeyboardView: UIView {
         }
     }
 
+    private func shuangpinKey(for letter: Character) -> ShuangpinKeymap.Key? {
+        config.shuangpin.flatMap { ShuangpinKeymap.keymap(for: $0)?.keys[String(letter)] }
+    }
+
     private func face(for spec: KeySpec) -> KeyView.Face {
         let small: CGFloat = config.landscape ? 13 : 16
         let large: CGFloat = config.landscape ? 18 : 23
@@ -346,7 +352,13 @@ final class KeyboardView: UIView {
         switch spec.action {
         case .letter(let c):
             face.title = config.shift == .off ? String(c) : c.uppercased()
-            face.fontSize = subTitle != nil ? (config.landscape ? 16 : 22) : large
+            face.shuangpin = shuangpinKey(for: c)
+            if face.shuangpin != nil {
+                face.fontSize = config.landscape ? 14 : 18
+                face.subFontSize = config.landscape ? 8.5 : 9.5
+            } else {
+                face.fontSize = subTitle != nil ? (config.landscape ? 16 : 22) : large
+            }
         case .t9Key(_, let letters):
             face.title = letters
             face.fontSize = config.landscape ? 14.5 : 17.5
@@ -437,8 +449,15 @@ final class KeyboardView: UIView {
     }
 
     private func accessibilityHint(for spec: KeySpec) -> String? {
-        guard let swipeUp = spec.swipeUpAction, let text = actionTitle(for: swipeUp) else { return nil }
-        return "上划输入 \(text)"
+        var hints: [String] = []
+        if case .letter(let c) = spec.action, let key = shuangpinKey(for: c) {
+            if let initial = key.initial { hints.append("声母 \(initial)") }
+            hints.append("韵母 \(key.finals.joined(separator: "、"))")
+        }
+        if let swipeUp = spec.swipeUpAction, let text = actionTitle(for: swipeUp) {
+            hints.append("上划输入 \(text)")
+        }
+        return hints.isEmpty ? nil : hints.joined(separator: "，")
     }
 
     /// 键面上或上划对应的显示文字（给放大气泡用）

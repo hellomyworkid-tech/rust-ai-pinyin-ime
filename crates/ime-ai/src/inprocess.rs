@@ -236,7 +236,7 @@ pub enum ChooserDelivery {
 ///   个人记忆词、用了三元模型看不到的词的候选（没有三元分）不会因此被跳过；
 /// - 剩下的名额按三元分从高到低，给离第一名不到 [`TRIGRAM_POOL_MAX_GAP`] 的整句：规则没想到的（`[三元备选]`），
 ///   和规则排在后面的。池里已有几个候选时，这个门槛收紧到 [`CROWDED_POOL_TRIGRAM_GAP`]；
-/// - 没有三元分时（双拼、英文、中英混输、简拼）按当前排序取前 [`SCORING_POOL_MAX`] 个。
+/// - 没有三元分时（英文、中英混输、简拼）按当前排序取前 [`SCORING_POOL_MAX`] 个。
 ///
 /// 合理性约束：
 ///
@@ -546,7 +546,7 @@ const STRUCTURE_EVIDENCE_WEIGHT_WITH_CONTEXT: f64 = 2.0;
 const SUPPLEMENT_PENALTY: f64 = 1.75;
 /// 没有上文时，解码器代价每比当前首选高 1 扣多少。有上文时不扣：代价里含个人记忆，而且上文比词频可靠
 const COST_WEIGHT_WITHOUT_CONTEXT: f64 = 0.45;
-/// 整池都没有三元分时（内置小词库、双拼、中英混输），词频只剩解码器代价这一个来源，要重一些
+/// 整池都没有三元分时（内置小词库、中英混输），词频只剩解码器代价这一个来源，要重一些
 const COST_WEIGHT_WITHOUT_TRIGRAM: f64 = 1.0;
 /// 没有上文时给当前首选加的分：上面各项之外，解码器还用了整词、切分、语法等规则。有上文时模型看得更准，不加
 const TOP_PRIOR_WITHOUT_CONTEXT: f64 = 0.7;
@@ -1345,7 +1345,7 @@ impl InProcessShared {
                 let embedded = clause_ctx.contains("不知") || top.contains("不知");
                 has_how && !already_closed && !embedded
             });
-        // 问句已经补了「？」。没有三元分的场合（双拼、中英混输、简拼）也不要句末分
+        // 问句已经补了「？」。没有三元分的场合（中英混输、简拼）也不要句末分
         let wants_sentence_end =
             !question && job.signals.iter().any(|s| s.trigram_score.is_some_and(f32::is_finite));
         let result = if question {

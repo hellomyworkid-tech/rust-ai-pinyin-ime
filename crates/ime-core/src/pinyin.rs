@@ -1,4 +1,4 @@
-//! `pinyin`: 汉语拼音全拼/简拼/模糊音/双拼切分器与 26×26 音系学合法性位图探测器
+//! `pinyin`: 汉语拼音全拼/简拼/模糊音切分器与 26×26 音系学合法性位图探测器（双拼见 [`crate::shuangpin`]）
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -667,68 +667,6 @@ impl FuzzyPinyinConfig {
     }
 }
 
-/// 双拼方案支持
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ShuangpinScheme {
-    None,
-    Xiaohe,
-}
-
-impl ShuangpinScheme {
-    /// 将小鹤双拼 2 字母键码展开为全拼音节（如 `"xh"` -> `"xiao"`, `"he"`）
-    pub fn decode_pair(self, pair: &str) -> Option<&'static str> {
-        if self == Self::None || pair.len() != 2 {
-            return None;
-        }
-        let bytes = pair.as_bytes();
-        let initial = match bytes[0] {
-            b'v' => "zh",
-            b'i' => "ch",
-            b'u' => "sh",
-            b'a'..=b'z' => std::str::from_utf8(&bytes[0..1]).ok()?,
-            _ => return None,
-        };
-        let final_char = bytes[1] as char;
-        // 小鹤双拼常见韵母表映射
-        let candidates: &[&str] = match final_char {
-            'a' => &["a"],
-            'b' => &["in"],
-            'c' => &["ao"],
-            'd' => &["ai"],
-            'e' => &["e"],
-            'f' => &["en"],
-            'g' => &["eng"],
-            'h' => &["ang"],
-            'i' => &["i"],
-            'j' => &["an"],
-            'k' => &["iao", "ing"],
-            'l' => &["iang", "uang"],
-            'm' => &["ian"],
-            'n' => &["iao"],
-            'o' => &["uo", "o"],
-            'p' => &["ie"],
-            'q' => &["iu"],
-            'r' => &["uan"],
-            's' => &["iong", "ong"],
-            't' => &["ue", "ve"],
-            'u' => &["u"],
-            'v' => &["ui", "v"],
-            'w' => &["ei"],
-            'x' => &["ia", "ua"],
-            'y' => &["un"],
-            'z' => &["ou"],
-            _ => return None,
-        };
-        for &fin in candidates {
-            let combined = format!("{initial}{fin}");
-            if let Some(&static_syl) = syllable_set().get(combined.as_str()) {
-                return Some(static_syl);
-            }
-        }
-        None
-    }
-}
-
 /// 26×26 汉语拼音音系学合法性探测器（Phonotactic Violation Detector）
 ///
 /// 作用：在無空格中英文混输（如 `wozaiyongpythonxiecode`）中，
@@ -814,7 +752,7 @@ impl PhonotacticDetector {
 /// 音节边的来源类别（供晶格图对精确音节、顺序手误、语音模糊音与 QWERTY 邻键误触分别做精细代价与剪枝控制）
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpanOrigin {
-    /// 精确全拼 / 双拼 / 零代价别名（lue->lve）
+    /// 精确音节 / 零代价别名（lue->lve）
     Exact,
     /// 韵母字母顺序倒置等拼写手误（ign->ing, ain->ian, jv->ju）
     OrderTypo,
@@ -836,11 +774,7 @@ pub struct SyllableSpan {
 }
 
 /// 对输入字符串在区间 `[0..N]` 上枚举所有合法的拼音音节边（支持全拼歧义切分、模糊音、顺序手误、QWERTY 邻键纠错与首字母简拼）
-pub fn extract_syllable_spans(
-    input: &str,
-    fuzzy: &FuzzyPinyinConfig,
-    shuangpin: ShuangpinScheme,
-) -> Vec<SyllableSpan> {
+pub fn extract_syllable_spans(input: &str, fuzzy: &FuzzyPinyinConfig) -> Vec<SyllableSpan> {
     let n = input.len();
     let bytes = input.as_bytes();
     let mut spans = Vec::new();
@@ -860,19 +794,6 @@ pub fn extract_syllable_spans(
                 continue;
             }
             let sub = &input[i..i + len];
-
-            if len == 2 && shuangpin != ShuangpinScheme::None {
-                if let Some(decoded) = shuangpin.decode_pair(sub) {
-                    spans.push(SyllableSpan {
-                        start: i,
-                        end: i + 2,
-                        syllable: decoded.to_string(),
-                        is_abbrev: false,
-                        fuzzy_penalty: 0.0,
-                        origin: SpanOrigin::Exact,
-                    });
-                }
-            }
 
             let sub_is_valid = is_valid_or_alias_syllable(sub);
             let expanded = fuzzy.expand_fuzzy(sub);
@@ -1079,7 +1000,7 @@ mod tests {
     #[test]
     fn test_ambiguous_pinyin_segmentation() {
         let fuzzy = FuzzyPinyinConfig::default();
-        let spans = extract_syllable_spans("fangan", &fuzzy, ShuangpinScheme::None);
+        let spans = extract_syllable_spans("fangan", &fuzzy);
         // 必须同时包含 ["fang", "an"] 与 ["fan", "gan"] 所需的所有音节边
         assert!(spans.iter().any(|s| s.start == 0 && s.end == 4 && s.syllable == "fang"));
         assert!(spans.iter().any(|s| s.start == 4 && s.end == 6 && s.syllable == "an"));
@@ -1115,30 +1036,30 @@ mod tests {
 
         // 句尾未输完前缀保护：zho（zhong 前缀）、xiny（xin + y）不触发邻键猜测
         let fuzzy = FuzzyPinyinConfig::default();
-        let tail_zho = extract_syllable_spans("zhongguozho", &fuzzy, ShuangpinScheme::None);
+        let tail_zho = extract_syllable_spans("zhongguozho", &fuzzy);
         assert!(
             !tail_zho.iter().any(|s| s.origin == SpanOrigin::AdjacentInvalid && s.end == 11),
             "句尾合法音节真前缀 zho 不应被邻键误改: {tail_zho:?}"
         );
-        let tail_xiny = extract_syllable_spans("shizhongxiny", &fuzzy, ShuangpinScheme::None);
+        let tail_xiny = extract_syllable_spans("shizhongxiny", &fuzzy);
         assert!(
             !tail_xiny.iter().any(|s| s.origin == SpanOrigin::AdjacentInvalid && s.end == 12),
             "句尾「完整音节+新声母」xiny 不应被邻键误改: {tail_xiny:?}"
         );
 
         // renfuomeishi 必须切出 fuo -> duo 的 AdjacentInvalid 边；关闭 typo_correction 时不产生
-        let rf = extract_syllable_spans("renfuomeishi", &fuzzy, ShuangpinScheme::None);
+        let rf = extract_syllable_spans("renfuomeishi", &fuzzy);
         assert!(
             rf.iter().any(|s| s.start == 3 && s.end == 6 && s.syllable == "duo" && s.origin == SpanOrigin::AdjacentInvalid),
             "renfuomeishi should extract fuo->duo span: {rf:?}"
         );
         let mut no_typo = fuzzy.clone();
         no_typo.typo_correction = false;
-        let rf_off = extract_syllable_spans("renfuomeishi", &no_typo, ShuangpinScheme::None);
+        let rf_off = extract_syllable_spans("renfuomeishi", &no_typo);
         assert!(!rf_off.iter().any(|s| s.origin == SpanOrigin::AdjacentInvalid));
 
         // 多字节 UTF-8 混合串绝不 panic
-        let mixed = extract_syllable_spans("a人b中renfuo", &fuzzy, ShuangpinScheme::None);
+        let mixed = extract_syllable_spans("a人b中renfuo", &fuzzy);
         assert!(mixed.iter().any(|s| s.syllable == "ren"));
     }
 }

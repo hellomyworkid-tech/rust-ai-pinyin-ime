@@ -1082,7 +1082,7 @@ pub(crate) fn skip_adverbial_bigram_bonus(
                 let keys_to_try = if ec_syls >= 2 {
                     vec![format!("{ec_clean}'{wc_clean}")]
                 } else {
-                    crate::decoder::split_raw_pinyin_to_char_spans(ec_clean, 0, ec_clean.len(), earlier_word)
+                    crate::decoder::split_raw_pinyin_to_char_spans(ec_clean.into(), 0, ec_clean.len(), earlier_word)
                         .map(|sps| {
                             let joined = sps
                                 .iter()

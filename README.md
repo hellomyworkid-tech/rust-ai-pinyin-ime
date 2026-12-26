@@ -8,6 +8,7 @@
 
 - **高速共享 Rust 核心与大词库**：基于词图（Lattice）+ Beam Search 整句解码，采用 `AIMELX03` 只读 `mmap` 紧凑二进制格式，融合雾凇拼音全量词表（约 190 万词条）与 Fcitx5 `libime` 百万级统计二元语法；单字按常用字频排序，长句按「整句 → 前缀词 → 单字」逐级切分。
 - **中英文免切换混输**：`wozaiyongrustxieapi` → `我在用 Rust 写 API`，并自动规范英文大小写（GitHub、NVIDIA、API…）。
+- **全拼与双拼**：26 键上可在全拼和小鹤双拼之间切换（iOS 与 macOS）。双拼按键先换成全拼音节再解码，整句、AI 选词、模糊音和个人词库都与全拼共用，换了方案学过的词照样认得；每种方案是一张键位表，便于继续添加。
 - **音节级原位编辑与模糊音纠错**：支持平翘舌、前后鼻音、n/l、f/h 与常见拼写手误纠错（精确拼写始终优先）；桌面端支持 `←/→` 逐音节/逐字母定位改错，触屏端支持点选音节就地改写与空格键触控板移光标。
 - **端侧大模型上下文选词**：先即时返回规则首选，再异步以精确全词表对数似然（`llama.cpp` 进程内打分，支持 KV 缓存复用与实时取消）或 Apple 端侧 `FoundationModels` 做语境同音消歧，并与个人词频记忆自然融合。
 - **iOS 双引擎离线语音与口语整理**：键盘内免跳转直接说话，自由选择 **Apple 系统离线语音**（免下载、边说边出字）或 **本地 SenseVoice-Small 模型**（按需下载约 182 MB，普通话口语与中英混说更准）；结合个人词库做同音专名纠错，并通过「Apple 端侧模型 → 本地 Qwen2.5 LoRA → 离线口语规则」三层回退链自动清理口头禅、结巴重复与中途改口，说话时就在后台逐句整理，3 分钟的长口述说完也不用久等。
@@ -41,7 +42,7 @@
 | 路径 | 说明 |
 | --- | --- |
 | `crates/ime-lexicon` | 多源词库融合、`AIMELX03` 零拷贝二进制格式（mmap 加载）、音节 / 简拼 / 英文 Trie、`lexicon-builder` 工具 |
-| `crates/ime-core` | 拼音切分、模糊音与手误纠错、词图构建、Beam Search 整句解码、个人词频与语音同音纠错 |
+| `crates/ime-core` | 拼音切分、双拼键位表、模糊音与手误纠错、词图构建、Beam Search 整句解码、个人词频与语音同音纠错 |
 | `crates/ime-session` | 跨端输入状态机（组合串、音节锁定、撤销、翻页、Emoji 候选、中英切换） |
 | `crates/ime-ai` | 规则重排、候选池筛选、进程内打分 / 宿主选词调度器、个人记忆先验融合与 OpenAI 兼容客户端 |
 | `crates/ime-llm` | 进程内 `llama.cpp` C++ 垫片与 Rust 后端（精确对数似然打分 + 可选 LoRA 文本生成，支持 KV 缓存复用与取消） |
@@ -122,6 +123,7 @@ Windows 常用快捷键：`Shift`（单击）/`Ctrl+Space` 切中英，`空格`/
 **Rust AI Pinyin IME (AI 拼音)** is a cross-platform Chinese Pinyin input method powered by a shared Rust core for **iOS**, **macOS**, and **Windows**:
 
 - **Shared Rust Lattice + Beam Search Core**: zero-copy `AIMELX03` memory-mapped lexicon (~1.9M entries from [rime-ice](https://github.com/iDvel/rime-ice) + ~1M statistical bigrams from [Fcitx5 libime](https://github.com/fcitx/libime)), seamless Chinese/English mixed input, fuzzy-pinyin & typo correction, syllable-level in-place editing, and on-device personal frequency memory.
+- **Full and Double Pinyin (Shuangpin)**: switch between full pinyin and the Xiaohe (小鹤) double-pinyin layout on iOS and macOS. Double-pinyin keys are converted to full-pinyin syllables before decoding, so sentence decoding, AI reranking, fuzzy pinyin, and the personal dictionary are shared; each layout is a single key table.
 - **On-Device AI Context Disambiguation**: instant rule-based candidates refined asynchronously via in-process `llama.cpp` exact log-likelihood scoring (Qwen2.5 / Qwen3 GGUF with KV-cache reuse and cooperative cancellation) or Apple's on-device `FoundationModels`.
 - **iOS Keyboard & Dual-Engine Offline Voice** ([platforms/ios/README.md](platforms/ios/README.md)): 100% offline keyboard extension (zero network requests even with Full Access enabled), selectable on-device voice recognition (**Apple offline Speech** or optional local **SenseVoice-Small** GGUF), local voice transcript polishing (Apple / Qwen2.5 LoRA / rule fallback), and adaptive split layout for foldable displays. Core typing, the full lexicon, and on-device AI reranking work without Full Access; Full Access is only used locally for in-keyboard offline voice input, key click sounds/haptics, quick-settings deep links, and bidirectional toggle sync.
 - **macOS Native Input Method** ([platforms/macos/](platforms/macos/)): native `InputMethodKit` client for macOS 14+ (Apple Silicon), rule-only by default with optional local GGUF, Apple on-device model, or user-configured Ollama / OpenAI-compatible endpoints.

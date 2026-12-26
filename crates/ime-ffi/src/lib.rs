@@ -59,7 +59,8 @@ use std::time::{Duration, Instant, SystemTime};
 /// 7：`ime_local_llm_generate` 新增 `fixed_prefix`（每次都一样的提示词开头，算好后留着复用）
 /// 8：`ime_local_llm_generate` 新增 `draft`（预计输出会大段照抄的原文，拿来加快生成）；
 /// 新增 `ime_engine_hold_ai`（手指按下字母键时先停下快要作废的 AI 计算）
-pub const IME_FFI_ABI_VERSION: i32 = 8;
+/// 9：新增双拼（`pinyin_scheme` 配置项、`ime_shuangpin_schemes`）
+pub const IME_FFI_ABI_VERSION: i32 = 9;
 
 pub const IME_KEY_CHAR: i32 = 0;
 pub const IME_KEY_SPACE: i32 = 1;
@@ -87,7 +88,7 @@ pub const DEFAULT_PAGE_SIZE: usize = 30;
 /// [`ImeEngine::candidates`] 一次最多返回的候选数
 pub const MAX_CANDIDATES_PER_CALL: usize = 200;
 
-/// 拼音串的长度上限（字节）。到了上限，再输入的字母和分词符被吃掉、视图不变。
+/// 拼音串的长度上限（字节，双拼按换成的全拼算）。到了上限，再输入的字母和分词符被吃掉、视图不变。
 /// 每次按键都要把整串重新解码：实测 80 个字母约 5 ms/键，120 个约 12 ms/键、瞬时内存 26 MiB，
 /// 240 个约 38 ms/键、66 MiB——正常输入到不了这么长，上限只是不让乱按拖垮键盘进程
 pub const MAX_COMPOSITION_BYTES: usize = 100;
@@ -162,6 +163,25 @@ fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+/// 引擎有哪些双拼方案，每个键上是什么：设置里列方案、键帽上标韵母用。
+/// `[{"id":"xiaohe","name":"小鹤双拼","keys":{"v":{"initial":"zh","finals":["ui","ü"]},…}}]`
+pub fn shuangpin_schemes_json() -> String {
+    let schemes: Vec<serde_json::Value> = ime_core::shuangpin::SCHEMES
+        .iter()
+        .map(|scheme| {
+            let keys: serde_json::Map<String, serde_json::Value> = scheme
+                .key_labels()
+                .into_iter()
+                .map(|(key, initial, finals)| {
+                    (key.to_string(), serde_json::json!({ "initial": initial, "finals": finals }))
+                })
+                .collect();
+            serde_json::json!({ "id": scheme.id, "name": scheme.name, "keys": keys })
+        })
+        .collect();
+    serde_json::Value::from(schemes).to_string()
+}
+
 /// `ime_engine_configure` 接受的设置。字段都可省略，省略的保持不变
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
@@ -183,6 +203,8 @@ struct SettingsIn {
     ghost_text: Option<bool>,
     /// 九宫格（T9 2–9 数字键）中文拼音模式（默认 false）
     t9_mode: Option<bool>,
+    /// 全键盘的拼音方案：双拼方案的名字（见 [`ime_core::shuangpin::SCHEMES`]），空的或者不认识的是全拼（默认）
+    pinyin_scheme: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -556,8 +578,8 @@ impl ImeEngine {
             }
             return Self::extend_composition(session, ch);
         }
-        // 单引号是手动分词符，只在输入中途有意义
-        if ch == '\'' && session.is_composing() {
+        // 单引号是手动分词符，只在输入中途有意义；有的双拼方案拿标点当韵母键（微软双拼的 `;`）
+        if ch == '\'' && session.is_composing() || session.takes_final_key(ch) {
             return Self::extend_composition(session, ch);
         }
         // 标点和数字由宿主处理：状态机会把它们并进拼音串
@@ -571,7 +593,7 @@ impl ImeEngine {
         } else {
             0
         };
-        if session.input_buffer.len().saturating_sub(replaced) + ch.len_utf8() > MAX_COMPOSITION_BYTES {
+        if session.pinyin_len().saturating_sub(replaced) + ch.len_utf8() > MAX_COMPOSITION_BYTES {
             return KeyAction::EatAndUpdateUi(session.build_view_model());
         }
         session.process_key(VirtualKey::Char(ch))
@@ -672,12 +694,11 @@ impl ImeEngine {
     /// [`MAX_CANDIDATES_PER_CALL`]。格式见 `include/ime_ffi.h`；没有输入时 `total` 为 0
     pub fn candidates(&self, offset: usize, count: usize) -> String {
         let session = self.session();
-        let all: &[ime_core::Candidate] = if session.is_composing() {
-            &session.current_candidates
-        } else {
-            &[]
-        };
-        view::candidates_json(all, offset, count.min(MAX_CANDIDATES_PER_CALL))
+        if !session.is_composing() {
+            return view::candidates_json(0, offset, &[]);
+        }
+        let shown = session.shown_candidates(offset, offset.saturating_add(count.min(MAX_CANDIDATES_PER_CALL)));
+        view::candidates_json(session.current_candidates.len(), offset, &shown)
     }
 
     /// 手指按到一个字母键上（`true`）：字母抬起才打出来，那时正在算的 AI 结果就作废了，先停下省电。
@@ -864,6 +885,9 @@ impl ImeEngine {
         }
         if let Some(t9) = settings.t9_mode {
             session.set_t9_mode(t9);
+        }
+        if let Some(scheme) = settings.pinyin_scheme {
+            session.set_pinyin_scheme(&scheme);
         }
         if policy_changed {
             session.refresh_candidates();
@@ -1447,6 +1471,11 @@ fn pass_json() -> String {
 #[no_mangle]
 pub extern "C" fn ime_ffi_abi_version() -> i32 {
     IME_FFI_ABI_VERSION
+}
+
+#[no_mangle]
+pub extern "C" fn ime_shuangpin_schemes() -> *mut c_char {
+    into_c_string(catch_unwind(shuangpin_schemes_json).unwrap_or_else(|_| "[]".to_string()))
 }
 
 /// # Safety

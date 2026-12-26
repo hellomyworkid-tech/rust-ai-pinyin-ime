@@ -102,6 +102,18 @@ final class MacRustEngine {
 
     static var supportsLocalLLM: Bool { ime_llm_supported() }
 
+    struct ShuangpinScheme: Decodable, Identifiable, Equatable {
+        let id: String
+        let name: String
+    }
+
+    /// 引擎有的双拼方案，偏好设置里照着列
+    static let shuangpinSchemes: [ShuangpinScheme] = {
+        guard let raw = ime_shuangpin_schemes() else { return [] }
+        defer { ime_string_free(raw) }
+        return (try? JSONDecoder().decode([ShuangpinScheme].self, from: Data(String(cString: raw).utf8))) ?? []
+    }()
+
     init(lexiconURL: URL, userDictionaryURL: URL?) throws {
         let libABI = ime_ffi_abi_version()
         guard libABI == IME_FFI_ABI_VERSION else {
@@ -252,6 +264,7 @@ final class MacRustEngine {
                 "an_ang": settings.fuzzy.anAng,
                 "typo_correction": settings.fuzzy.typoCorrection,
             ],
+            "pinyin_scheme": settings.input.pinyinScheme,
             "page_size": settings.appearance.pageSize,
             "scene": scene.rawValue,
             "context_memory": settings.input.contextMemory,
