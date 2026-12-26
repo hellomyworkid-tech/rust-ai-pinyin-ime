@@ -32,7 +32,9 @@ typealias MirrorChooser = @Sendable ([URL], Int64) async -> Result<URL, Download
 /// 启动时模型已经装好的就删掉它，否则重新核对大小和 SHA-256，通过就装上，不通过就删掉。
 @MainActor
 final class DownloadManager<Item: DownloadableFile>: ObservableObject {
-    @Published private(set) var states: [String: ModelDownloadState] = [:]
+    @Published private(set) var states: [String: ModelDownloadState] = [:] {
+        didSet { updateMarkers() }
+    }
     /// 这一版没装好、但以前下载的旧版还能用的模型
     @Published private(set) var updatableIDs: Set<String> = []
 
@@ -79,6 +81,8 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
     private var verifying: [String: UUID] = [:]
     /// 正在挑镜像地址、还没交给传输层的模型。暂停、取消时清掉，挑好的地址回来时据此丢弃
     private var choosingMirror: [String: UUID] = [:]
+    /// 放了「正在下载」标记（DownloadMarker）的模型；nil 表示还没和上次运行留下的标记对过
+    private var markedIDs: Set<String>?
     /// 传输层已经查完上次留在后台的任务（收到 .reconnected）
     private(set) var hasReconnected = false
     /// 等 .reconnected 到了再做的事
@@ -341,6 +345,7 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
 
         case .reconnected:
             hasReconnected = true
+            updateMarkers()
             let actions = afterReconnectActions
             afterReconnectActions = []
             actions.forEach { $0() }
@@ -491,6 +496,18 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
 
     private func model(_ id: String) -> Item? {
         catalog.first { $0.id == id }
+    }
+
+    /// 让键盘知道哪些正在下载。App 重新打开时，要等传输层查完后台任务才知道哪些还在下，
+    /// 在那之前不动上次留下的标记
+    private func updateMarkers() {
+        guard hasReconnected, let directory = modelsDirectory else { return }
+        let running = Set(catalog.filter { state(of: $0).isRunning }.map(\.id))
+        guard running != markedIDs else { return }
+        for model in catalog where markedIDs?.contains(model.id) != running.contains(model.id) {
+            DownloadMarker.set(running.contains(model.id), for: model.fileName, in: directory)
+        }
+        markedIDs = running
     }
 
     private func knownReceivedBytes(of model: Item) -> Int64 {

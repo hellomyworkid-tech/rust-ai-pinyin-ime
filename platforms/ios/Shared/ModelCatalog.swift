@@ -77,6 +77,11 @@ struct LocalModel: Identifiable, Equatable {
 
     /// 这一版已经装好
     var isUpToDate: Bool { installURL.map { Self.fileSize($0) == bytes } ?? false }
+
+    /// 现在用的是以前下载的旧版，这一版还没装
+    func hasUpdate(in directory: URL?) -> Bool {
+        installedURL(in: directory).map { $0.lastPathComponent != fileName } ?? false
+    }
 }
 
 enum ModelCatalog {

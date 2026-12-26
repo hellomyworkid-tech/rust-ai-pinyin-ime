@@ -20,51 +20,6 @@ enum LexiconSource: Equatable {
         if case .fallback = self { return false }
         return true
     }
-
-    /// 已装有旧版完整词库，但当前 App 对应的新版完整词库尚未下载完成
-    func hasNewerVersion(current: LexiconRelease = LexiconCatalog.current) -> Bool {
-        if case .downloaded(let url) = self {
-            return LexiconCatalog.isOlderThanCurrent(url, current: current)
-        }
-        return false
-    }
-
-    /// 键盘空闲状态栏词库提示：完整词库已是最新或调试内置时返回 nil
-    static func keyboardStatusNote(for source: LexiconSource?,
-                                   current: LexiconRelease = LexiconCatalog.current) -> String? {
-        switch source {
-        case .downloaded(let url):
-            return LexiconCatalog.isOlderThanCurrent(url, current: current)
-                ? "有新版词库，打开 AI 拼音 App 更新"
-                : nil
-        case .bundledFull:
-            return nil
-        case .fallback:
-            return "基础词库，打开 AI 拼音 App 下载完整词库"
-        case nil:
-            return "还没有中文词库，打开 AI 拼音 App 下载"
-        }
-    }
-
-    /// 包含三元语言模型检查的键盘空闲状态栏提示：
-    /// 完整词库已是最新但同目录尚未装好最新三元语言模型时，温和提示打开 App 更新以启用联合选词。
-    static func keyboardStatusNote(for source: LexiconSource?,
-                                   trigramLM: URL?,
-                                   current: LexiconRelease = LexiconCatalog.current,
-                                   currentTrigramLM: LexiconRelease = LexiconCatalog.currentTrigramLM) -> String? {
-        if let base = keyboardStatusNote(for: source, current: current) {
-            return base
-        }
-        if case .downloaded = source {
-            guard let trigramLM else {
-                return "有新版语言模型，打开 AI 拼音 App 更新"
-            }
-            if LexiconCatalog.isOlderThanCurrent(trigramLM, current: currentTrigramLM) {
-                return "有新版语言模型，打开 AI 拼音 App 更新"
-            }
-        }
-        return nil
-    }
 }
 
 /// 引擎只从这里创建。
@@ -103,6 +58,9 @@ enum EngineFactory {
 
     /// 未开启「允许完全访问」时，键盘快捷面板修改的设置保存在键盘自己的容器里
     static var keyboardSettingsURL: URL? { appSupportDirectory?.appendingPathComponent("settings_override.json") }
+
+    /// 用户关掉过更新提示的词库、模型版本（见 KeyboardNotice）
+    static var dismissedUpdatesURL: URL? { appSupportDirectory?.appendingPathComponent("dismissed_updates.json") }
 
     /// 键盘生命周期与耗时的滚动诊断记录（上限 64KB × 2，不含任何用户输入内容），可直接经 devicectl 从键盘容器拉回
     static var traceLogURL: URL? { appSupportDirectory?.appendingPathComponent("trace.log") }

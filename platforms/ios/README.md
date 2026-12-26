@@ -38,6 +38,7 @@ Keyboard/
     KeyboardLayout.swift / KeyboardGeometry.swift / GridPacking.swift   键位、排布、候选网格排法
     ShiftState.swift / FieldTraits.swift / CompositionModel.swift
     PendingCompositionStore.swift 按 documentIdentifier 暂存未完成组合快照（切应用、截图、收起键盘后回到同一输入框继续选字）
+    KeyboardNotice.swift         空闲时该不该提示：没有完整词库、词库或本地模型有新版；点 × 忽略的版本
   AI/
     ChoiceModel.swift            选词模型协议（测试里换假模型）
     AppleChoiceModel.swift       FoundationModels 引导生成选词（只用端侧模型）
@@ -45,7 +46,8 @@ Keyboard/
     LocalModelLoader.swift       本地 GGUF 模型：后台加载、换模型先卸旧的、加载前一刻查内存（按模型最低可用内存门槛）、
                                  内存压力分级软裁剪/硬卸载，以及冷却后有限次自动恢复
     AIController.swift           按 IMESettings.aiMode 接线
-  UI/                            UIKit 视图，手动排布，无 SwiftUI（含空闲工具栏快捷设置按钮与二级面板 QuickSettingsPanelView）
+  UI/                            UIKit 视图，手动排布，无 SwiftUI（含空闲工具栏快捷设置按钮与二级面板 QuickSettingsPanelView、
+                                 更新提示 NoticeBarView）
 ```
 
 几条和引擎打交道的规则（细节见 `ime_ffi.h` 和各文件的注释）：
@@ -64,6 +66,11 @@ Keyboard/
   `aipinyin://` URL scheme 跳转到主应用对应页面）。开启「允许完全访问」时键盘直接写回 `settings.json`，主应用回到前台自动刷新；
   未开启完全访问时退回写入键盘容器内的 `settings_override.json`，读取时按修改时间与 `settings.json` 取较新的一份。逐个字段解码：
   缺字段、读不懂的值只让那一个字段回到默认值（加字段的新版本照样读得懂旧文件）。
+- **更新提示**：词库和模型的当前版本号编在 App 里（`LexiconCatalog`、`ModelCatalog`），键盘出现时拿装好的文件比一比，不联网。
+  没有输入内容时，工具栏中间按「更新提示 → 联想词 → 状态文字」的顺序只显示一样；一开始打字提示就让开。
+  点提示跳到 App 里能更新的那一页（要「允许完全访问」；没开就提示从主屏幕打开），点 × 不再提示这一版，出了更新的版本再提示。
+  没有词库、只有基础词库时的提示没有 ×。本地模型的更新只在 AI 选词用的是本地模型时提示。
+  App 正在下载的更新不提示：下载期间目标文件旁边有一个空的 `<文件名>.downloading`（`DownloadMarker`，超过 24 小时作废）。
 
 ## 宿主 App 的结构
 
@@ -211,11 +218,11 @@ scripts/build-rust.sh            # 或 scripts/build-rust.sh --no-llama：不含
   发布标签 `trigram-lm-<版本>`。下载、校验和安装都和完整词库走同一条路，装在同一个目录，引擎从词库旁边自动加载；没有它时键盘照常可用。
 - **键盘**：`EngineFactory.lexiconSource()` 按「下载的完整词库 → 调试构建自带的完整词库 → 基础词库」找。
   键盘每次出现时再找一次，词库变了（比如刚下完）就丢掉旧引擎、按新词库重建（`InputController.keyboardWillAppear`），
-  本地模型跟着重新加载。没有完整词库时，空闲时的状态栏提示去 App 里下载。
+  本地模型跟着重新加载。没有完整词库、或者词库不是当前版本时，键盘空闲时提示去 App 里下载（见「更新提示」）。
 - **基础词库**：AOSP 拼音输入法的词库（Apache-2.0，6.5 万词，2009 年的数据，新词较少）由
   `tools/lexicon/aosp_to_rime.py` 转成 `data/fallback/aosp_pinyin.dict.yaml`（来源和校验值见 `data/fallback/README.md`），
   `scripts/build-fallback-lexicon.sh`（`build-rust.sh` 也会调用）编译成 `Resources/fallback_lexicon.bin`（4.4 MB），
-  打进所有构建。完整词库下完之前键盘用它，状态栏提示去 App 里下载完整词库。
+  打进所有构建。完整词库下完之前键盘用它，空闲时提示去 App 里下载完整词库。
 - **协议全文**：打进安装包的第三方内容（AOSP 词库、Unicode CLDR、llama.cpp、Qwen2.5 语音整理适配器 Apache-2.0、SenseVoice MIT / FunASR v1.1）的协议文本在 `App/Licenses/`，
   「关于」页的「协议全文」里能看。
 - **调试**：调试构建的键盘自带完整词库，App 不自动下载；但以前下载过（App Group 里有任何版本）就照样自动更新到
@@ -233,7 +240,7 @@ scripts/build-rust.sh            # 或 scripts/build-rust.sh --no-llama：不含
   `build/local-model-release/<版本>/`，并打印要抄进 `Shared/ModelCatalog.swift` 的字段。同样的输入每次得到逐字节相同的文件。
   模型文件和协议全文上传到 GitHub Release（标签 `model-qwen2.5-0.5b-<版本>`，不要设成 Latest）。
   旧版本要保留，已经发布的 App 还在下载它们。先发布、再装要下载它的构建。
-- **换文件**：id 和文件名都跟着版本换，旧的记进 `earlierFiles`。已下载旧版的用户继续用旧版，App 里显示「有新版」，点「更新」下完新版后旧版才删；
+- **换文件**：id 和文件名都跟着版本换，旧的记进 `earlierFiles`。已下载旧版的用户继续用旧版，App 里显示「有新版」，键盘空闲时也会提示，点「更新」下完新版后旧版才删；
   设置里存的旧 id 读取时自动换成新的。
 
 ### 2. Xcode 工程
@@ -299,6 +306,7 @@ xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyin \
 | --- | --- | --- |
 | `TEST_RUNNER_IME_LLM_TEST_MODEL` | `RustEngineAITests` 的本地模型测试：经 `LocalModelLoader` 加载 GGUF，在「我对天发誓这是我的」后打 shiyan，模型把「誓言」排到首位；再模拟内存警告卸载 | 这条测试跳过 |
 | `TEST_RUNNER_HOST_TEST_MODEL`（可选 `TEST_RUNNER_HOST_TEST_MODEL_ID`，默认 Qwen2.5） | `KeyboardSmokeTests.testLocalModelPicksByContext`：`HostTestSetup` 把模型拷进 App Group 的模型目录、选中它，键盘真的在扩展进程里加载 | 这条测试跳过 |
+| `TEST_RUNNER_HOST_TEST_EARLIER_MODEL` | 键盘的更新提示（`testUpdateNoticeComesBeforePredictions`、`testUpdateNoticeOpensAIPage`）：旧版模型文件的路径，比如官方的 `qwen2.5-0.5b-instruct-q4_k_m.gguf` | 这两条测试跳过 |
 | `TEST_RUNNER_SCREENSHOT_DIR` | 两组 UI 测试的截图目录 | 不写截图 |
 
 单元测试里和引擎有关的部分：
@@ -313,7 +321,7 @@ xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyin \
 UI 测试里，宿主 App 以 `-hostTest` 启动时 `HostTestSetup` 先把设置写成已知状态：`HOST_TEST_AI_MODE=off|apple|local`
 选 AI 方式，`HOST_TEST_MODEL` / `HOST_TEST_MODEL_ID` 放入并选中模型，`HOST_TEST_TEXT` 给输入框预填上文。
 
-- `KeyboardSmokeTests`（12 条）：聚焦输入框后键盘出现、键高不被压矮；打 nihao 点首选得到「你好」；输入中按逗号先上屏整句再插「，」；
+- `KeyboardSmokeTests`（20 条）：聚焦输入框后键盘出现、键高不被压矮；打 nihao 点首选得到「你好」；输入中按逗号先上屏整句再插「，」；
   退格；切英文直接上屏字母；数字页、符号页；点音节进入单音节选词；在点的音节上选字后回到整句、再点这个音节按退格撤销选字；
   点选输错的音节（如 nei）后按键输入（mei）直接删除原音节并在原处改写；展开候选网格；打 ok 有 👌 🆗；收起键盘再点输入框；上文「宪法保障公民的合法」下
   quanli 的首选是带 AI 标记的「权利」（规则重排）；本地模型在键盘进程里加载并把「誓言」提到首位；深色模式；横屏；
@@ -321,7 +329,7 @@ UI 测试里，宿主 App 以 `-hostTest` 启动时 `HostTestSetup` 先把设置
 - **触屏的音节选字与改写**（`KeySession::touch_syllable_editing`，iOS 打开、Windows 关闭）：点选某个音节时该音节与右侧对应的整句预览字同步标蓝，直接按字母键会删除被选中的音节并在原处改写新拼音（改写出的单音节或多音节及对应预览字持续标蓝，候选保持整句）；在点的音节上选完字回到整句，
   不自动跳到别的音节，首选是按这次选字重新排过的整句（有 AI 时带 ✦）；选到句尾且整句都已选定才直接上屏。
   点着已选定的音节按退格，撤销那里的选字。在候选栏里选前缀词（「他的名字」）仍是逐段选词：接着选剩下的部分。
-- `AppWalkthroughTests`（11 条）：宿主 App 逐屏截图（`build/screenshots/app/`）、下载暂停 / 继续 / 完成 / 删除、换成新版模型文件、换下载源、
+- `AppWalkthroughTests`（12 条）：宿主 App 逐屏截图（`build/screenshots/app/`）、下载暂停 / 继续 / 完成 / 删除、换成新版模型文件、换下载源、
   失败、大小不符、蜂窝网络提醒、空间不足，以及首页试打字框里键盘照常工作。
 
 XCUITest 能直接看到键盘扩展里的键（`app.keys["q"]`、`app.buttons["你好"]`），靠的是键和候选的无障碍标签。

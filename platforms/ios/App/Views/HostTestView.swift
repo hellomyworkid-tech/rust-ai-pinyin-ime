@@ -87,8 +87,11 @@ enum HostTestSetup {
            let directory = AppGroup.modelsDirectory {
             let files = FileManager.default
             let source = URL(fileURLWithPath: path)
-            // 旧版文件照原名放，用来试「以前下载过旧版」的情况
+            // 旧版文件照原名放，并去掉新版，用来试「以前下载过旧版」的情况
             let isEarlier = model.earlierFiles.contains { $0.fileName == source.lastPathComponent }
+            if isEarlier, files.fileExists(atPath: path) {
+                try? files.removeItem(at: directory.appendingPathComponent(model.fileName))
+            }
             let destination = directory.appendingPathComponent(isEarlier ? source.lastPathComponent : model.fileName)
             if isEarlier ? !model.isDownloaded : !model.isUpToDate {
                 try? files.createDirectory(at: directory, withIntermediateDirectories: true)

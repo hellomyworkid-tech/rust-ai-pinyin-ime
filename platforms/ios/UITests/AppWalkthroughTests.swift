@@ -191,10 +191,14 @@ final class AppWalkthroughTests: XCTestCase {
         XCTAssertTrue(button("delete-\(qwen25)").exists)
         let use = button("use-\(qwen25)")
         XCTAssertTrue(use.exists, "旧版应当能用")
-        if use.isEnabled { use.tap() }
+        if !use.isSelected { use.tap() }
+        XCTAssertTrue(use.isSelected)
+        Thread.sleep(forTimeInterval: 1) // 等勾选的动画结束
         shot("18-update-available")
         tab("首页")
         XCTAssertTrue(app.staticTexts["当前：本地模型（已就绪，有新版）"].waitForExistence(timeout: 5))
+        scrollTo(button("homeOpenAITabButton"))
+        XCTAssertEqual(button("homeOpenAITabButton").label, "前往「AI 选词」更新本地模型")
         shot("19-update-home")
         tab("AI 选词")
         scrollTo(update)
@@ -383,5 +387,35 @@ final class AppWalkthroughTests: XCTestCase {
         openApp.tap()
 
         XCTAssertTrue(app.navigationBars["输入设置"].waitForExistence(timeout: 5), "点击原生 SwiftUI Link 后应经 aipinyin://settings 跳转到输入设置页")
+    }
+
+    /// 键盘上的更新提示：开了完全访问，点一下直接打开「AI 选词」页（没开时的说明见 KeyboardSmokeTests）。
+    /// 需要旧版模型文件：xcodebuild 用 TEST_RUNNER_HOST_TEST_EARLIER_MODEL=<路径> 传入，没有就跳过。
+    func testUpdateNoticeOpensAIPage() throws {
+        guard let modelPath = ProcessInfo.processInfo.environment["HOST_TEST_EARLIER_MODEL"], !modelPath.isEmpty else {
+            throw XCTSkip("没有设置 HOST_TEST_EARLIER_MODEL")
+        }
+        forgetDismissedUpdates()
+        // 键盘读的是共享目录里的模型，不是假下载：借键盘测试的启动参数放好旧版模型并选中它，测完把设置还原
+        func hostTest(_ environment: [String: String]) {
+            app = XCUIApplication()
+            app.launchArguments = ["-hostTest"]
+            app.launchEnvironment = environment
+            app.launch()
+            app.terminate()
+        }
+        hostTest(["HOST_TEST_MODEL": modelPath, "HOST_TEST_MODEL_ID": qwen25])
+        defer { hostTest([:]) }
+
+        launch(["SIM_KEYBOARD_FULL_ACCESS": "1"])
+        let field = app.textViews["tryTextField"]
+        scrollTo(field)
+        field.tap()
+        let notice = button("本地模型有新版，打开 AI 拼音更新")
+        XCTAssertTrue(notice.waitForExistence(timeout: 10), "键盘上应当提示有新版")
+        Thread.sleep(forTimeInterval: 3) // 等跳转层装好
+        shot("27-keyboard-update-notice")
+        notice.tap()
+        XCTAssertTrue(app.navigationBars["AI 选词"].waitForExistence(timeout: 5), "点提示应当打开「AI 选词」页")
     }
 }

@@ -275,6 +275,14 @@ private struct AIRouteSection: View {
         }
     }
 
+    private var openAITabTitle: String {
+        if settings.settings.aiMode == .local {
+            if !selectedLocalReady { return "前往「AI 选词」下载本地模型" }
+            if selectedLocalHasUpdate { return "前往「AI 选词」更新本地模型" }
+        }
+        return "前往「AI 选词」查看详情或关闭"
+    }
+
     var body: some View {
         Section {
             HStack(spacing: 10) {
@@ -323,12 +331,7 @@ private struct AIRouteSection: View {
                 Button {
                     onOpenAITab()
                 } label: {
-                    Label(
-                        settings.settings.aiMode == .local && !selectedLocalReady
-                            ? "前往「AI 选词」下载本地模型"
-                            : "前往「AI 选词」查看详情或关闭",
-                        systemImage: "arrow.right.circle"
-                    )
+                    Label(openAITabTitle, systemImage: "arrow.right.circle")
                 }
                 .accessibilityIdentifier("homeOpenAITabButton")
             }

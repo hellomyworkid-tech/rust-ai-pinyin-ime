@@ -572,12 +572,7 @@ final class KeyboardSmokeTests: XCTestCase {
     /// iOS 26 起系统会给滚动区的边缘加模糊，这一行只有约 50 点高，不关掉就会整行糊掉
     func testIdlePredictionsAreSharp() {
         focusAndWaitForKeyboard()
-        app.buttons["快捷设置"].firstMatch.tap()
-        let toggle = app.buttons["空闲联想"].firstMatch
-        XCTAssertTrue(toggle.waitForExistence(timeout: 2))
-        if toggle.value as? String != "已开启" { toggle.tap() }
-        XCTAssertEqual(toggle.value as? String, "已开启")
-        app.buttons["关闭设置"].firstMatch.tap()
+        turnOnIdlePredictions()
 
         let first = app.buttons["idlePrediction-0"].firstMatch
         XCTAssertTrue(first.waitForExistence(timeout: 3), "打开空闲联想后工具栏应显示联想词")
@@ -593,6 +588,68 @@ final class KeyboardSmokeTests: XCTestCase {
         let word = first.label
         first.tap()
         waitForText(word)
+    }
+
+    private func turnOnIdlePredictions() {
+        app.buttons["快捷设置"].firstMatch.tap()
+        let toggle = app.buttons["空闲联想"].firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: 2))
+        if toggle.value as? String != "已开启" { toggle.tap() }
+        XCTAssertEqual(toggle.value as? String, "已开启")
+        app.buttons["关闭设置"].firstMatch.tap()
+    }
+
+    /// 正在用的本地模型有新版：空闲时顶栏提示更新，排在下一词联想前面；打字时让给候选。
+    /// 点 × 以后同一个版本不再提示，联想回来。
+    /// 需要旧版模型文件：xcodebuild 用 TEST_RUNNER_HOST_TEST_EARLIER_MODEL=<路径> 传入，没有就跳过。
+    func testUpdateNoticeComesBeforePredictions() throws {
+        guard let modelPath = ProcessInfo.processInfo.environment["HOST_TEST_EARLIER_MODEL"], !modelPath.isEmpty else {
+            throw XCTSkip("没有设置 HOST_TEST_EARLIER_MODEL")
+        }
+        app.terminate()
+        forgetDismissedUpdates()
+        app.launchEnvironment["HOST_TEST_MODEL"] = modelPath
+        app.launchEnvironment["HOST_TEST_MODEL_ID"] = "qwen2.5-0.5b-2026.12.23"
+        app.launch()
+        focusAndWaitForKeyboard()
+        let notice = app.buttons["keyboardNotice"].firstMatch
+        XCTAssertTrue(notice.waitForExistence(timeout: 5), "旧版模型在用，应当提示有新版")
+        XCTAssertEqual(notice.label, "本地模型有新版，打开 AI 拼音更新")
+        screenshot("light-update-notice")
+        XCUIDevice.shared.appearance = .dark
+        Thread.sleep(forTimeInterval: 1)
+        screenshot("dark-update-notice")
+        XCUIDevice.shared.appearance = .light
+
+        turnOnIdlePredictions()
+        XCTAssertTrue(notice.waitForExistence(timeout: 3))
+        let prediction = app.buttons["idlePrediction-0"].firstMatch
+        XCTAssertFalse(prediction.exists, "有更新提示时先不显示联想")
+
+        type("nihao")
+        XCTAssertFalse(notice.exists, "打字时让给候选")
+        app.buttons["你好"].firstMatch.tap()
+        waitForText("你好")
+        XCTAssertTrue(notice.waitForExistence(timeout: 3))
+
+        // 没开「允许完全访问」时键盘打不开 App：点了说明去哪里更新，过几秒恢复成提示
+        Thread.sleep(forTimeInterval: 1)
+        notice.tap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS '请从主屏幕打开「AI 拼音」'"))
+            .firstMatch.waitForExistence(timeout: 2))
+        screenshot("light-update-notice-tapped")
+        XCTAssertTrue(notice.waitForExistence(timeout: 6))
+
+        Thread.sleep(forTimeInterval: 1)
+        app.buttons["keyboardNoticeClose"].firstMatch.tap()
+        XCTAssertTrue(prediction.waitForExistence(timeout: 3), "关掉提示后联想应当回来")
+        XCTAssertFalse(notice.exists)
+        screenshot("light-update-notice-closed")
+        app.buttons["收起键盘"].firstMatch.tap()
+        Thread.sleep(forTimeInterval: 1)
+        field.tap()
+        XCTAssertTrue(prediction.waitForExistence(timeout: 10))
+        XCTAssertFalse(notice.exists, "同一个版本关掉以后不再提示")
     }
 
     /// 浅色 App 里回一下主屏幕再回来，键盘仍是浅色。2026-12-23 手机上碰到：按键区忽然变成深色，
@@ -738,5 +795,18 @@ final class KeyboardSmokeTests: XCTestCase {
         let goneExp = expectation(for: toggleGone, evaluatedWith: app.keys["中文，点按切换到英文"].firstMatch)
         XCTAssertEqual(XCTWaiter.wait(for: [goneExp], timeout: 4), .completed, "短按地球键后应切换到下一个输入法")
         screenshot("globe-after-switch")
+    }
+}
+
+extension XCTestCase {
+    /// 忘掉以前关过的更新提示（存在键盘自己的容器里），每次运行都从头开始。模拟器里的进程看得到别的容器
+    func forgetDismissedUpdates() {
+        let files = FileManager.default
+        let containers = URL(fileURLWithPath: NSHomeDirectory())
+            .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("PluginKitPlugin")
+        for container in (try? files.contentsOfDirectory(at: containers, includingPropertiesForKeys: nil)) ?? [] {
+            try? files.removeItem(at: container.appendingPathComponent(
+                "Library/Application Support/AIPinyin/dismissed_updates.json"))
+        }
     }
 }

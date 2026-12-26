@@ -507,7 +507,7 @@ final class LexiconDownloadTests: XCTestCase {
         XCTAssertEqual(transport.starts.map(\.url), [item.downloadURL])
     }
 
-    func testKeyboardStatusNotePromptsUpdateWhenOlderFullLexiconIsInstalled() throws {
+    func testOlderFullLexiconIsRecognized() throws {
         let current = LexiconCatalog.current
         let olderURL = lexiconDirectory.appendingPathComponent("merged_lexicon-2026.12.05.bin")
         let currentURL = lexiconDirectory.appendingPathComponent(current.fileName)
@@ -517,29 +517,11 @@ final class LexiconDownloadTests: XCTestCase {
         XCTAssertFalse(LexiconCatalog.isOlderThanCurrent(currentURL, current: current))
         XCTAssertFalse(LexiconCatalog.isOlderThanCurrent(newerURL, current: current))
 
-        // 仅装有旧版完整词库：hasOlderInstalledVersion 为 true，键盘空闲栏提示更新
+        // 仅装有旧版完整词库时算有新版，最新的装好后不算（键盘上的提示见 KeyboardNoticeTests）
         try placeLexicon("merged_lexicon-2026.12.05.bin", bytes: 100)
         XCTAssertTrue(LexiconCatalog.hasOlderInstalledVersion(in: lexiconDirectory, current: current))
-        XCTAssertTrue(LexiconSource.downloaded(olderURL).hasNewerVersion(current: current))
-        XCTAssertEqual(
-            LexiconSource.keyboardStatusNote(for: .downloaded(olderURL), current: current),
-            "有新版词库，打开 AI 拼音 App 更新"
-        )
-
-        // 最新完整词库装好后：不再提示更新
         try placeLexicon(current.fileName, bytes: current.installedBytes)
         XCTAssertFalse(LexiconCatalog.hasOlderInstalledVersion(in: lexiconDirectory, current: current))
-        XCTAssertFalse(LexiconSource.downloaded(currentURL).hasNewerVersion(current: current))
-        XCTAssertNil(LexiconSource.keyboardStatusNote(for: .downloaded(currentURL), current: current))
-        XCTAssertNil(LexiconSource.keyboardStatusNote(for: .bundledFull(currentURL), current: current))
-        XCTAssertEqual(
-            LexiconSource.keyboardStatusNote(for: .fallback(URL(fileURLWithPath: "/fallback.bin")), current: current),
-            "基础词库，打开 AI 拼音 App 下载完整词库"
-        )
-        XCTAssertEqual(
-            LexiconSource.keyboardStatusNote(for: nil, current: current),
-            "还没有中文词库，打开 AI 拼音 App 下载"
-        )
     }
 
     func testTrigramLMDownloadCoexistsWithLexiconAndReloadsEngine() async throws {
@@ -607,8 +589,8 @@ final class LexiconDownloadTests: XCTestCase {
         _ = controller.ensureEngine()
         XCTAssertEqual(createdCount, 1)
         XCTAssertEqual(
-            LexiconSource.keyboardStatusNote(for: .downloaded(lexURL), trigramLM: nil, current: lex, currentTrigramLM: tri),
-            "有新版语言模型，打开 AI 拼音 App 更新"
+            KeyboardNotice.current(lexicon: .downloaded(lexURL), trigramLM: nil, model: nil, currentLexicon: lex, currentTrigramLM: tri),
+            .update(lexicon: [tri], model: nil)
         )
 
         currentTri = lexiconDirectory.appendingPathComponent(tri.fileName)
@@ -617,7 +599,7 @@ final class LexiconDownloadTests: XCTestCase {
         _ = controller.ensureEngine()
         XCTAssertEqual(createdCount, 2)
         XCTAssertNil(
-            LexiconSource.keyboardStatusNote(for: .downloaded(lexURL), trigramLM: currentTri, current: lex, currentTrigramLM: tri)
+            KeyboardNotice.current(lexicon: .downloaded(lexURL), trigramLM: currentTri, model: nil, currentLexicon: lex, currentTrigramLM: tri)
         )
     }
 }

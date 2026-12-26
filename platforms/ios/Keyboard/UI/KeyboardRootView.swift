@@ -345,5 +345,8 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             existing.removeFromSuperview()
             voicePanelIfLoaded = nil
         }
+        if let notice = toolbar.noticeBar, notice.isHidden {
+            notice.removeLink()
+        }
     }
 }

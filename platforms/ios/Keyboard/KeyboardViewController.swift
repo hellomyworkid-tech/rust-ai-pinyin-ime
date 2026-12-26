@@ -98,14 +98,18 @@ final class KeyboardViewController: UIInputViewController {
             self.render()
         }
         created.onNotice = { [weak self] note in
-            self?.showTemporaryVoiceNotice(note)
+            self?.showTemporaryNotice(note)
         }
         voiceStorage = created
         return created
     }
 
-    private var voiceNotice: String?
-    private var voiceNoticeClearTask: Task<Void, Never>?
+    /// 词库没装好、词库或本地模型有新版时的提示。要看磁盘，所以不在 render() 里算，只在 refreshNotice() 里更新
+    private var notice: KeyboardNotice?
+    private var noticeLinkTask: Task<Void, Never>?
+
+    private var temporaryNotice: String?
+    private var temporaryNoticeClearTask: Task<Void, Never>?
     /// 刚刚通过语音整理上屏的文本与整理前原文；仅在下一次输入/切换输入框/点击还原前保留，供工具栏一键还原
     private var pendingVoiceOriginal: (committed: String, original: String)?
 
@@ -116,7 +120,7 @@ final class KeyboardViewController: UIInputViewController {
         let proxy = textDocumentProxy
         guard let before = proxy.documentContextBeforeInput,
               before.hasSuffix(pending.committed) else {
-            showTemporaryVoiceNotice("内容已变化，无法还原原文")
+            showTemporaryNotice("内容已变化，无法还原原文")
             return
         }
         for _ in 0..<pending.committed.count {
@@ -124,16 +128,16 @@ final class KeyboardViewController: UIInputViewController {
         }
         proxy.insertText(pending.original)
         input.hostTextDidChange()
-        showTemporaryVoiceNotice("已还原语音原文")
+        showTemporaryNotice("已还原语音原文")
     }
 
-    private func showTemporaryVoiceNotice(_ note: String) {
-        voiceNotice = note
-        voiceNoticeClearTask?.cancel()
-        voiceNoticeClearTask = Task { @MainActor [weak self] in
+    private func showTemporaryNotice(_ note: String) {
+        temporaryNotice = note
+        temporaryNoticeClearTask?.cancel()
+        temporaryNoticeClearTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(3.5))
             guard let self, !Task.isCancelled else { return }
-            self.voiceNotice = nil
+            self.temporaryNotice = nil
             self.render()
         }
         render()
@@ -290,8 +294,8 @@ final class KeyboardViewController: UIInputViewController {
                 guard let self else { return }
                 self.feedback.keyDown()
                 self.pendingVoiceOriginal = nil
-                self.voiceNotice = nil
-                self.voiceNoticeClearTask?.cancel()
+                self.temporaryNotice = nil
+                self.temporaryNoticeClearTask?.cancel()
                 self.voice.begin(hasFullAccess: self.effectiveHasFullAccess)
                 self.render()
             }
@@ -319,8 +323,8 @@ final class KeyboardViewController: UIInputViewController {
             } else {
                 self.pendingVoiceOriginal = nil
                 self.setSettingsExpanded(false)
-                self.voiceNotice = nil
-                self.voiceNoticeClearTask?.cancel()
+                self.temporaryNotice = nil
+                self.temporaryNoticeClearTask?.cancel()
                 self.voice.begin(hasFullAccess: self.effectiveHasFullAccess)
             }
             self.render()
@@ -352,6 +356,17 @@ final class KeyboardViewController: UIInputViewController {
                 self?.input.beginIdlePredictionTouch()
             } else {
                 self?.input.endIdlePredictionTouch()
+            }
+        }
+        rootView.toolbar.onCreateNoticeBar = { [weak self] bar in
+            bar.onTouchDown = { self?.feedback.keyDown() }
+            bar.onTap = { self?.showTemporaryNotice("请从主屏幕打开「AI 拼音」") }
+            bar.onClose = {
+                guard let self else { return }
+                self.feedback.keyDown()
+                self.notice?.dismiss(at: EngineFactory.dismissedUpdatesURL)
+                self.refreshNotice()
+                self.render()
             }
         }
 
@@ -474,6 +489,7 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private func ensureEngineAndAI(deferColdLocalLoad: Bool = false) {
+        refreshNotice()
         ai.apply(settings, deferColdLocalLoad: deferColdLocalLoad)
         input.ensureEngine()
         if settings.aiMode != .off {
@@ -514,6 +530,7 @@ final class KeyboardViewController: UIInputViewController {
             didRegisterWithCoordinator = true
             LocalModelCoordinator.shared.controllerWillAppear(ObjectIdentifier(self))
             reloadSettings()
+            refreshNotice()
             input.keyboardWillAppear()
             syncField(policy: .exactOnlyDeferFallback)
         } else {
@@ -558,7 +575,8 @@ final class KeyboardViewController: UIInputViewController {
             if postureChanged
                 || self.rootView.keyboard.config.nineKey != self.input.isT9ModeActive
                 || self.rootView.unfoldedNineKey
-                || self.settings.portraitIdleNextWordBar {
+                || self.settings.portraitIdleNextWordBar
+                || self.notice != nil {
                 self.render()
             }
             if self.pendingCompositions.mayHaveEntries {
@@ -871,8 +889,7 @@ final class KeyboardViewController: UIInputViewController {
         }
         let mode = chinese ? (nineKey ? "九宫格" : "中文") : "英文"
         var status = aiStatus.isEmpty ? mode : "\(mode) · \(aiStatus)"
-        if let note = lexiconNote { status = "\(mode) · \(note)" }
-        if let vNote = voiceNotice, !composing { status = vNote }
+        if let vNote = temporaryNotice, !composing { status = vNote }
         if rootView.keyboard.isTrackpadActive {
             status = "左右滑动移动光标"
         }
@@ -903,7 +920,7 @@ final class KeyboardViewController: UIInputViewController {
             && !showSettings
             && !showSymbols
             && !rootView.keyboard.isTrackpadActive
-        if canRestoreVoiceOriginal && voiceNotice == nil {
+        if canRestoreVoiceOriginal && temporaryNotice == nil {
             status = "已整理语音"
         }
         #if DEBUG
@@ -925,6 +942,16 @@ final class KeyboardViewController: UIInputViewController {
         if showSettings {
             rootView.settingsPanel.apply(makeSettingsPanelState(landscape: landscape, isUnfolded: unfolded))
         }
+        // 顶栏中间一次只放一样：临时消息、提示、下一词联想、状态文字，前面的优先
+        let isIdle = !composing
+            && !voiceActive
+            && !showSettings
+            && !showSymbols
+            && !rootView.keyboard.isTrackpadActive
+            && temporaryNotice == nil
+            && !canRestoreVoiceOriginal
+        rootView.toolbar.setNotice(isIdle ? notice : nil)
+        if isIdle, notice != nil { prepareNoticeLink() }
         rootView.isSymbolPanelVisible = showSymbols
         if showSymbols {
             rootView.symbolPanel.apply(.init(category: symbolCategory, isLocked: isSymbolPanelLocked, landscape: landscape))
@@ -946,15 +973,9 @@ final class KeyboardViewController: UIInputViewController {
             }
         } else {
             let showPortraitIdlePredictions = settings.portraitIdleNextWordBar
-                && !composing
-                && !voiceActive
-                && !showSettings
-                && !showSymbols
+                && isIdle
                 && chinese
-                && !rootView.keyboard.isTrackpadActive
-                && voiceNotice == nil
-                && lexiconNote == nil
-                && !canRestoreVoiceOriginal
+                && notice == nil
             if showPortraitIdlePredictions {
                 input.refreshIdlePredictions(limit: 16)
                 rootView.toolbar.setIdlePredictions(input.idlePredictions)
@@ -965,10 +986,34 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
-    /// 还没有完整词库或存在新版完整词库待更新时，状态栏提示去 App 里下载/更新（比 AI 选词的状态要紧）
-    private var lexiconNote: String? {
-        guard input.engine != nil else { return nil }
-        return LexiconSource.keyboardStatusNote(for: input.engineLexicon, trigramLM: input.engineTrigramLM)
+    /// 键盘出现（首帧之后，或引擎已在时）、换 AI 选词方式、关掉提示后更新
+    private func refreshNotice() {
+        notice = KeyboardNotice.current(
+            lexicon: EngineFactory.lexiconSource(),
+            trigramLM: EngineFactory.trigramLMURL(),
+            // 别的方式下，App 的「AI 选词」页里没有更新模型的地方
+            model: settings.aiMode == .local ? ModelCatalog.find(settings.localModelID) : nil,
+            dismissed: KeyboardNotice.dismissed(at: EngineFactory.dismissedUpdatesURL)
+        )
+        if notice == nil { rootView.toolbar.noticeBar?.removeLink() }
+    }
+
+    /// 开了「允许完全访问」时，给提示条装上直接打开 App 的跳转层。它要加载 SwiftUI：等键盘滑入、模型开始加载以后再装，
+    /// 动态库先在后台读好，主线程只建视图
+    private func prepareNoticeLink() {
+        guard noticeLinkTask == nil, isVisible, rootView.toolbar.noticeBar?.hasLink == false,
+              effectiveHasFullAccess else { return }
+        noticeLinkTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(0.6))
+            await Task.detached(priority: .utility) { _ = AuxBridgeLoader.shared() }.value
+            guard let self else { return }
+            self.noticeLinkTask = nil
+            if self.isVisible, let bar = self.rootView.toolbar.noticeBar, !bar.isHidden {
+                let start = KeyboardTrace.now
+                bar.installLink(in: self)
+                KeyboardTrace.event("notice.linkReady", "\(KeyboardTrace.ms(since: start))ms")
+            }
+        }
     }
 
     private var diagnosticsLexiconLabel: String {
@@ -1311,6 +1356,7 @@ extension KeyboardViewController: QuickSettingsPanelDelegate {
         input.apply(settings)
         input.ensureEngine()
         ai.apply(settings)
+        refreshNotice()
         render()
     }
 

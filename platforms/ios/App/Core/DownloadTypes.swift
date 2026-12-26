@@ -78,9 +78,10 @@ enum ModelDownloadState: Equatable {
     case downloaded
     case failed(DownloadFailure)
 
-    var isActive: Bool {
+    /// 不用用户再做什么，自己会下完、装好
+    var isRunning: Bool {
         switch self {
-        case .downloading, .paused, .finishing: return true
+        case .downloading, .finishing: return true
         default: return false
         }
     }

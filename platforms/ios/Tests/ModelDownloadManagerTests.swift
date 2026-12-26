@@ -372,6 +372,52 @@ final class ModelDownloadManagerTests: XCTestCase {
         XCTAssertEqual(state, .downloading(received: 500, total: 1000))
     }
 
+    // MARK: - 给键盘看的「正在下载」标记
+
+    private var isMarked: Bool { DownloadMarker.exists(for: model.fileName, in: modelsDirectory) }
+
+    /// 自己会下完的时候有标记；暂停、失败、装好以后没有，键盘该提示的又会提示
+    func testMarkerFollowsTheDownload() throws {
+        try FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
+        transport.emit(.reconnected)
+        XCTAssertFalse(isMarked)
+        manager.start(model)
+        XCTAssertTrue(isMarked)
+        transport.emit(.progress(id: model.id, received: 400, total: 1000))
+        XCTAssertTrue(isMarked)
+
+        manager.pause(model)
+        transport.emit(.paused(id: model.id, resumeData: nil))
+        XCTAssertFalse(isMarked)
+        manager.resume(model)
+        XCTAssertTrue(isMarked)
+
+        transport.emit(.failed(id: model.id, failure: .network("断网"), resumeData: nil))
+        XCTAssertFalse(isMarked)
+        manager.start(model)
+        XCTAssertTrue(isMarked)
+        transport.emit(.finished(id: model.id, file: try stagedFile(size: 1000)))
+        XCTAssertEqual(state, .downloaded)
+        XCTAssertFalse(isMarked)
+    }
+
+    /// 重新打开 App：查清楚后台还在不在下以前，上次留下的标记先不动
+    func testMarkerFromTheLastRunIsSettledAfterReconnecting() throws {
+        try FileManager.default.createDirectory(at: modelsDirectory, withIntermediateDirectories: true)
+        DownloadMarker.set(true, for: model.fileName, in: modelsDirectory)
+        manager = makeManager()
+        XCTAssertTrue(isMarked)
+        transport.emit(.active(id: model.id, received: 100, total: 1000))
+        transport.emit(.reconnected)
+        XCTAssertTrue(isMarked, "还在下")
+
+        transport = FakeDownloadTransport()
+        manager = makeManager()
+        XCTAssertTrue(isMarked)
+        transport.emit(.reconnected)
+        XCTAssertFalse(isMarked, "App 被划掉过，下载已经断了")
+    }
+
     // MARK: - 暂停、继续
 
     func testPauseThenResumeUsesResumeData() throws {

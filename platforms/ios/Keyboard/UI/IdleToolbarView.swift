@@ -1,7 +1,7 @@
 import UIKit
 
 /// 没在输入时候选栏位置上的工具条：
-/// - 默认：左边是快捷设置按钮 + 状态文字，右边是收起键盘；
+/// - 默认：左边是快捷设置按钮，右边是收起键盘；中间依次看有没有提示（词库、模型有新版等）、下一词联想，都没有就是状态文字；
 /// - 快捷设置面板展开时：左边变为返回 `<`，中间显示面板标题或提示，右边变为关闭 `⊗`（同元输入法两级防误触交互）。
 final class IdleToolbarView: UIView, UIScrollViewDelegate {
     /// 折叠屏展开态右上角形态快捷切换按钮
@@ -25,6 +25,8 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
     var onDismiss: (() -> Void)?
     var onSelectIdlePrediction: ((String) -> Void)?
     var onIdlePredictionTouchChanged: ((Bool) -> Void)?
+    /// 刚创建提示条时调用，由控制器接上点按
+    var onCreateNoticeBar: ((NoticeBarView) -> Void)?
 
     private var isPanelOpen = false
     private var showsRestoreOriginal = false
@@ -33,6 +35,8 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
     private var unfoldedAccessory: UnfoldedAccessory = .hidden
     private var normalStatus = ""
     private var panelNotice: String?
+    private var notice: KeyboardNotice?
+    private(set) var noticeBar: NoticeBarView?
     private var idlePredictions: [String] = []
     /// 仅在开启「空闲态显示下一词联想」且有词可展时按需创建，关闭状态下零冷启动视图开销
     private var predictionScrollView: TouchCancellingScrollView?
@@ -138,6 +142,25 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
         isPanelOpen = open
         panelNotice = notice
         applyAppearance()
+    }
+
+    /// 设置中间的提示，nil 表示现在不显示
+    func setNotice(_ newNotice: KeyboardNotice?) {
+        guard newNotice != notice else { return }
+        notice = newNotice
+        if let newNotice { ensureNoticeBar().show(newNotice) }
+        updateMiddleVisibility()
+        setNeedsLayout()
+    }
+
+    private func ensureNoticeBar() -> NoticeBarView {
+        if let existing = noticeBar { return existing }
+        let created = NoticeBarView()
+        created.isHidden = true
+        addSubview(created)
+        noticeBar = created
+        onCreateNoticeBar?(created)
+        return created
     }
 
     /// 设置直板/常规空闲态顶栏的下一词联想列表；传空数组时恢复展示原状态文字
@@ -262,8 +285,10 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
     }
 
     private func updateMiddleVisibility() {
-        let showPredictions = !isPanelOpen && !showsRestoreOriginal && !idlePredictions.isEmpty
-        statusLabel.isHidden = showPredictions
+        let showNotice = !isPanelOpen && !showsRestoreOriginal && notice != nil
+        let showPredictions = !isPanelOpen && !showsRestoreOriginal && !showNotice && !idlePredictions.isEmpty
+        statusLabel.isHidden = showNotice || showPredictions
+        noticeBar?.isHidden = !showNotice
         predictionScrollView?.isHidden = !showPredictions
     }
 
@@ -399,10 +424,14 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
             height: bounds.height
         )
         statusLabel.frame = middleRect
+        let pillH = max(24, min(32, bounds.height - 10))
+        let pillY = floor((bounds.height - pillH) / 2)
+        if let noticeBar, !noticeBar.isHidden {
+            noticeBar.frame = CGRect(x: middleRect.minX, y: pillY,
+                                     width: min(middleRect.width, noticeBar.fittingWidth), height: pillH)
+        }
         if let scroll = predictionScrollView, !scroll.isHidden {
             scroll.frame = middleRect
-            let pillH = max(24, min(32, bounds.height - 10))
-            let pillY = floor((bounds.height - pillH) / 2)
             let gap: CGFloat = 6
             var x: CGFloat = 0
             for idx in 0..<idlePredictions.count where idx < predictionButtons.count {

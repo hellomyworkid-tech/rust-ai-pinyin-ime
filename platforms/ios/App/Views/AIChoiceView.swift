@@ -240,8 +240,8 @@ private struct ModelRow: View {
                         .labelStyle(.titleAndIcon)
                 }
                 .buttonStyle(.borderless)
-                .disabled(selected)
                 .accessibilityIdentifier("use-\(model.id)")
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
     }
@@ -317,7 +317,13 @@ private struct ModelRow: View {
     private func button(_ title: String, systemImage: String, role: ButtonRole? = nil, id: String,
                         action: @escaping () -> Void) -> some View {
         Button(role: role, action: action) {
-            Label(title, systemImage: systemImage)
+            Label {
+                Text(title)
+            } icon: {
+                // 列表里的图标不跟着按钮的 role 变色，不写就是「红字蓝图标」
+                Image(systemName: systemImage)
+                    .foregroundStyle(role == .destructive ? Color.red : Color.accentColor)
+            }
         }
         .buttonStyle(.borderless)
         .accessibilityIdentifier("\(id)-\(model.id)")

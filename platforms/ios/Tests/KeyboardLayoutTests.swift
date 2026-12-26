@@ -937,6 +937,87 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertEqual(hiddenIdleTile?.isHidden, true)
     }
 
+    /// 更新提示排在下一词联想和状态文字前面；展开快捷设置时让开；提示没了，联想回来
+    func testIdleToolbarShowsNoticeBeforePredictions() throws {
+        let toolbar = IdleToolbarView(frame: CGRect(x: 0, y: 0, width: 390, height: 50))
+        toolbar.setIdlePredictions(["攻势", "权利", "记忆"])
+        XCTAssertNil(toolbar.noticeBar, "没有提示时不创建")
+        let predictions = try XCTUnwrap(toolbar.subviews.first { $0.accessibilityIdentifier == "idlePredictionScroll" })
+
+        var closed = 0
+        var tapped = 0
+        toolbar.onCreateNoticeBar = { bar in
+            bar.onClose = { closed += 1 }
+            bar.onTap = { tapped += 1 }
+        }
+        toolbar.setNotice(.update(lexicon: [], model: ModelCatalog.all[0]))
+        let bar = try XCTUnwrap(toolbar.noticeBar)
+        XCTAssertFalse(bar.isHidden)
+        XCTAssertTrue(predictions.isHidden)
+        toolbar.setIdlePredictions(["的"])
+        XCTAssertTrue(predictions.isHidden)
+
+        toolbar.setPanelOpen(true)
+        XCTAssertTrue(bar.isHidden)
+        toolbar.setPanelOpen(false)
+        XCTAssertFalse(bar.isHidden)
+        toolbar.setRestoreOriginalVisible(true)
+        XCTAssertTrue(bar.isHidden, "「还原原文」只在刚说完时有，先让它")
+        toolbar.setRestoreOriginalVisible(false)
+
+        let controls = bar.subviews.compactMap { $0 as? UIControl }
+        controls.first { $0.accessibilityIdentifier == "keyboardNotice" }?.sendActions(for: .touchUpInside)
+        controls.first { $0.accessibilityIdentifier == "keyboardNoticeClose" }?.sendActions(for: .touchUpInside)
+        XCTAssertEqual([tapped, closed], [1, 1])
+
+        toolbar.setNotice(nil)
+        XCTAssertTrue(bar.isHidden)
+        XCTAssertFalse(predictions.isHidden)
+    }
+
+    /// 每条提示在每种宽度的手机上都放得下，不会截断；关不掉的提示没有 ×
+    func testNoticeTextFitsOnEveryPhone() throws {
+        let lexicon = [LexiconCatalog.current], model = ModelCatalog.all[0]
+        let notices: [KeyboardNotice] = [.noLexicon, .basicLexicon, .update(lexicon: lexicon, model: nil),
+                                         .update(lexicon: [], model: model), .update(lexicon: lexicon, model: model)]
+        for width in [375, 390, 393, 402, 420, 430, 440] as [CGFloat] {
+            let toolbar = IdleToolbarView(frame: CGRect(x: 0, y: 0, width: width, height: 50))
+            toolbar.setVoiceControl(visible: true, active: false)
+            for notice in notices {
+                toolbar.setNotice(notice)
+                toolbar.layoutIfNeeded()
+                let bar = try XCTUnwrap(toolbar.noticeBar)
+                bar.layoutIfNeeded()
+                let controls = bar.subviews.compactMap { $0 as? UIControl }
+                let message = try XCTUnwrap(controls.first { $0.accessibilityIdentifier == "keyboardNotice" })
+                let close = try XCTUnwrap(controls.first { $0.accessibilityIdentifier == "keyboardNoticeClose" })
+                let label = try XCTUnwrap(message.subviews.compactMap { $0 as? UILabel }.first)
+                XCTAssertEqual(label.text, notice.text)
+                XCTAssertGreaterThanOrEqual(label.frame.width, label.intrinsicContentSize.width * label.minimumScaleFactor,
+                                            "\(width) 点宽放不下「\(notice.text)」")
+                XCTAssertEqual(close.isHidden, !notice.isDismissible)
+                XCTAssertLessThanOrEqual(label.frame.maxX, notice.isDismissible ? close.frame.minX : bar.bounds.maxX)
+            }
+        }
+    }
+
+    /// 选完词，提示条会马上换到候选栏的位置上：紧跟着的一下不算数
+    func testNoticeIgnoresTouchesRightAfterItAppears() throws {
+        let toolbar = IdleToolbarView(frame: CGRect(x: 0, y: 0, width: 390, height: 50))
+        toolbar.setNotice(.update(lexicon: [], model: ModelCatalog.all[0]))
+        toolbar.layoutIfNeeded()
+        let bar = try XCTUnwrap(toolbar.noticeBar)
+        bar.layoutIfNeeded()
+        let point = CGPoint(x: 60, y: bar.bounds.midY)
+        XCTAssertTrue(bar.hitTest(point, with: nil) === bar)
+        Thread.sleep(forTimeInterval: NoticeBarView.touchLockout + 0.05)
+        XCTAssertEqual(bar.hitTest(point, with: nil)?.accessibilityIdentifier, "keyboardNotice")
+        // 打了一个词再回来，又重新算
+        toolbar.setNotice(nil)
+        toolbar.setNotice(.update(lexicon: [], model: ModelCatalog.all[0]))
+        XCTAssertTrue(bar.hitTest(point, with: nil) === bar)
+    }
+
     /// 系统默认给滚动区加的边缘模糊会把窄条里的字糊掉：键盘里每一个滚动区都要关掉它
     func testEveryScrollViewInKeyboardHidesSystemEdgeBlur() {
         let root = KeyboardRootView(frame: CGRect(x: 0, y: 0, width: 440, height: 266))
