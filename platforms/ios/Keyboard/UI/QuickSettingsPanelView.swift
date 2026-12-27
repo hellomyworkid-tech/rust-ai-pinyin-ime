@@ -399,8 +399,8 @@ final class QuickSettingsPanelView: UIView,
         configure(.mode(.cloud), icon: "cloud", title: "云端模型",
                   isOn: s.aiMode == .cloud, dimmed: !newState.hasFullAccess || CloudChat(s) == nil,
                   compact: compact, emphasized: s.aiMode == .cloud)
-        configure(.mode(.off), icon: "bolt.slash", title: "关闭 AI",
-                  isOn: s.aiMode == .off, dimmed: false, compact: compact, emphasized: s.aiMode == .off)
+        configure(.mode(.off), icon: "power", title: "AI 选词",
+                  isOn: s.aiChoiceEnabled, dimmed: false, compact: compact, emphasized: s.aiChoiceEnabled)
         // Nova 模式下给一个手动重启入口：自动退避重试失败后还能一键重载，不必收起键盘
         if s.aiMode == .nova {
             configure(.restartModel, icon: "arrow.triangle.2.circlepath", title: "重启模型",
@@ -611,7 +611,8 @@ final class QuickSettingsPanelView: UIView,
     private func handleTap(_ item: Item) {
         switch item {
         case .mode(let mode):
-            delegate?.quickSettingsPanel(self, didSelectAIMode: mode)
+            let target = mode == .off && !state.settings.aiChoiceEnabled ? state.settings.lastAIChoiceMode : mode
+            delegate?.quickSettingsPanel(self, didSelectAIMode: target)
         case .scheme:
             delegate?.quickSettingsPanelDidTapScheme(self)
         case .keyboardLayout:

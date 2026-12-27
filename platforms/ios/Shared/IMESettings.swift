@@ -395,7 +395,20 @@ struct IMESettings: Codable, Equatable {
     static let spaceArcFanBackgroundRange = 0...100
     static let defaultSpaceArcFanBackgroundPercent = 80
 
-    var aiMode: AIMode = .apple
+    private(set) var lastAIChoiceMode: AIMode = .apple
+    var aiMode: AIMode = .apple {
+        didSet { if aiMode != .off { lastAIChoiceMode = aiMode } }
+    }
+    // Keep the persisted effective mode compatible with older keyboards.
+    var aiChoiceEnabled: Bool {
+        get { aiMode != .off }
+        set {
+            guard newValue != aiChoiceEnabled else { return }
+            aiMode = newValue ? lastAIChoiceMode : .off
+        }
+    }
+    var voiceDirectInsertEnabled = false
+    var voiceLexiconMatchEnabled = true
     var cloudProvider: String = "custom"
     var cloudBaseURL: String = ""
     var cloudAPIKey: String = ""
@@ -492,6 +505,10 @@ struct IMESettings: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = IMESettings()
         aiMode = c.value(.aiMode) ?? d.aiMode
+        let rememberedMode: AIMode = c.value(.lastAIChoiceMode) ?? .apple
+        lastAIChoiceMode = aiMode != .off ? aiMode : (rememberedMode == .off ? .apple : rememberedMode)
+        voiceDirectInsertEnabled = c.value(.voiceDirectInsertEnabled) ?? d.voiceDirectInsertEnabled
+        voiceLexiconMatchEnabled = c.value(.voiceLexiconMatchEnabled) ?? d.voiceLexiconMatchEnabled
         cloudProvider = c.value(.cloudProvider) ?? d.cloudProvider
         cloudBaseURL = c.value(.cloudBaseURL) ?? d.cloudBaseURL
         cloudAPIKey = c.value(.cloudAPIKey) ?? d.cloudAPIKey

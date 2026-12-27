@@ -31,6 +31,17 @@ struct VoiceSettingsView: View {
             }
 
             Section {
+                Toggle("边说边输（识别即上屏）", isOn: settings.binding(\.voiceDirectInsertEnabled))
+                Text("Apple 和 SenseVoice 的中间结果会在输入框中实时更新，完成时定稿。云端和 Qwen3 仅在返回最终结果后上屏。")
+                    .font(.footnote).foregroundStyle(.secondary)
+                Toggle("词库配对纠错", isOn: settings.binding(\.voiceLexiconMatchEnabled))
+                Text("在本机结合个人词典、常用语和系统词库匹配同音字词，再按设置润色。关闭后不使用个人词表或同音纠错。")
+                    .font(.footnote).foregroundStyle(.secondary)
+            } header: {
+                Text("上屏方式")
+            }
+
+            Section {
                 ForEach(IMESettings.VoiceASRMode.allCases, id: \.self) { mode in
                     voiceASRModeRow(mode)
                 }

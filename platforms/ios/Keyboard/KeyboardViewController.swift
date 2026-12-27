@@ -118,14 +118,13 @@ final class KeyboardViewController: UIInputViewController {
             },
             vocabulary: { [weak self] in
                 guard let self else { return [] }
-                let engine = self.input.ensureEngine()
-                _ = engine.reloadUserDictionaryIfChanged()
-                return engine.voiceVocabulary(limit: 100)
+                return self.input.ensureEngine().voiceVocabulary(limit: 100)
             },
             correct: { [weak self] text in
                 guard let self else { return text }
                 let engine = self.input.ensureEngine()
-                return engine.correctVoiceTranscript(text)
+                let corrected = engine.correctVoiceTranscript(text)
+                return self.voiceMatcher.match(text, corrected: corrected)
             },
             polisher: voicePolisher,
             polishEnabled: { [weak self] in
@@ -144,10 +143,18 @@ final class KeyboardViewController: UIInputViewController {
             }
         }
         created.onLevel = { [weak self] level in self?.rootView.voicePanelIfLoaded?.setLevel(level) }
+        created.onPreview = { [weak self] text in self?.previewVoice(text) }
+        created.onDiscardPreview = { [weak self] in self?.endVoicePreview(commit: false) }
         created.onCommit = { [weak self] text in
-            self?.input.commitVoiceTranscript(text)
-            if self?.isVisible == true {
-                self?.aiStorage?.restoreLocalModelIfYielded()
+            guard let self else { return }
+            if self.markedVoiceDocument != nil {
+                self.previewVoice(text)
+                self.endVoicePreview(commit: true)
+            } else if !self.voicePreviewInterrupted {
+                self.input.commitVoiceTranscript(text)
+            }
+            if self.isVisible {
+                self.aiStorage?.restoreLocalModelIfYielded()
             }
         }
         created.onNotice = { [weak self] note in
@@ -155,6 +162,62 @@ final class KeyboardViewController: UIInputViewController {
         }
         voiceStorage = created
         return created
+    }
+
+    private var voiceMatcher = VoiceLexiconMatcher()
+    private var markedVoiceDocument: UUID?
+    private var markedVoiceText = ""
+    private var voicePreviewInterrupted = false
+
+    private func beginVoiceInput() {
+        endVoicePreview(commit: false)
+        voicePreviewInterrupted = false
+        if settings.voiceLexiconMatchEnabled {
+            let phrases = PhraseStore.loadForKeyboard(overrideURL: EngineFactory.phrasesOverrideURL)
+            voiceMatcher = VoiceLexiconMatcher(phrases: phrases)
+            _ = input.ensureEngine().reloadUserDictionaryIfChanged()
+        }
+        voice.begin(hasFullAccess: effectiveHasFullAccess)
+    }
+
+    /// Use the host's marked range, not repeated deleteBackward calls. Revisions
+    /// can shrink, replace or extend the hypothesis, including multi-unit characters.
+    private func previewVoice(_ text: String) {
+        guard !voicePreviewInterrupted else { return }
+        guard let id = currentDocumentID, id == documentID, !input.isComposing,
+              textDocumentProxy.selectedText?.isEmpty != false else {
+            // Before any preview, fall back to ordinary final-only insertion when
+            // a host cannot provide a stable identifier. Never replace a selection.
+            if markedVoiceDocument == nil && textDocumentProxy.selectedText?.isEmpty != false && currentDocumentID == documentID { return }
+            endVoicePreview(commit: true)
+            voicePreviewInterrupted = true
+            return
+        }
+        if let previous = markedVoiceDocument, previous != id {
+            endVoicePreview(commit: false)
+            voicePreviewInterrupted = true
+            return
+        }
+        guard text != markedVoiceText else { return }
+        if text.isEmpty {
+            endVoicePreview(commit: false)
+            return
+        }
+        markedVoiceDocument = id
+        markedVoiceText = text
+        textDocumentProxy.setMarkedText(text, selectedRange: NSRange(location: text.utf16.count, length: 0))
+    }
+
+    private func endVoicePreview(commit: Bool) {
+        guard let id = markedVoiceDocument else { return }
+        markedVoiceDocument = nil
+        markedVoiceText = ""
+        guard currentDocumentID == id else { return }
+        if !commit && textDocumentProxy.selectedText?.isEmpty != false {
+            textDocumentProxy.setMarkedText("", selectedRange: NSRange(location: 0, length: 0))
+        }
+        textDocumentProxy.unmarkText()
+        input.hostTextDidChange()
     }
 
     private var voiceNotice: String?
@@ -415,7 +478,7 @@ final class KeyboardViewController: UIInputViewController {
                 self.feedback.keyDown()
                 self.voiceNotice = nil
                 self.voiceNoticeClearTask?.cancel()
-                self.voice.begin(hasFullAccess: self.effectiveHasFullAccess)
+                self.beginVoiceInput()
                 self.render()
             }
         }
@@ -452,7 +515,7 @@ final class KeyboardViewController: UIInputViewController {
                 self.setSettingsExpanded(false)
                 self.voiceNotice = nil
                 self.voiceNoticeClearTask?.cancel()
-                self.voice.begin(hasFullAccess: self.effectiveHasFullAccess)
+                self.beginVoiceInput()
             }
             self.render()
         }
@@ -1527,6 +1590,8 @@ extension KeyboardViewController: KeyboardViewDelegate {
             applyKeyboardLayout(next)
         case .cycleAIMode:
             settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+            // The panel power switch restores the previous engine. The cycle
+            // shortcut must still wrap from off to Apple to reach every engine.
             var order: [IMESettings.AIMode] = [.apple]
             if ModelCatalog.all.contains(where: \.isDownloaded) { order.append(.local) }
             if NovaModel.resolved(preferenceID: settings.novaModelID).isReady { order.append(.nova) }

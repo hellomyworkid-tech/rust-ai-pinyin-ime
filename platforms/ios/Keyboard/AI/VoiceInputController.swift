@@ -129,6 +129,16 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     var onChange: (() -> Void)?
     var onLevel: ((Float) -> Void)?
     var onCommit: ((String) -> Void)?
+    /// Only streaming engines supply partial hypotheses. The host owns the marked range.
+    var onPreview: (@MainActor (String) -> Void)?
+    var onDiscardPreview: (@MainActor () -> Void)?
+    private var directInsert = false
+    private var matchLexicon = true
+
+    private func prepareTranscript(_ text: String) -> String {
+        let normalized = VoiceTextNormalizer.normalize(text)
+        return matchLexicon && !normalized.isEmpty ? correct(normalized) : normalized
+    }
     var onNotice: ((String) -> Void)?
 
     init(
@@ -165,6 +175,9 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             return
         }
 
+        let config = voiceSettings()
+        directInsert = config.voiceDirectInsertEnabled
+        matchLexicon = config.voiceLexiconMatchEnabled
         let mode = asrMode()
         activeASRMode = mode
 
@@ -266,7 +279,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         onChange?()
         activeSession.start(
             localeIdentifier: Self.defaultLocaleIdentifier,
-            contextualStrings: vocabulary(),
+            contextualStrings: matchLexicon && mode == .apple ? vocabulary() : [],
             maxDuration: mode == .qwen3ASR ? 30 : Self.defaultMaxDuration,
             engineMode: engineKind.rawValue,
             modelPath: resolvedModelPath, cloudConfiguration: configuration
@@ -332,6 +345,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         pendingPartialNotice = nil
         resetElapsedClock()
         session?.cancel()
+        onDiscardPreview?()
         guard phase != .idle || !transcript.isEmpty else { return }
         phase = .idle
         transcript = ""
@@ -409,7 +423,10 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
 
     func voiceSessionDidUpdateTranscript(_ text: String) {
         guard acceptsSessionCallbacks else { return }
-        transcript = VoiceTextNormalizer.normalize(text)
+        let next = directInsert ? prepareTranscript(text) : VoiceTextNormalizer.normalize(text)
+        guard next != transcript else { return }
+        transcript = next
+        if directInsert { onPreview?(next) }
         onChange?()
     }
 
@@ -426,8 +443,9 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         guard acceptsSessionCallbacks else { return }
         resetElapsedClock()
         let finishStatus = VoiceFinishStatus(rawValue: status) ?? .ok
-        let base = correct(VoiceTextNormalizer.normalize(text))
+        let base = prepareTranscript(text)
         guard !base.isEmpty else {
+            onDiscardPreview?()
             pendingPartialNotice = nil
             transcript = ""
             let emptyFailure: VoiceFailure
@@ -459,6 +477,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         if cloud != nil || local {
             let selectedPolisher = self.polisher
             phase = .polishing
+            if directInsert && transcript != base { onPreview?(base) }
             transcript = base
             pendingPartialNotice = partialNotice
             onChange?()
@@ -501,6 +520,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     func voiceSessionDidFail(code: Int, message: String) {
         guard acceptsSessionCallbacks else { return }
         resetElapsedClock()
+        onDiscardPreview?()
         let failure: VoiceFailure
         switch VoiceErrorCode(rawValue: code) {
         case .unsupported:

@@ -11,13 +11,16 @@ struct AIChoiceView: View {
     var body: some View {
         Form {
             Section {
-                ForEach(IMESettings.AIMode.allCases, id: \.self) { mode in
-                    modeRow(mode)
-                }
-            } header: {
-                Text("选词方式")
+                Toggle("AI 选词", isOn: settings.binding(\.aiChoiceEnabled))
             } footer: {
-                Text("AI 选词在你打字时，把最可能想打的词排到前面。改动立即保存，键盘下次出现时生效。")
+                Text("后台异步重排候选词，不阻塞打字。关闭后保留上次选择的引擎。键盘下次出现时生效。")
+            }
+            if settings.settings.aiChoiceEnabled {
+                Section("选词引擎") {
+                    ForEach(IMESettings.AIMode.allCases.filter { $0 != .off }, id: \.self) { mode in
+                        modeRow(mode)
+                    }
+                }
             }
 
             switch settings.settings.aiMode {
