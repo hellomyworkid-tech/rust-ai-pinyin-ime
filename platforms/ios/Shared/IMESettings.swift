@@ -14,6 +14,7 @@ struct IMESettings: Codable, Equatable {
         /// 星语 Nova Lite（GPT-2 逐字 beam，进程内整句生成）：模型与 charmap 内置进键盘 bundle，
         /// 自签 / 无 App Group 完全访问也能用；与 .local 互斥（Rust 层保证同一时刻只加载一个本地 backend）。
         case nova
+        case cloud
     }
 
     /// 字母键上滑/下滑可绑定什么动作。两种：直接上屏一个字符（数字/标点/字母），或执行一个功能动作。
@@ -393,6 +394,10 @@ struct IMESettings: Codable, Equatable {
     static let defaultSpaceArcFanBackgroundPercent = 80
 
     var aiMode: AIMode = .apple
+    var cloudProvider: String = "custom"
+    var cloudBaseURL: String = ""
+    var cloudAPIKey: String = ""
+    var cloudModel: String = ""
     /// 候选样式，默认经典候选栏
     var candidateStyle: CandidateStyle = .classic
     /// 候选词字号（竖屏 pt，默认 20；经典候选基准 20pt，星语词块 17pt 按同比例缩放）
@@ -479,6 +484,10 @@ struct IMESettings: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = IMESettings()
         aiMode = c.value(.aiMode) ?? d.aiMode
+        cloudProvider = c.value(.cloudProvider) ?? d.cloudProvider
+        cloudBaseURL = c.value(.cloudBaseURL) ?? d.cloudBaseURL
+        cloudAPIKey = c.value(.cloudAPIKey) ?? d.cloudAPIKey
+        cloudModel = c.value(.cloudModel) ?? d.cloudModel
         candidateStyle = c.value(.candidateStyle) ?? d.candidateStyle
         candidateFontSize = Self.candidateFontSizeRange.clamped(c.value(.candidateFontSize) ?? d.candidateFontSize)
         syllableFontSize = Self.syllableFontSizeRange.clamped(c.value(.syllableFontSize) ?? d.syllableFontSize)

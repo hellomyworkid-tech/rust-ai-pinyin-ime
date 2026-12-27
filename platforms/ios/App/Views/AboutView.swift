@@ -17,9 +17,8 @@ struct AboutView: View {
             }
 
             Section {
-                Text("你打的字和说的话都只在这台设备上处理。键盘不使用网络，不收集、不上传任何文字或语音内容；就算你打开了「允许完全访问」，也一样。")
-                Text("AI 选词、离线语音识别和语音整理使用 Apple 自带的端侧模型，或者你自己下载到手机里的本地模型，全部在设备上离线运行。")
-                Text("这个 App 只在下载文件时联网：第一次打开时从 GitHub 下载完整词库；你主动点「下载」时，从模型发布方的服务器下载本地选词模型或本地语音模型。下载时不会发送你打的任何内容。")
+                Text("默认在本机选词。仅在启用云端选词并允许完全访问后，键盘会把拼音和前 10 个候选发送到指定的服务商。请查看该服务商的隐私政策。")
+                Text("App 下载词库、模型和测试云端连接时会联网。测试连接只发送固定测试文字，不发送输入内容。")
                 if let privacyURL = URL(string: "https://hellomyworkid-tech.github.io/rust-ai-pinyin-ime/privacy.html") {
                     Link("查看完整隐私政策", destination: privacyURL)
                 }

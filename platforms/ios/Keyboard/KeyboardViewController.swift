@@ -49,6 +49,7 @@ final class KeyboardViewController: UIInputViewController {
     private var ai: AIController {
         if let existing = aiStorage { return existing }
         let created = AIController()
+        created.allowsCloud = { [weak self] in self?.hasFullAccess == true }
         created.onStatusChange = { [weak self] status in
             guard let self else { return }
             let loadedNow = created.localLoader.state == .loaded
@@ -1232,6 +1233,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private var diagnosticsAIRouteLabel: String {
         switch settings.aiMode {
+        case .cloud: return "云端模型"
         case .off:
             return "仅规则"
         case .apple:
@@ -1528,6 +1530,8 @@ extension KeyboardViewController: KeyboardViewDelegate {
         panelNotice = nil
         settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         switch mode {
+        case .cloud:
+            settings.aiMode = .cloud
         case .local:
             let downloaded = ModelCatalog.all.filter(\.isDownloaded)
             guard !downloaded.isEmpty else {

@@ -20,3 +20,17 @@ extension ChoiceModel {
     var knownAvailability: Bool? { isAvailable }
     func refreshAvailability() async -> Bool { isAvailable }
 }
+
+@MainActor
+final class CloudChoiceModel: ChoiceModel {
+    let chat: CloudChat
+    init(chat: CloudChat) { self.chat = chat }
+    var isAvailable: Bool { true }
+    func prewarm() {}
+
+    func choose(_ request: IMEChoiceRequest) async throws -> String? {
+        let top = request.candidates.prefix(10)
+        let answer = try await chat.complete("拼音：\(request.pinyin)；候选：\(top.joined(separator: "|"))。只原样输出最准确的一句中文候选，不解释。")
+        return top.contains(answer) ? answer : nil
+    }
+}
