@@ -52,7 +52,7 @@ permissions:
 jobs:
   ipa:
     # 部署目标是 iOS 26.0，需要 Xcode 26+。macos-26 是 arm64 镜像，默认 Xcode 26.6
-    runs-on: macos-26
+    runs-on: macos-15-intel
     # 冷缓存时 llama.cpp 要编两份（真机 + 模拟器），留足时间
     timeout-minutes: 120
 
