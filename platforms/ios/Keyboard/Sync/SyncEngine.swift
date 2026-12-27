@@ -469,7 +469,7 @@ enum SyncEngine {
         }
 
         if config.syncPhrases {
-            let localItems = snapshot.phrases.map { SyncItem.phrase($0) }
+            let localItems = snapshot.phrases.filter { $0.localOnly != true }.map { SyncItem.phrase($0) }
             let (remoteDoc, remoteDocLegacy) = try loadCollection(client: client, file: phrasesFile, config: config)
             let normalized = normalizeLegacyKeys(remoteDoc?.items ?? [])
             let merge = SyncJSON.mergeCollection(base: uuidOnlyBaseline(state.phrases), local: localItems,
@@ -598,6 +598,11 @@ enum SyncEngine {
         var result: [Phrase] = []
         var used = Set<String>()
         for phrase in existing {
+            if phrase.localOnly == true {
+                result.append(phrase)
+                used.insert(phrase.id.uuidString)
+                continue
+            }
             let key = phrase.id.uuidString
             guard let item = byKey[key], !used.contains(key) else { continue }
             let text = (item.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)

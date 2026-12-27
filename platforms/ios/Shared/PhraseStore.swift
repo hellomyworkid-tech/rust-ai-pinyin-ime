@@ -9,6 +9,8 @@ struct Phrase: Codable, Identifiable, Equatable {
     var text: String
     /// 别名；为空或只有空白时按没设处理
     var alias: String?
+    /// 系统导入项不得参与网盘同步。旧 JSON 缺省视为可同步。
+    var localOnly: Bool?
 
     init(id: UUID = UUID(), text: String, alias: String? = nil) {
         self.id = id
@@ -65,7 +67,12 @@ enum PhraseStore {
         let cleaned = phrases
             .filter(\.isValid)
             .prefix(maxCount)
-            .map { Phrase(id: $0.id, text: $0.trimmedText, alias: $0.trimmedAlias) }
+            .map { phrase in
+                var cleaned = phrase
+                cleaned.text = phrase.trimmedText
+                cleaned.alias = phrase.trimmedAlias
+                return cleaned
+            }
         try FileManager.default.createDirectory(
             at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(Array(cleaned)).write(to: url, options: .atomic)

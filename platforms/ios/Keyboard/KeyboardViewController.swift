@@ -548,6 +548,31 @@ final class KeyboardViewController: UIInputViewController {
         return true
     }
 
+    private var lexiconGeneration = 0
+
+    private func refreshSystemReplacements() {
+        lexiconGeneration &+= 1
+        let generation = lexiconGeneration
+        guard settings.systemTextReplacementEnabled else {
+            input.setSystemReplacements([])
+            return
+        }
+        requestSupplementaryLexicon { [weak self] lexicon in
+            var seen = Set<SystemReplacement>()
+            let entries = lexicon.entries.compactMap { entry -> SystemReplacement? in
+                guard let value = SystemReplacement(entry.userInput, entry.documentText),
+                      seen.insert(value).inserted else { return nil }
+                return value
+            }
+            Task { @MainActor [weak self] in
+                guard let self, self.lexiconGeneration == generation,
+                      self.settings.systemTextReplacementEnabled else { return }
+                self.input.setSystemReplacements(entries)
+                if self.hasFullAccess { try? SystemReplacement.cache(entries) }
+            }
+        }
+    }
+
     private func reloadSettings() {
         settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         #if DEBUG && targetEnvironment(simulator)
@@ -559,6 +584,7 @@ final class KeyboardViewController: UIInputViewController {
         #endif
         hasLoadedSettings = true
         input.apply(settings)
+        refreshSystemReplacements()
         feedback.configure(settings: settings, hasFullAccess: hasFullAccess)
         // 字号设置随设置一起生效：冷启动首帧就按已保存的字号算好顶部条与键盘高度
         if isViewLoaded {
@@ -989,7 +1015,8 @@ final class KeyboardViewController: UIInputViewController {
         rootView.keyboard.apply(config)
 
         // 候选样式由快捷设置切换：经典候选栏 / 星语整句词块行，两者同框不同时可见
-        rootView.setCandidateStyle(settings.candidateStyle)
+        let displayStyle: IMESettings.CandidateStyle = input.pager.hasReplacement ? .classic : settings.candidateStyle
+        rootView.setCandidateStyle(displayStyle)
         // 候选词 / 编码字号：下发到各候选视图，并按新字号重算顶部条与键盘高度
         rootView.setFontSizes(candidate: settings.candidateFontSize,
                               encoding: settings.syllableFontSize)
@@ -1003,7 +1030,7 @@ final class KeyboardViewController: UIInputViewController {
                 setSettingsExpanded(false)
             }
             let pager = input.pager
-            let novaStyleEnabled = settings.candidateStyle == .nova
+            let novaStyleEnabled = displayStyle == .nova
             // 整句星语模式下词块行承担整句展示，音节行右侧的灰色预览藏掉省空间
             rootView.strip.showsSentence = !novaStyleEnabled
             let composition = CompositionModel(view: input.view, display: settings.syllableDisplay)
@@ -1499,7 +1526,12 @@ extension KeyboardViewController: KeyboardViewDelegate {
             let next: IMESettings.KeyboardLayoutMode = settings.keyboardLayout == .qwerty ? .nineKey : .qwerty
             applyKeyboardLayout(next)
         case .cycleAIMode:
-            let order: [IMESettings.AIMode] = [.apple, .local, .nova, .off]
+            settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+            var order: [IMESettings.AIMode] = [.apple]
+            if ModelCatalog.all.contains(where: \.isDownloaded) { order.append(.local) }
+            if NovaModel.resolved(preferenceID: settings.novaModelID).isReady { order.append(.nova) }
+            if settings.aiMode == .cloud || (hasFullAccess && CloudChat(settings) != nil) { order.append(.cloud) }
+            order.append(.off)
             let idx = order.firstIndex(of: settings.aiMode) ?? 0
             applyAIMode(order[(idx + 1) % order.count])
         case .cycleCandidateStyle:
@@ -1532,6 +1564,11 @@ extension KeyboardViewController: KeyboardViewDelegate {
         settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         switch mode {
         case .cloud:
+            guard hasFullAccess, CloudChat(settings) != nil, AppGroup.hasSharedContainer else {
+                panelNotice = "请开启完全访问并在 App 配置云端模型，检查共享权限"
+                render()
+                return
+            }
             settings.aiMode = .cloud
         case .local:
             let downloaded = ModelCatalog.all.filter(\.isDownloaded)
@@ -2099,7 +2136,7 @@ extension KeyboardViewController: CandidateBarDelegate, CandidateGridDelegate, C
     /// 短词常显备选：优先按候选下标取词块，列表过滤过不可显示候选时再按文字回退匹配。
     private func inlineAlternatives(for candidateIndex: Int) -> [IMECandidateAlternative] {
         // 快捷设置关掉后完全走原候选栏；候选只有 2-3 个时一屏放得下，才常显备选
-        guard settings.inlineAlternatives,
+        guard !input.pager.hasReplacement, settings.inlineAlternatives,
               (2...3).contains(input.pager.candidates.count),
               input.pager.candidates.indices.contains(candidateIndex) else { return [] }
         let candidate = input.pager.candidates[candidateIndex]
@@ -3094,7 +3131,9 @@ extension KeyboardViewController {
         var phrases = PhraseStore.loadForKeyboard(overrideURL: EngineFactory.phrasesOverrideURL)
         let entry = Phrase(id: phraseDraftID, text: text, alias: alias.isEmpty ? nil : alias)
         if let index = phrases.firstIndex(where: { $0.id == phraseDraftID }) {
+            let localOnly = phrases[index].localOnly
             phrases[index] = entry
+            phrases[index].localOnly = localOnly
         } else {
             phrases.insert(entry, at: 0)
         }

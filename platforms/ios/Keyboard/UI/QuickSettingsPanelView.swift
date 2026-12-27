@@ -396,6 +396,9 @@ final class QuickSettingsPanelView: UIView,
                   title: nova.modeTileTitle,
                   isOn: s.aiMode == .nova, dimmed: !nova.isReady, compact: compact,
                   emphasized: s.aiMode == .nova)
+        configure(.mode(.cloud), icon: "cloud", title: "云端模型",
+                  isOn: s.aiMode == .cloud, dimmed: !newState.hasFullAccess || CloudChat(s) == nil,
+                  compact: compact, emphasized: s.aiMode == .cloud)
         configure(.mode(.off), icon: "bolt.slash", title: "关闭 AI",
                   isOn: s.aiMode == .off, dimmed: false, compact: compact, emphasized: s.aiMode == .off)
         // Nova 模式下给一个手动重启入口：自动退避重试失败后还能一键重载，不必收起键盘
@@ -685,8 +688,7 @@ final class QuickSettingsPanelView: UIView,
         switch category {
         case .common:
             return [.mode(.apple), .mode(.local), .mode(.nova), .mode(.off),
-                    .scheme, .toggle(.candidateStyle), .candidateSettings,
-                    .toggle(.idlePrediction)]
+                    .mode(.cloud), .scheme, .toggle(.candidateStyle), .candidateSettings]
         case .candidate:
             return [.toggle(.candidateStyle), .candidateSettings,
                     .toggle(.inlineAlternatives), .novaInlineSettings,

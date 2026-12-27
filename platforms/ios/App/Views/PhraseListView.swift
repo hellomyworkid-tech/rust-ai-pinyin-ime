@@ -5,12 +5,26 @@ import SwiftUI
 /// 键盘里只读（键盘扩展对 App Group 只读），所以增删改都在这里做。
 /// 设了别名的短语在键盘面板里只显示别名，正文不上屏 —— 旁边有人看着也读不出来。
 struct PhraseListView: View {
+    @EnvironmentObject private var settings: SettingsStore
+    @State private var importNote: String?
     @State private var phrases: [Phrase] = PhraseStore.load()
     @State private var draft: Draft?
     @State private var saveError: String?
 
     var body: some View {
         List {
+            Section {
+                Toggle("启用系统常用语", isOn: settings.binding(\.systemTextReplacementEnabled))
+                    .onChange(of: settings.settings.systemTextReplacementEnabled) { _, enabled in
+                        importNote = nil
+                        if !enabled { SystemReplacement.clearCache() }
+                    }
+                Button("从系统导入常用语") { importReplacements() }
+                    .disabled(!settings.settings.systemTextReplacementEnabled)
+                if let importNote { Text(importNote).font(.footnote) }
+            } footer: {
+                Text("精确匹配系统快捷输入时置顶显示。导入仅复制正文到本机，不参与网盘同步。关闭开关不删除已导入的常用语。")
+            }
             Section {
                 if phrases.isEmpty {
                     Text("还没有常用语。点右上角「新增」加一条，比如邮箱、地址、收货信息。")
@@ -79,9 +93,35 @@ struct PhraseListView: View {
 
     // MARK: - 增删改
 
+    private func importReplacements() {
+        guard let entries = SystemReplacement.load() else {
+            importNote = "请先允许完全访问并切换到 AI 拼音键盘一次，再回来导入。"
+            return
+        }
+        var updated = PhraseStore.load()
+        var seen = Set(updated.map(\.trimmedText))
+        let originalCount = updated.count
+        var skipped = 0
+        for entry in entries {
+            var phrase = Phrase(text: entry.text)
+            guard phrase.isValid, seen.insert(phrase.trimmedText).inserted else { continue }
+            guard updated.count < PhraseStore.maxCount else { skipped += 1; continue }
+            phrase.localOnly = true
+            updated.append(phrase)
+        }
+        do {
+            if updated.count > originalCount { try PhraseStore.save(updated) }
+            phrases = PhraseStore.load()
+            importNote = entries.isEmpty ? "系统未提供可用的文本替换。" : "已导入 \(updated.count - originalCount) 条，已自动去重。"
+            if skipped > 0 { importNote = "已达容量上限，另有 \(skipped) 条未导入。" }
+        } catch { saveError = error.localizedDescription }
+    }
+
     private func upsert(_ phrase: Phrase) {
         if let index = phrases.firstIndex(where: { $0.id == phrase.id }) {
+            let localOnly = phrases[index].localOnly
             phrases[index] = phrase
+            phrases[index].localOnly = localOnly
         } else {
             phrases.append(phrase)
         }

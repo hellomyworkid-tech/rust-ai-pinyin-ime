@@ -30,11 +30,19 @@ struct CandidatePager: Equatable {
 
     /// 列表第 `index` 个候选在引擎里的全局下标（交给 selectCandidate）
     func engineIndex(at index: Int) -> Int? {
-        engineIndices.indices.contains(index) ? engineIndices[index] : nil
+        guard engineIndices.indices.contains(index), engineIndices[index] >= 0 else { return nil }
+        return engineIndices[index]
+    }
+
+    // Negative indices are local only. They must never reach engine selection or learning.
+    var hasReplacement: Bool { engineIndices.first == -1 }
+    func replacement(at index: Int) -> String? {
+        guard engineIndices.indices.contains(index), engineIndices[index] == -1 else { return nil }
+        return candidates[index].text
     }
 
     /// 收下引擎的一个视图：第 0 页从头来过；后面的页（触屏键盘不再翻页，只为兼容）接在对应位置上
-    mutating func apply(_ view: IMEView) {
+    mutating func apply(_ view: IMEView, replacements: [String] = []) {
         guard view.visible else {
             self = CandidatePager()
             return
@@ -43,6 +51,13 @@ struct CandidatePager: Equatable {
         if view.pageIndex == 0 {
             candidates = []
             engineIndices = []
+            if let raw = view.rawInput, view.activeSyllableIndex == nil {
+                for text in replacements {
+                    candidates.append(IMECandidate(text: text, preedit: raw, consumedLen: raw.utf8.count,
+                                                   tag: "[系统常用语]", aiBoosted: false))
+                    engineIndices.append(-1)
+                }
+            }
         } else if start <= fetchedCount {
             let keep = engineIndices.firstIndex { $0 >= start } ?? engineIndices.count
             candidates.removeSubrange(keep...)
@@ -67,6 +82,7 @@ struct CandidatePager: Equatable {
 
     private mutating func add(_ items: [IMECandidate], from offset: Int) {
         for (i, candidate) in items.enumerated() where Self.isDisplayable(candidate) {
+            if hasReplacement, candidates.prefix(while: { $0.tag == "[系统常用语]" }).contains(where: { $0.text == candidate.text }) { continue }
             candidates.append(candidate)
             engineIndices.append(offset + i)
         }

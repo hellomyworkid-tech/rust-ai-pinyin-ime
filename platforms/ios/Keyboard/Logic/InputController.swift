@@ -43,6 +43,20 @@ final class InputController {
     var onEngineDropped: (() -> Void)?
 
     private var settings = IMESettings()
+    private var replacements: [String: [String]] = [:]
+
+    func setSystemReplacements(_ entries: [SystemReplacement]) {
+        let next = Dictionary(grouping: entries, by: \.shortcut).mapValues { $0.map(\.text) }
+        guard next != replacements else { return }
+        replacements = next
+        if isComposing { requestAIRefresh() }
+    }
+
+    private func updatePager(_ view: IMEView) {
+        let matches = settings.systemTextReplacementEnabled && !insertsRawText
+            ? replacements[view.rawInput ?? ""] ?? [] : []
+        pager.apply(view, replacements: matches)
+    }
     /// 用户在普通输入框里选定的中 / 英文
     private var prefersChinese = true
     /// 网址、邮箱、数字等输入框强制从英文开始
@@ -455,6 +469,7 @@ final class InputController {
             notifyChange()
             return
         }
+        if pager.hasReplacement { selectCandidate(at: 0); return }
         let wasComposing = engine?.isComposing ?? false
         let aiReady = wasComposing ? (!(engine?.aiPending ?? false) && !pendingAIRefresh) : false
         send(.space) { insert(" ") }
@@ -713,7 +728,16 @@ final class InputController {
 
     /// 点选候选，index 是 pager.candidates 里的下标（不一定等于引擎的全局下标，见 CandidatePager）
     func selectCandidate(at index: Int) {
-        guard let engine, engine.isComposing, let globalIndex = pager.engineIndex(at: index) else { return }
+        guard let engine, engine.isComposing else { return }
+        if let text = pager.replacement(at: index) {
+            guard settings.systemTextReplacementEnabled else { return }
+            resetComposition()
+            pendingRetroactiveDot = false
+            insert(text)
+            notifyChange()
+            return
+        }
+        guard let globalIndex = pager.engineIndex(at: index) else { return }
         apply(engine.selectCandidate(at: globalIndex))
     }
 
@@ -894,7 +918,7 @@ final class InputController {
 
     private func setView(_ newView: IMEView) {
         view = newView
-        pager.apply(newView)
+        updatePager(newView)
         if engine?.isComposing != true {
             aiRequestedAt = nil
         }
@@ -907,7 +931,7 @@ final class InputController {
                 pendingAIRefresh = false
                 let refreshed = engine.refreshAfterAI()
                 view = refreshed
-                pager.apply(refreshed)
+                updatePager(refreshed)
             }
         }
         notifyChange()

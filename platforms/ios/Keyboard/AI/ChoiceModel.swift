@@ -31,6 +31,12 @@ final class CloudChoiceModel: ChoiceModel {
     func choose(_ request: IMEChoiceRequest) async throws -> String? {
         let top = request.candidates.prefix(10)
         let answer = try await chat.complete("拼音：\(request.pinyin)；候选：\(top.joined(separator: "|"))。只原样输出最准确的一句中文候选，不解释。")
-        return top.contains(answer) ? answer : nil
+        if top.contains(answer) { return answer }
+        let trim = CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters)
+        let normalized = answer.trimmingCharacters(in: trim)
+        guard !normalized.isEmpty else { return nil }
+        if top.contains(normalized) { return normalized }
+        let matches = top.filter { $0.trimmingCharacters(in: trim) == normalized }
+        return matches.count == 1 ? matches.first : nil
     }
 }

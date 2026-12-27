@@ -448,6 +448,7 @@ struct IMESettings: Codable, Equatable {
     var nineKeyRightHanded = true
     /// 在键盘顶部工具栏显示离线语音输入麦克风按钮
     var voiceInput = true
+    var systemTextReplacementEnabled = true
     /// 在键盘顶部工具栏显示快捷设置（齿轮）按钮
     var toolbarQuickSettings = true
     /// 离线语音识别引擎（默认系统自带，可按需下载并切换为本地 SenseVoice 模型）
@@ -526,6 +527,7 @@ struct IMESettings: Codable, Equatable {
         let remembered = c.value(.lastShuangpin) ?? d.lastShuangpin
         lastShuangpin = remembered == .none ? d.lastShuangpin : remembered
         nineKeyRightHanded = c.value(.nineKeyRightHanded) ?? d.nineKeyRightHanded
+        systemTextReplacementEnabled = c.value(.systemTextReplacementEnabled) ?? d.systemTextReplacementEnabled
         voiceInput = c.value(.voiceInput) ?? d.voiceInput
         toolbarQuickSettings = c.value(.toolbarQuickSettings) ?? d.toolbarQuickSettings
         voiceASRMode = c.value(.voiceASRMode) ?? d.voiceASRMode
