@@ -267,6 +267,8 @@ struct IMESettings: Codable, Equatable {
         /// 本地开源语音模型（SenseVoice-Small Q4_K，在键盘内只读 mmap 运行）：
         /// 需下载约 182 MB，普通话口语和中英混说更准，停顿或说完后出字
         case senseVoice
+        case qwen3ASR
+        case cloud
     }
 
     /// 中文拼音键盘布局
@@ -452,6 +454,11 @@ struct IMESettings: Codable, Equatable {
     var voiceASRMode: VoiceASRMode = .apple
     /// 使用端侧模型最小改动整理语音结果（支持 Apple 智能或已下载的本地千问模型）
     var voicePolish = false
+    var cloudASRProvider = "custom"
+    var cloudASRBaseURL = ""
+    var cloudASRAPIKey = ""
+    var cloudASRModel = ""
+    var voiceAIPolishEnabled = false
 
     /// 拼音串提示显示按键字母还是拼音（默认按键，双拼下可切成拼音）
     var syllableDisplay: SyllableDisplay = .keys
@@ -523,6 +530,11 @@ struct IMESettings: Codable, Equatable {
         toolbarQuickSettings = c.value(.toolbarQuickSettings) ?? d.toolbarQuickSettings
         voiceASRMode = c.value(.voiceASRMode) ?? d.voiceASRMode
         voicePolish = c.value(.voicePolish) ?? d.voicePolish
+        cloudASRProvider = c.value(.cloudASRProvider) ?? d.cloudASRProvider
+        cloudASRBaseURL = c.value(.cloudASRBaseURL) ?? d.cloudASRBaseURL
+        cloudASRAPIKey = c.value(.cloudASRAPIKey) ?? d.cloudASRAPIKey
+        cloudASRModel = c.value(.cloudASRModel) ?? d.cloudASRModel
+        voiceAIPolishEnabled = c.value(.voiceAIPolishEnabled) ?? d.voiceAIPolishEnabled
         syllableDisplay = c.value(.syllableDisplay) ?? d.syllableDisplay
         letterSwipeMap = c.value(.letterSwipeMap) ?? d.letterSwipeMap
         spaceArcFanEnabled = c.value(.spaceArcFanEnabled) ?? d.spaceArcFanEnabled
@@ -617,5 +629,20 @@ extension ClosedRange where Bound == Int {
     /// 把读到的值钳进合法范围（旧文件或手改坏值不至于让字号离谱）
     func clamped(_ value: Int) -> Int {
         Swift.min(upperBound, Swift.max(lowerBound, value))
+    }
+}
+
+extension IMESettings {
+    var voiceAPI: VoiceAPI {
+        VoiceAPI(base: cloudASRBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                 key: cloudASRAPIKey.trimmingCharacters(in: .whitespacesAndNewlines),
+                 model: cloudASRModel.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+}
+
+extension QwenBundle {
+    static var directory: URL? {
+        guard AppGroup.hasSharedContainer else { return nil }
+        return AppGroup.modelsDirectory?.appendingPathComponent("Qwen3-ASR-0.6B-4bit", isDirectory: true)
     }
 }

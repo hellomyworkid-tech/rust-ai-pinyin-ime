@@ -59,6 +59,7 @@ enum AppGroup {
     }
 
     private static let container = resolveContainer()
+    static var hasSharedContainer: Bool { container.shared }
     static let root = container.url
     static let sharedDirectory: URL? = root.appendingPathComponent(
         container.shared ? "Library/Application Support/AIPinyin" : "AIPinyin", isDirectory: true)

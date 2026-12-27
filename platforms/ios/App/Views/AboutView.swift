@@ -18,7 +18,7 @@ struct AboutView: View {
 
             Section {
                 Text("默认在本机选词。仅在启用云端选词并允许完全访问后，键盘会把拼音和前 10 个候选发送到指定的服务商。请查看该服务商的隐私政策。")
-                Text("App 下载词库、模型和测试云端连接时会联网。测试连接只发送固定测试文字，不发送输入内容。")
+                Text("云端语音识别发送录音，云端润色发送转写文字。App 下载及测试连接时会联网；测试仅发送固定文字或静音。")
                 if let privacyURL = URL(string: "https://hellomyworkid-tech.github.io/rust-ai-pinyin-ime/privacy.html") {
                     Link("查看完整隐私政策", destination: privacyURL)
                 }

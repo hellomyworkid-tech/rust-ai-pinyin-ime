@@ -121,11 +121,9 @@ final class SenseVoiceTranscriber {
     }
 
     private let runtime: NativeRuntime
-    private let targetFormat: AVAudioFormat
+    private let resampler: VoiceResampler
     private let onTranscript: @MainActor (String) -> Void
 
-    private var converter: AVAudioConverter?
-    private var converterInputRate: Double = 0
     private var chunker = VoiceAudioChunker()
     private var committedSegments: [String] = []
     private var decodeTailTask: Task<Void, Never>?
@@ -147,7 +145,7 @@ final class SenseVoiceTranscriber {
         onTranscript: @escaping @MainActor (String) -> Void
     ) {
         self.runtime = runtime
-        self.targetFormat = targetFormat
+        self.resampler = VoiceResampler(targetFormat: targetFormat)
         self.onTranscript = onTranscript
     }
 
@@ -183,7 +181,7 @@ final class SenseVoiceTranscriber {
         receivedChunks += 1
         receivedInputSamples += frameCount
 
-        let samples16k = resampleTo16kPCM16(data, sampleRate: sampleRate)
+        let samples16k = resampler.resampleTo16kPCM16(data, sampleRate: sampleRate)
         guard !samples16k.isEmpty else { return }
         convertedSamples += samples16k.count
         let segments = chunker.append(samples16k)
@@ -194,7 +192,7 @@ final class SenseVoiceTranscriber {
 
     func flushForPause() {
         guard !isFinished else { return }
-        let drained = flushConverter()
+        let drained = resampler.flushConverter()
         if !drained.isEmpty {
             convertedSamples += drained.count
             let ready = chunker.append(drained)
@@ -203,7 +201,7 @@ final class SenseVoiceTranscriber {
             }
         }
         // 重建重采样滤波器状态，避免暂停前后的残余抽头互相污染
-        converter?.reset()
+        resampler.reset()
         if let segment = chunker.flushForPause() {
             enqueueSegmentDecode(segment)
         }
@@ -218,7 +216,7 @@ final class SenseVoiceTranscriber {
             isFinished = true
 
             // 冲刷重采样滤波器尾帧 + 剩余音频缓冲区
-            let drained = flushConverter()
+            let drained = resampler.flushConverter()
             if !drained.isEmpty {
                 convertedSamples += drained.count
                 let ready = chunker.append(drained)
@@ -315,84 +313,4 @@ final class SenseVoiceTranscriber {
         }
     }
 
-    // MARK: - 16 kHz 重采样
-
-    private func resampleTo16kPCM16(_ data: Data, sampleRate: Double) -> [Int16] {
-        let frameCount = data.count / MemoryLayout<Int16>.size
-        guard frameCount > 0 else { return [] }
-
-        if abs(sampleRate - Self.targetSampleRate) < 1.0 {
-            var samples = [Int16](repeating: 0, count: frameCount)
-            _ = samples.withUnsafeMutableBytes { dst in
-                data.copyBytes(to: dst, count: frameCount * MemoryLayout<Int16>.size)
-            }
-            return samples
-        }
-
-        guard let inFormat = AVAudioFormat(
-            commonFormat: .pcmFormatInt16,
-            sampleRate: sampleRate,
-            channels: 1,
-            interleaved: true
-        ), let inBuffer = AVAudioPCMBuffer(
-            pcmFormat: inFormat,
-            frameCapacity: AVAudioFrameCount(frameCount)
-        ) else {
-            return []
-        }
-
-        inBuffer.frameLength = AVAudioFrameCount(frameCount)
-        data.withUnsafeBytes { raw in
-            guard let src = raw.baseAddress, let dst = inBuffer.int16ChannelData?[0] else { return }
-            memcpy(dst, src, frameCount * MemoryLayout<Int16>.size)
-        }
-
-        if converter == nil || converterInputRate != sampleRate {
-            converter = AVAudioConverter(from: inFormat, to: targetFormat)
-            converterInputRate = sampleRate
-        }
-        guard let converter else { return [] }
-
-        let outCapacity = AVAudioFrameCount(Double(frameCount) * Self.targetSampleRate / sampleRate) + 16
-        guard let outBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCapacity) else {
-            return []
-        }
-
-        var fed = false
-        var error: NSError?
-        let status = converter.convert(to: outBuffer, error: &error) { _, outStatus in
-            if fed {
-                outStatus.pointee = .noDataNow
-                return nil
-            }
-            fed = true
-            outStatus.pointee = .haveData
-            return inBuffer
-        }
-
-        guard status != .error,
-              outBuffer.frameLength > 0,
-              let ptr = outBuffer.int16ChannelData?[0] else {
-            return []
-        }
-        return Array(UnsafeBufferPointer(start: ptr, count: Int(outBuffer.frameLength)))
-    }
-
-    private func flushConverter() -> [Int16] {
-        guard let converter,
-              let drainBuffer = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: 256) else {
-            return []
-        }
-        var error: NSError?
-        let status = converter.convert(to: drainBuffer, error: &error) { _, outStatus in
-            outStatus.pointee = .endOfStream
-            return nil
-        }
-        guard status != .error,
-              drainBuffer.frameLength > 0,
-              let ptr = drainBuffer.int16ChannelData?[0] else {
-            return []
-        }
-        return Array(UnsafeBufferPointer(start: ptr, count: Int(drainBuffer.frameLength)))
-    }
 }

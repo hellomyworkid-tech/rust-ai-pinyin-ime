@@ -159,7 +159,7 @@ private final class DisplayKeepAwake: @unchecked Sendable {
 
 /// `WebVoiceSession` 内部使用的端侧语音转写器统一接口（由 `OnDeviceTranscriber` 与 `SenseVoiceTranscriber` 实现）。
 @MainActor
-private protocol VoiceStreamingTranscribing: AnyObject {
+protocol VoiceStreamingTranscribing: AnyObject {
     func appendPCM16(_ data: Data, sampleRate: Double)
     func flushForPause()
     func finishWithOutcome() async -> (transcript: String, status: VoiceFinishStatus, diagnostics: String)
@@ -238,6 +238,7 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
     private var isFinishing = false
     private var isDrainingJS = false
     private var activeEngineKind: VoiceEngineKind = .apple
+    private var finalization: Task<Void, Never>?
     private var transcriber: (any VoiceStreamingTranscribing)?
     private var prepareTask: Task<Void, Never>?
     private var maxDurationTimer: Timer?
@@ -279,7 +280,7 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
                contextualStrings: [String],
                maxDuration: TimeInterval,
                engineMode: Int,
-               modelPath: String?) {
+               modelPath: String?, cloudConfiguration: Data?) {
         stopActiveResources(notifyJS: isActive)
 
         generation &+= 1
@@ -325,6 +326,15 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
                         guard let self, self.generation == gen, self.isActive else { return }
                         self.delegate?.voiceSessionDidUpdateTranscript(text)
                     }
+                case .cloud:
+                    guard let data = cloudConfiguration,
+                          let api = try? JSONDecoder().decode(VoiceAPI.self, from: data), api.valid else {
+                        throw OnDeviceTranscriber.Failure.recognition("请检查云端语音配置")
+                    }
+                    created = try CloudTranscriber(api: api)
+                case .qwen3ASR:
+                    guard let path = modelPath else { throw OnDeviceTranscriber.Failure.recognition("共享目录不可用") }
+                    created = try Qwen3ASRTranscriber(directory: URL(fileURLWithPath: path))
                 case .senseVoice:
                     guard let path = modelPath, !path.isEmpty else {
                         throw OnDeviceTranscriber.Failure.modelNotInstalled
@@ -441,19 +451,20 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
     }
 
     private func finalizeTranscriberIfReady(generation gen: UInt64) {
-        guard generation == gen, isActive, isFinishing, !isDrainingJS else { return }
+        guard generation == gen, isActive, isFinishing, !isDrainingJS, finalization == nil else { return }
         if let activeTranscriber = transcriber {
             transcriber = nil
-            let engineName = activeEngineKind == .senseVoice ? "senseVoice" : "apple"
+            let engineName = String(describing: activeEngineKind)
             let rxPackets = receivedPCMPackets
             let rxSamples = receivedPCMSamples
             let dropChunks = droppedPrePrepareChunks
             let dropSamples = droppedPrePrepareSamples
             let rate = lastSampleRate
             let trackInfo = trackSettingsSummary
-            Task { @MainActor [weak self] in
+            finalization = Task { @MainActor [weak self] in
                 let outcome = await activeTranscriber.finishWithOutcome()
-                guard let self, self.generation == gen else { return }
+                guard !Task.isCancelled, let self, self.isActive, self.generation == gen else { return }
+                self.finalization = nil
                 let resolvedStatus: VoiceFinishStatus
                 if outcome.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && rxSamples == 0 {
                     resolvedStatus = .noAudioCaptured
@@ -483,7 +494,7 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
         } else if prepareTask == nil {
             let status: VoiceFinishStatus = receivedPCMSamples == 0 ? .noAudioCaptured : .audioProcessingFailed
             Self.logSessionMetrics(
-                engine: activeEngineKind == .senseVoice ? "senseVoice" : "apple",
+                engine: String(describing: activeEngineKind),
                 sampleRate: lastSampleRate,
                 trackSettings: trackSettingsSummary,
                 receivedPackets: receivedPCMPackets,
@@ -580,6 +591,8 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
         droppedPrePrepareSamples = 0
         lastSampleRate = 0
         trackSettingsSummary = "unknown"
+        finalization?.cancel()
+        finalization = nil
         prepareTask?.cancel()
         prepareTask = nil
         if notifyJS {

@@ -527,9 +527,11 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
 
         // 引擎小徽章
         let isLocalASR = newState.asrMode == .senseVoice
-        engineBadgeLabel.text = isLocalASR ? "本地模型" : "系统离线"
+        let batch = newState.asrMode == .cloud || newState.asrMode == .qwen3ASR
+        let isCloud = newState.asrMode == .cloud
+        engineBadgeLabel.text = batch ? (isCloud ? "云端识别" : "Qwen3") : (isLocalASR ? "本地模型" : "系统离线")
         engineBadgeIcon.image = KeyboardSymbolCache.image(
-            named: isLocalASR ? "cpu" : "waveform",
+            named: isCloud ? "cloud" : (isLocalASR ? "cpu" : "waveform"),
             pointSize: 11,
             weight: .medium
         )
@@ -550,7 +552,7 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
                 hint: "正在准备麦克风…"
             )
         case .listening:
-            let hint = newState.transcript.isEmpty
+            let hint = batch ? (isCloud ? "点发送后上传录音识别" : "最长 30 秒 · 完成后打开 App 转写") : newState.transcript.isEmpty
                 ? (isLocalASR ? "本地模型 · 停顿或点发送出字" : "系统离线 · 实时流式出字")
                 : ""
             showRecordingUI(

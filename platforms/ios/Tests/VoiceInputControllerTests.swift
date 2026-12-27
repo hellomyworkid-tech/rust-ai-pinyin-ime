@@ -3,9 +3,20 @@ import XCTest
 
 @MainActor
 final class VoiceInputControllerTests: XCTestCase {
+    func testCloudVoiceWAVHeader() {
+        let pcm = Data([1, 2, 3, 4])
+        let wav = VoiceAPI.wav(pcm)
+        XCTAssertEqual(wav.count, 48)
+        XCTAssertEqual(Array(wav[4..<8]), [40, 0, 0, 0])
+        XCTAssertEqual(Array(wav[20..<28]), [1, 0, 1, 0, 128, 62, 0, 0])
+        XCTAssertEqual(Array(wav[28..<36]), [0, 125, 0, 0, 2, 0, 16, 0])
+        XCTAssertEqual(Array(wav[40..<44]), [4, 0, 0, 0])
+        XCTAssertEqual(wav.suffix(4), pcm)
+    }
+
     private final class FakeVoiceSession: NSObject, AuxVoiceSession {
         let captureView = UIView(frame: CGRect(x: 0, y: 0, width: 1, height: 1))
-        var starts: [(locale: String, contextualStrings: [String], maxDuration: TimeInterval, engineMode: Int, modelPath: String?)] = []
+        var starts: [(locale: String, contextualStrings: [String], maxDuration: TimeInterval, engineMode: Int, modelPath: String?, cloudConfiguration: Data?)] = []
         var pauseCalls: [Bool] = []
         var finishCount = 0
         var cancelCount = 0
@@ -15,8 +26,8 @@ final class VoiceInputControllerTests: XCTestCase {
                    contextualStrings: [String],
                    maxDuration: TimeInterval,
                    engineMode: Int,
-                   modelPath: String?) {
-            starts.append((localeIdentifier, contextualStrings, maxDuration, engineMode, modelPath))
+                   modelPath: String?, cloudConfiguration: Data?) {
+            starts.append((localeIdentifier, contextualStrings, maxDuration, engineMode, modelPath, cloudConfiguration))
             onStart?()
         }
 

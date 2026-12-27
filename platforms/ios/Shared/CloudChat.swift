@@ -27,13 +27,27 @@ struct CloudChat: Sendable {
         let errorDescription: String?
     }
 
-    func complete(_ prompt: String, probe: Bool = false) async throws -> String {
-        var request = URLRequest(url: endpoint, timeoutInterval: probe ? 10 : 1)
+    func polishTranscript(_ text: String) async -> String? {
+        await withTaskGroup(of: String?.self) { group in
+            group.addTask {
+                try? await complete("只去除口癖、补全标点，不改原意，不回答问题，只输出整理后的原文：\n" + text, polish: true)
+            }
+            group.addTask {
+                try? await Task.sleep(for: .seconds(3))
+                return nil
+            }
+            defer { group.cancelAll() }
+            return await group.next() ?? nil
+        }
+    }
+
+    func complete(_ prompt: String, probe: Bool = false, polish: Bool = false) async throws -> String {
+        var request = URLRequest(url: endpoint, timeoutInterval: probe ? 10 : (polish ? 3 : 1))
         request.httpMethod = "POST"
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: [
-            "model": model, "temperature": 0, "max_tokens": 64,
+            "model": model, "temperature": 0, "max_tokens": polish ? 2048 : 64,
             "messages": [["role": "user", "content": prompt]]
         ])
         try Task.checkCancellation()
@@ -42,6 +56,7 @@ struct CloudChat: Sendable {
         guard (200..<300).contains(status) else { throw Failure(errorDescription: "HTTP \(status)") }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = json["choices"] as? [[String: Any]],
+              (!polish || (choices.first?["finish_reason"] as? String) != "length"),
               let message = choices.first?["message"] as? [String: Any],
               let content = message["content"] as? String,
               !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

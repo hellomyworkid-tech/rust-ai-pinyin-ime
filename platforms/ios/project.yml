@@ -18,6 +18,10 @@ settings:
     # ImeFFI.xcframework 只有 arm64（真机、Apple 芯片模拟器）。不排除 x86_64 的话，
     # 不指定具体模拟器的 Release 构建（generic/platform=iOS Simulator）会因为缺 x86_64 的库而链接失败
     EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+packages:
+  speech-swift:
+    url: https://github.com/soniqo/speech-swift.git
+    revision: 31e053406a3f3bd8a0ee17f75a6120f8d3895eba
 targets:
   AIPinyin:
     type: application
@@ -36,7 +40,7 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
-        NSMicrophoneUsageDescription: 语音输入时用麦克风收音，语音只在这台 iPhone 上识别成文字，不会上传。
+        NSMicrophoneUsageDescription: 语音输入时用麦克风收音，默认本地识别；选择云端识别时会向指定服务商上传录音。
         UILaunchScreen: {}
         # 支持竖屏、横屏及折叠屏（iPhone Duo 展开内屏 Regular×Regular）四向自适应旋转
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
@@ -60,6 +64,8 @@ targets:
           STRIP_INSTALLED_PRODUCT: YES
           STRIP_STYLE: non-global
     dependencies:
+      - package: speech-swift
+        product: Qwen3ASR
       - target: AIPinyinAux
         embed: true
         codeSign: true
@@ -74,6 +80,7 @@ targets:
       - Aux
       - Shared/AuxBridgeProtocol.swift
       - Shared/VoiceAudioChunker.swift
+      - Shared/VoiceTransport.swift
       - path: ../../crates/ime-llm/shim/ime_llm_shim.cpp
       # 星语 tree_lm 前缀树后端（完整 156 张量 GGUF）。与 llama.cpp 一起按需加载，
       # 导出 nova_tree_* 供 Rust 侧从 RTLD_DEFAULT 解析；tree_lm.h 是 header-only，
@@ -202,7 +209,7 @@ targets:
         CFBundleDisplayName: AI 拼音
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        NSMicrophoneUsageDescription: 语音输入时用麦克风收音，语音只在这台 iPhone 上识别成文字，不会上传。
+        NSMicrophoneUsageDescription: 语音输入时用麦克风收音，默认本地识别；选择云端识别时会向指定服务商上传录音。
         NSExtension:
           NSExtensionPointIdentifier: com.apple.keyboard-service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController

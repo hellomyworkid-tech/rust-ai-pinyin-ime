@@ -37,7 +37,7 @@ struct VoiceSettingsView: View {
             } header: {
                 Text("语音识别方式")
             } footer: {
-                Text("两种方式都在这台 iPhone 本地离线识别，录音绝不上传，并会自动结合个人词库纠正同音人名与专有名词。")
+                Text("仅云端识别会上传录音。单独开启云端润色后，转写文字也会发送至选词服务。")
             }
 
             Section {
@@ -54,6 +54,10 @@ struct VoiceSettingsView: View {
                             .foregroundStyle(.red)
                     }
 
+                case .qwen3ASR:
+                    QwenControls()
+                case .cloud:
+                    CloudVoiceControls()
                 case .senseVoice:
                     if network.isExpensive {
                         Label("现在用的是蜂窝网络或个人热点，下载模型会消耗流量。", systemImage: "antenna.radiowaves.left.and.right")
@@ -63,10 +67,13 @@ struct VoiceSettingsView: View {
                     VoiceASRModelRow(model: VoiceASRModelCatalog.defaultModel)
                 }
             } header: {
-                Text(settings.settings.voiceASRMode == .apple ? "系统语音模型" : "本地语音模型")
+                Text(Self.voiceASRModeTitle(settings.settings.voiceASRMode))
             }
 
             Section {
+                Toggle("转写后 AI 润色", isOn: settings.binding(\.voiceAIPolishEnabled))
+                Text("开启后，语音转写完成会自动调用「AI 选词」中配置的云端模型去除口癖并补全标点；未配置或超时自动保留原文。开启时取代下方本地整理。")
+                    .font(.footnote).foregroundStyle(.secondary)
                 Toggle(isOn: settings.binding(\.voicePolish)) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("AI 整理语音结果")
@@ -75,6 +82,7 @@ struct VoiceSettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+                .disabled(settings.settings.voiceAIPolishEnabled)
                 .accessibilityIdentifier("toggle-voicePolish")
             } header: {
                 Text("语音整理")
@@ -116,6 +124,8 @@ struct VoiceSettingsView: View {
 
     static func voiceASRModeTitle(_ mode: IMESettings.VoiceASRMode) -> String {
         switch mode {
+        case .qwen3ASR: return "Qwen3-ASR 0.6B（本地）"
+        case .cloud: return "云端模型（API）"
         case .apple: return "Apple 系统离线语音"
         case .senseVoice: return "本地语音模型（SenseVoice）"
         }
@@ -123,6 +133,8 @@ struct VoiceSettingsView: View {
 
     static func voiceASRModeSummary(_ mode: IMESettings.VoiceASRMode) -> String {
         switch mode {
+        case .qwen3ASR: return "4-bit · 约 713 MB。键盘录音后在主 App 转写，返回键盘点麦克风上屏。"
+        case .cloud: return "录音结束时向指定服务商上传音频。需允许完全访问。"
         case .apple:
             return "系统自带，无需额外下载，几乎不占键盘内存；说话时边说边出字。"
         case .senseVoice:
@@ -335,5 +347,117 @@ private struct VoiceASRModelRow: View {
         case .insufficientSpace(let needed, let available):
             spaceAlert = "下载「\(model.title)」需要约 \(ByteFormat.string(needed))（含余量），这台设备上只剩 \(ByteFormat.string(available))。清理一些空间后再试。"
         }
+    }
+}
+
+private struct QwenControls: View {
+    @ObservedObject private var model = QwenManager.shared
+    @Environment(\.scenePhase) private var scenePhase
+    var body: some View {
+        Group {
+            if QwenBundle.directory == nil {
+                Text("当前签名没有可用的 App Group，无法与键盘共享模型。")
+            } else if let progress = model.progress {
+                ProgressView(value: progress) { Text(progress >= 1 ? "校验中…" : "下载中 · \(Int(progress * 100))%") }
+                Button("取消下载") { model.cancel() }
+            } else if model.installed {
+                Text("已下载 · \(model.size)")
+                if model.recognizing {
+                    ProgressView("本地转写中，请保持前台…")
+                    Button("取消转写") { model.cancel() }
+                } else {
+                    if model.pending {
+                        Button("转写键盘录音") { model.recognize() }
+                    }
+                    if !model.result.isEmpty {
+                        Text(model.result).textSelection(.enabled)
+                        Text("回到输入框，点键盘麦克风插入结果。")
+                    }
+                    if model.pending || !model.result.isEmpty {
+                        Button("丢弃暂存语音与结果", role: .destructive) { model.discard() }
+                    }
+                    Button("删除模型和暂存数据", role: .destructive) { model.delete() }
+                }
+            } else {
+                Button("下载 Qwen3-ASR 4-bit · \(model.size)") { model.download() }
+            }
+            Text("需共享容器和支持 Metal 的设备。最长录音 30 秒。录音和结果在本机暂存，10 分钟后再访问时清理。")
+                .font(.footnote).foregroundStyle(.secondary)
+            if !model.message.isEmpty { Text(model.message).foregroundStyle(.red) }
+        }
+        .onAppear { model.refresh() }
+        .onChange(of: scenePhase) { _, phase in if phase == .active { model.refresh() } }
+    }
+}
+
+private struct CloudVoiceControls: View {
+    @EnvironmentObject private var store: SettingsStore
+    @State private var testing = false
+    @State private var result = ""
+    @AppStorage("customVoiceURL") private var customURL = ""
+    @AppStorage("customVoiceModel") private var customModel = ""
+
+    private func preset(_ id: String, _ title: String, _ url: String, _ model: String) -> some View {
+        Button {
+            let previous = store.settings
+            if previous.cloudASRProvider == "custom" {
+                if id == "custom" { return }
+                customURL = previous.cloudASRBaseURL
+                customModel = previous.cloudASRModel
+            }
+            store.update {
+                if $0.cloudASRBaseURL != url { $0.cloudASRAPIKey = "" }
+                $0.cloudASRProvider = id
+                $0.cloudASRBaseURL = url
+                $0.cloudASRModel = model
+            }
+            result = ""
+        } label: {
+            HStack {
+                Text(title)
+                Spacer()
+                if store.settings.cloudASRProvider == id { Image(systemName: "checkmark") }
+            }
+        }.buttonStyle(.borderless)
+    }
+
+    private func field(_ key: WritableKeyPath<IMESettings, String>) -> Binding<String> {
+        Binding(get: { store.settings[keyPath: key] }, set: { value in
+            store.update {
+                if key == \.cloudASRBaseURL && value != $0.cloudASRBaseURL { $0.cloudASRAPIKey = "" }
+                $0[keyPath: key] = value
+            }
+            result = ""
+        })
+    }
+
+    var body: some View {
+        Group {
+            preset("siliconflow", "硅基流动 SiliconFlow", "https://api.siliconflow.cn/v1", "FunAudioLLM/SenseVoiceSmall")
+            preset("groq", "Groq", "https://api.groq.com/openai/v1", "whisper-large-v3-turbo")
+            preset("zhipu", "智谱 BigModel", "https://open.bigmodel.cn/api/paas/v4", "glm-asr")
+            preset("custom", "自建中转", customURL, customModel)
+            TextField("Base URL（HTTPS）", text: field(\.cloudASRBaseURL)).keyboardType(.URL)
+            SecureField("API Key", text: field(\.cloudASRAPIKey))
+            TextField("模型名称", text: field(\.cloudASRModel))
+            Button(testing ? "测试中…" : "测试连接") {
+                let api = store.settings.voiceAPI
+                guard api.valid else { result = "请检查 HTTPS 地址、密钥和模型名称"; return }
+                testing = true
+                result = ""
+                Task {
+                    defer { testing = false }
+                    let start = ProcessInfo.processInfo.systemUptime
+                    do {
+                        _ = try await api.transcribe(Data(count: 16000))
+                        result = "连接成功 · \(Int((ProcessInfo.processInfo.systemUptime - start) * 1000)) ms"
+                    } catch { result = "测试失败：\(error.localizedDescription)" }
+                }
+            }
+            if !result.isEmpty { Text(result).font(.footnote) }
+            Text("测试发送 0.5 秒静音，部分服务可能拒绝。密钥存入共享设置，修改地址将清空密钥。请仅使用可信服务。")
+                .font(.footnote).foregroundStyle(.secondary)
+        }
+        .textInputAutocapitalization(.never).autocorrectionDisabled().disabled(testing)
     }
 }

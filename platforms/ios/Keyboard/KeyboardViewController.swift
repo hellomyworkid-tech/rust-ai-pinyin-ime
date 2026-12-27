@@ -135,6 +135,7 @@ final class KeyboardViewController: UIInputViewController {
                 self?.settings.voiceASRMode ?? .apple
             }
         )
+        created.voiceSettings = { [weak self] in self?.settings ?? IMESettings() }
         created.onChange = { [weak self] in
             guard let self else { return }
             self.render()

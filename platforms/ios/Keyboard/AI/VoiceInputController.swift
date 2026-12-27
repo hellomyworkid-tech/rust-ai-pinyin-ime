@@ -5,6 +5,7 @@ import UIKit
 @MainActor
 final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     enum VoiceFailure: Equatable {
+        case openQwenApp
         case noFullAccess
         case unsupported
         case modelNotInstalled
@@ -20,6 +21,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
 
         var message: String {
             switch self {
+            case .openQwenApp: return "录音已暂存。打开 AI 拼音进行本地转写，返回后点麦克风上屏。"
             case .noFullAccess:
                 return "请到「设置 › 通用 › 键盘 › 键盘 › AI 拼音」打开「允许完全访问」后使用语音输入"
             case .unsupported:
@@ -49,7 +51,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
 
         var showsOpenAppLink: Bool {
             switch self {
-            case .modelNotInstalled, .senseVoiceModelNotInstalled, .microphoneDenied:
+            case .openQwenApp, .modelNotInstalled, .senseVoiceModelNotInstalled, .microphoneDenied:
                 return true
             default:
                 return false
@@ -61,7 +63,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             case .noAudioCaptured, .audioProcessingFailed, .noSpeechDetected,
                  .nativeRecognitionFailed, .noValidText, .lowMemory, .other:
                 return true
-            case .noFullAccess, .unsupported, .modelNotInstalled,
+            case .openQwenApp, .noFullAccess, .unsupported, .modelNotInstalled,
                  .senseVoiceModelNotInstalled, .microphoneDenied:
                 return false
             }
@@ -104,6 +106,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     private let correct: (String) -> String
     private let polisher: VoicePolishing?
     private let polishEnabled: () -> Bool
+    var voiceSettings: () -> IMESettings = { IMESettings() }
     private let asrMode: () -> IMESettings.VoiceASRMode
     private let senseVoiceModelPath: () -> String?
     private var session: AuxVoiceSession?
@@ -166,8 +169,36 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         activeASRMode = mode
 
         let resolvedModelPath: String?
+        let engineKind: VoiceEngineKind
+        var configuration: Data?
         switch mode {
+        case .cloud:
+            let api = voiceSettings().voiceAPI
+            guard api.valid, let data = try? JSONEncoder().encode(api) else {
+                phase = .failed(.other("请在 App 中配置云端语音")); onChange?(); return
+            }
+            configuration = data
+            engineKind = .cloud
+            resolvedModelPath = nil
+        case .qwen3ASR:
+            guard let dir = QwenBundle.directory, QwenBundle.installed(dir) else {
+                phase = .failed(.senseVoiceModelNotInstalled); onChange?(); return
+            }
+            let result = QwenBundle.result(dir)
+            if QwenBundle.fresh(result), let text = try? String(contentsOf: result, encoding: .utf8), !text.isEmpty {
+                do { try FileManager.default.removeItem(at: result) }
+                catch { phase = .failed(.other("无法读取共享结果")); onChange?(); return }
+                phase = .finalizing
+                voiceSessionDidFinish(transcript: text, status: VoiceFinishStatus.ok.rawValue)
+                return
+            }
+            if QwenBundle.fresh(QwenBundle.audio(dir)) {
+                phase = .failed(.openQwenApp); onChange?(); return
+            }
+            engineKind = .qwen3ASR
+            resolvedModelPath = dir.path
         case .apple:
+            engineKind = .apple
             resolvedModelPath = nil
             let initialAvailable = availableMemory()
             if initialAvailable > 0 && initialAvailable < Self.evictThresholdBytes {
@@ -181,6 +212,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
                 }
             }
         case .senseVoice:
+            engineKind = .senseVoice
             guard let path = senseVoiceModelPath(), !path.isEmpty else {
                 transcript = ""
                 phase = .failed(.senseVoiceModelNotInstalled)
@@ -212,7 +244,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             return
         }
 
-        if polishEnabled(), let polisher {
+        if !voiceSettings().voiceAIPolishEnabled, polishEnabled(), let polisher {
             availabilityRefreshTask?.cancel()
             if polisher.knownAvailability == true {
                 polisher.prewarm()
@@ -232,13 +264,12 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         phase = .preparing
         // 先通知界面展示语音面板并挂载 captureView，再启动隐藏 WKWebView 收音
         onChange?()
-        let engineKind: VoiceEngineKind = (mode == .senseVoice) ? .senseVoice : .apple
         activeSession.start(
             localeIdentifier: Self.defaultLocaleIdentifier,
             contextualStrings: vocabulary(),
-            maxDuration: Self.defaultMaxDuration,
+            maxDuration: mode == .qwen3ASR ? 30 : Self.defaultMaxDuration,
             engineMode: engineKind.rawValue,
-            modelPath: resolvedModelPath
+            modelPath: resolvedModelPath, cloudConfiguration: configuration
         )
     }
 
@@ -408,7 +439,9 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             case .noSpeechDetected:
                 emptyFailure = .noSpeechDetected
             case .nativeRecognitionFailed:
-                emptyFailure = .nativeRecognitionFailed
+                emptyFailure = activeASRMode == .cloud ? .other("云端识别失败，请检查网络和配置") : .nativeRecognitionFailed
+            case .stagedForQwen:
+                emptyFailure = .openQwenApp
             case .noValidText, .ok, .partialRecognitionFailure:
                 emptyFailure = .noValidText
             }
@@ -419,10 +452,12 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
 
         let partialNotice = (finishStatus == .partialRecognitionFailure) ? "部分语音片段未识别" : nil
 
-        if polishEnabled(),
-           let polisher,
-           polisher.knownAvailability == true,
-           Self.polishLengthRange.contains(VoicePolishGuard.contentCount(base)) {
+        let settings = voiceSettings()
+        let cloud = settings.voiceAIPolishEnabled ? CloudChat(settings) : nil
+        let local = !settings.voiceAIPolishEnabled && polishEnabled() && polisher?.knownAvailability == true
+            && Self.polishLengthRange.contains(VoicePolishGuard.contentCount(base))
+        if cloud != nil || local {
+            let selectedPolisher = self.polisher
             phase = .polishing
             transcript = base
             pendingPartialNotice = partialNotice
@@ -432,7 +467,9 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             let gen = polishGeneration
             polishTask?.cancel()
             polishTask = Task { @MainActor [weak self] in
-                let raw = await polisher.polish(base)
+                let raw: String?
+                if let cloud { raw = await cloud.polishTranscript(base) }
+                else { raw = await selectedPolisher?.polish(base) }
                 guard let self, self.polishGeneration == gen, self.phase == .polishing else { return }
                 self.polishTask = nil
                 let notice = self.pendingPartialNotice

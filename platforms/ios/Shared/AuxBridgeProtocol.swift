@@ -32,10 +32,12 @@ enum VoiceErrorCode: Int {
     case senseVoiceModelNotInstalled = 7
 }
 
-/// 跨模块传递的离线语音引擎标识（避免在 @objc 协议中暴露 Swift 枚举）
+/// 跨模块传递的语音引擎标识（避免在 @objc 协议中暴露 Swift 枚举）
 enum VoiceEngineKind: Int {
     case apple = 0
     case senseVoice = 1
+    case qwen3ASR = 2
+    case cloud = 3
 }
 
 /// 语音会话结束状态码（用于精准区分正常完成、无音频、转换失败、未听清、底层推理失败与无有效文字）
@@ -48,6 +50,7 @@ enum VoiceFinishStatus: Int {
     case noValidText = 5
     /// 已有部分片段成功识别并上屏，但存在其他片段底层识别失败
     case partialRecognitionFailure = 6
+    case stagedForQwen = 7
 }
 
 /// 键盘扩展侧接收 Aux 语音会话状态与实时转写的回调协议
@@ -69,7 +72,7 @@ public protocol AuxVoiceSession: AnyObject {
                           contextualStrings: [String],
                           maxDuration: TimeInterval,
                           engineMode: Int,
-                          modelPath: String?)
+                          modelPath: String?, cloudConfiguration: Data?)
     /// 暂停或恢复收音（暂停期间静音麦克风并保留当前转写，恢复后继续追加）
     @MainActor func setPaused(_ paused: Bool)
     /// 停止收音 → 定稿 → 回调 voiceSessionDidFinish
