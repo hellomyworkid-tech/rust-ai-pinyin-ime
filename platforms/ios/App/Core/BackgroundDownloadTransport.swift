@@ -20,17 +20,17 @@ final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSession
     static let voiceASR = make(identifier: voiceASRSessionIdentifier, stagingDirectory: voiceASRStagingDirectory)
 
     static var stagingDirectory: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        AppGroup.localSupportDirectory
             .appendingPathComponent("ModelDownloads", isDirectory: true)
     }
 
     static var lexiconStagingDirectory: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        AppGroup.localSupportDirectory
             .appendingPathComponent("LexiconDownloads", isDirectory: true)
     }
 
     static var voiceASRStagingDirectory: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        AppGroup.localSupportDirectory
             .appendingPathComponent("VoiceASRDownloads", isDirectory: true)
     }
 

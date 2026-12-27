@@ -40,9 +40,7 @@ enum EngineFactory {
         return nil
     }
 
-    private static let appSupportDirectory: URL? = FileManager.default
-        .urls(for: .applicationSupportDirectory, in: .userDomainMask)
-        .first?
+    private static let appSupportDirectory: URL? = AppGroup.localSupportDirectory
         .appendingPathComponent("AIPinyin", isDirectory: true)
 
     /// 个人词频存在键盘自己的容器里：没有「允许完全访问」时键盘写不了 App Group，自己的容器始终可写
