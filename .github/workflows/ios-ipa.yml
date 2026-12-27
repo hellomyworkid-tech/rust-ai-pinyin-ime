@@ -51,12 +51,13 @@ permissions:
 
 jobs:
   ipa:
-    # 部署目标是 iOS 26.0，需要 Xcode 26+。macos-26 是 arm64 镜像，默认 Xcode 26.6
-    runs-on: macos-15-intel
+    # 部署目标是 iOS 26.0，需要 Xcode 26+，显式选择 Xcode 26.3
+    runs-on: macos-15
     # 冷缓存时 llama.cpp 要编两份（真机 + 模拟器），留足时间
     timeout-minutes: 120
 
     env:
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
       LEXICON_VERSION: '2026.12.05'
       LEXICON_URL: 'https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/releases/download/lexicon-2026.12.05/merged_lexicon-2026.12.05.bin.xz'
       # 解压后（键盘 mmap 的那个文件）的 SHA-256，与 platforms/ios/Shared/LexiconCatalog.swift 里的 installedSHA256 一致
