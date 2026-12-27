@@ -2,7 +2,7 @@ import Foundation
 
 /// One index per recording. Rust first protects common words and applies learned
 /// personal vocabulary. Only unambiguous, short, non-private phrases supplement it.
-struct VoiceLexiconMatcher {
+internal struct VoiceLexiconMatcher {
     private var phrases: [String: String] = [:]
     private var lengths: [Int] = []
     private var readings: [Character: String] = [:]

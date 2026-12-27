@@ -120,7 +120,7 @@ final class KeyboardViewController: UIInputViewController {
                 guard let self else { return [] }
                 return self.input.ensureEngine().voiceVocabulary(limit: 100)
             },
-            correct: { [weak self] text in
+            correct: { [weak self] (text: String) -> String in
                 guard let self else { return text }
                 let engine = self.input.ensureEngine()
                 let corrected = engine.correctVoiceTranscript(text)
@@ -142,10 +142,10 @@ final class KeyboardViewController: UIInputViewController {
                 self.aiStorage?.restoreLocalModelIfYielded()
             }
         }
-        created.onLevel = { [weak self] level in self?.rootView.voicePanelIfLoaded?.setLevel(level) }
-        created.onPreview = { [weak self] text in self?.previewVoice(text) }
+        created.onLevel = { [weak self] (level: Float) in self?.rootView.voicePanelIfLoaded?.setLevel(level) }
+        created.onPreview = { [weak self] (text: String) in self?.previewVoice(text) }
         created.onDiscardPreview = { [weak self] in self?.endVoicePreview(commit: false) }
-        created.onCommit = { [weak self] text in
+        created.onCommit = { [weak self] (text: String) in
             guard let self else { return }
             if self.markedVoiceDocument != nil {
                 self.previewVoice(text)
@@ -157,7 +157,7 @@ final class KeyboardViewController: UIInputViewController {
                 self.aiStorage?.restoreLocalModelIfYielded()
             }
         }
-        created.onNotice = { [weak self] note in
+        created.onNotice = { [weak self] (note: String) in
             self?.showTemporaryVoiceNotice(note)
         }
         voiceStorage = created
