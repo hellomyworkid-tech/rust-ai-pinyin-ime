@@ -5,8 +5,10 @@ struct CloudChat: Sendable {
     private let endpoint: URL
     private let key: String
     private let model: String
+    private let timeoutMs: Int
 
     init?(_ settings: IMESettings) {
+        timeoutMs = settings.cloudTimeoutMs
         let base = settings.cloudBaseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         key = settings.cloudAPIKey.trimmingCharacters(in: .whitespacesAndNewlines)
         model = settings.cloudModel.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -22,12 +24,13 @@ struct CloudChat: Sendable {
                         willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                         completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
     }
-    private static let session: URLSession = {
+    // 每档复用独立会话，避免慢速分块响应绕过请求超时。
+    private static let sessions = Dictionary(uniqueKeysWithValues: IMESettings.cloudTimeoutOptions.map { ms in
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 0.8
-        config.timeoutIntervalForResource = 0.8
-        return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
-    }()
+        config.timeoutIntervalForRequest = Double(ms) / 1000
+        config.timeoutIntervalForResource = Double(ms) / 1000
+        return (ms, URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil))
+    })
     private static let voiceSession = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
 
     struct Failure: LocalizedError {
@@ -49,7 +52,10 @@ struct CloudChat: Sendable {
     }
 
     func complete(_ prompt: String, polish: Bool = false) async throws -> String {
-        var request = URLRequest(url: endpoint, timeoutInterval: polish ? 3 : 0.8)
+        guard let session = polish ? Self.voiceSession : Self.sessions[timeoutMs] else {
+            throw Failure(errorDescription: "超时档位无效")
+        }
+        var request = URLRequest(url: endpoint, timeoutInterval: polish ? 3 : Double(timeoutMs) / 1000)
         request.httpMethod = "POST"
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -58,7 +64,7 @@ struct CloudChat: Sendable {
             "messages": [["role": "user", "content": prompt]]
         ])
         try Task.checkCancellation()
-        let (data, response) = try await (polish ? Self.voiceSession : Self.session).data(for: request)
+        let (data, response) = try await session.data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else { throw Failure(errorDescription: "HTTP \(status)") }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],

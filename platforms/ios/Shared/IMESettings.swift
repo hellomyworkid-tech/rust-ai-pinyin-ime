@@ -413,6 +413,8 @@ struct IMESettings: Codable, Equatable {
     var cloudBaseURL: String = ""
     var cloudAPIKey: String = ""
     var cloudModel: String = ""
+    static let cloudTimeoutOptions = [800, 1200, 1500, 2000]
+    var cloudTimeoutMs: Int = 1500
     /// 候选样式，默认经典候选栏
     var candidateStyle: CandidateStyle = .classic
     /// 候选词字号（竖屏 pt，默认 20；经典候选基准 20pt，星语词块 17pt 按同比例缩放）
@@ -513,6 +515,9 @@ struct IMESettings: Codable, Equatable {
         cloudBaseURL = c.value(.cloudBaseURL) ?? d.cloudBaseURL
         cloudAPIKey = c.value(.cloudAPIKey) ?? d.cloudAPIKey
         cloudModel = c.value(.cloudModel) ?? d.cloudModel
+        if let ms: Int = c.value(.cloudTimeoutMs), Self.cloudTimeoutOptions.contains(ms) {
+            cloudTimeoutMs = ms
+        }
         candidateStyle = c.value(.candidateStyle) ?? d.candidateStyle
         candidateFontSize = Self.candidateFontSizeRange.clamped(c.value(.candidateFontSize) ?? d.candidateFontSize)
         syllableFontSize = Self.syllableFontSizeRange.clamped(c.value(.syllableFontSize) ?? d.syllableFontSize)

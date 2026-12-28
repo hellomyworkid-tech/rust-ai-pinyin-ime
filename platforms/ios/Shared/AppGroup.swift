@@ -24,7 +24,7 @@ enum AppGroup {
         return entitlements["com.apple.security.application-groups"] as? [String] ?? []
     }
 
-    private static func resolveContainer() -> (url: URL, shared: Bool) {
+    private static func resolveContainer() -> (url: URL, groupID: String?) {
         let bundle = Bundle.main
         let fm = FileManager.default
         var candidates = profileGroups(in: bundle.bundleURL)
@@ -51,18 +51,19 @@ enum AppGroup {
             let id = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !id.isEmpty, seen.insert(id).inserted else { continue }
             if let url = fm.containerURL(forSecurityApplicationGroupIdentifier: id) {
-                return (url, true)
+                return (url, id)
             }
         }
         // 无 App Group 权限时，App 与键盘分别保存，不跨沙盒同步。
-        return (localSupportDirectory, false)
+        return (localSupportDirectory, nil)
     }
 
     private static let container = resolveContainer()
-    static var hasSharedContainer: Bool { container.shared }
+    static var activeGroupID: String? { container.groupID }
+    static var hasSharedContainer: Bool { activeGroupID != nil }
     static let root = container.url
     static let sharedDirectory: URL? = root.appendingPathComponent(
-        container.shared ? "Library/Application Support/AIPinyin" : "AIPinyin", isDirectory: true)
+        hasSharedContainer ? "Library/Application Support/AIPinyin" : "AIPinyin", isDirectory: true)
 
     static var settingsURL: URL? { sharedDirectory?.appendingPathComponent("settings.json") }
     /// 键盘退场时写入的匿名纯数字性能诊断快照（仅在已开启「允许完全访问」时写入，App 侧只读展示）

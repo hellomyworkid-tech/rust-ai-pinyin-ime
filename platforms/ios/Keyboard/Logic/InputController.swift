@@ -177,6 +177,7 @@ final class InputController {
         let layoutChanged = settings.keyboardLayout != newSettings.keyboardLayout
         let cloudChanged = settings.aiMode != newSettings.aiMode || settings.cloudBaseURL != newSettings.cloudBaseURL
             || settings.cloudAPIKey != newSettings.cloudAPIKey || settings.cloudModel != newSettings.cloudModel
+            || settings.cloudTimeoutMs != newSettings.cloudTimeoutMs
         settings = newSettings
         if cloudChanged {
             cloudConfigured = settings.aiMode == .cloud && CloudChat(settings) != nil

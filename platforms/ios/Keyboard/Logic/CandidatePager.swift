@@ -35,13 +35,14 @@ struct CandidatePager: Equatable {
     }
 
     // Negative indices are local only. They must never reach engine selection or learning.
+    static let cloudTag = "[云端 AI]"
     var hasCloudTop: Bool { engineIndices.first == -2 }
 
     /// 云端整句不一定在引擎词表中，使用独立下标直接上屏。
     mutating func promoteCloud(_ text: String, raw: String) {
         guard candidates.first?.text != text else { return }
         let item = IMECandidate(text: text, preedit: raw, consumedLen: raw.utf8.count,
-                                tag: "[AI 优选]", aiBoosted: true)
+                                tag: Self.cloudTag, aiBoosted: true)
         guard Self.isDisplayable(item) else { return }
         if let index = candidates.firstIndex(where: { $0.text == text }) {
             candidates.remove(at: index)

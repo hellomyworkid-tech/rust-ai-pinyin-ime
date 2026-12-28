@@ -61,11 +61,16 @@ final class CandidateCell: UIControl {
         return .systemFont(ofSize: CGFloat(fontSize) * base / 20, weight: .regular)
     }
 
+    // 仅在绘制与测宽时添加，提交、学习和辅助功能始终使用原文。
+    private static func displayText(_ candidate: IMECandidate) -> String {
+        candidate.tag == CandidatePager.cloudTag ? "✨" + candidate.text : candidate.text
+    }
+
     static func attributedTitle(for candidate: IMECandidate, isFirst: Bool, landscape: Bool,
                                 fontSize: Int = IMESettings.defaultCandidateFontSize) -> NSAttributedString {
         let primaryFont = font(isFirst: isFirst, landscape: landscape, fontSize: fontSize)
         let result = NSMutableAttributedString(
-            string: candidate.text,
+            string: displayText(candidate),
             attributes: [
                 .font: primaryFont,
                 .foregroundColor: KeyboardTheme.keyText,
@@ -98,7 +103,7 @@ final class CandidateCell: UIControl {
     static func width(for candidate: IMECandidate, isFirst: Bool, landscape: Bool,
                       fontSize: Int = IMESettings.defaultCandidateFontSize) -> CGFloat {
         guard let hint = candidate.pronunciationHint, !hint.isEmpty else {
-            return width(for: candidate.text, isFirst: isFirst, landscape: landscape, fontSize: fontSize)
+            return width(for: displayText(candidate), isFirst: isFirst, landscape: landscape, fontSize: fontSize)
         }
         let attr = attributedTitle(for: candidate, isFirst: isFirst, landscape: landscape, fontSize: fontSize)
         return max(minimumWidth, ceil(attr.size().width) + 2 * horizontalPadding)

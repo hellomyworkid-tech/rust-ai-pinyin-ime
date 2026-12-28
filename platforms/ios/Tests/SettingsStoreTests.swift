@@ -122,10 +122,19 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(loaded.aiMode, .local)
     }
 
+    func testCloudMixedText() {
+        XCTAssertEqual(CloudReranker.clean("“升级 iOS 26！”", pinyin: "shengjiios"), "升级 iOS 26！")
+        XCTAssertEqual(CloudReranker.clean("5G", pinyin: "wuji"), "5G")
+        XCTAssertNil(CloudReranker.clean("✨你好", pinyin: "nihao"))
+        XCTAssertNil(CloudReranker.clean("你好\n解释", pinyin: "nihao"))
+    }
+
     func testCloudSettingsMigration() throws {
         let legacy = try JSONDecoder().decode(IMESettings.self, from: Data(#"{"aiMode":"local"}"#.utf8))
         XCTAssertEqual([legacy.cloudBaseURL, legacy.cloudAPIKey, legacy.cloudModel], ["", "", ""])
+        XCTAssertEqual(legacy.cloudTimeoutMs, 1500)
         var cloud = legacy
+        cloud.cloudTimeoutMs = 2000
         cloud.aiMode = .cloud
         cloud.cloudBaseURL = "https://example.org/v1/chat/completions/"
         cloud.cloudAPIKey = "test"

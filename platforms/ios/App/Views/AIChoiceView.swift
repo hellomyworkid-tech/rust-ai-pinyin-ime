@@ -15,6 +15,14 @@ struct AIChoiceView: View {
             } footer: {
                 Text("后台异步重排候选词，不阻塞打字。关闭后保留上次选择的引擎。键盘下次出现时生效。")
             }
+            Section("App Group") {
+                if let id = AppGroup.activeGroupID {
+                    Text("✅ 已共享（\(id)）")
+                } else {
+                    Text("⚠️ 未检测到共享 App Group（键盘无法读取此设置，请在自签工具中为 App 与键盘分配同一 App Group）")
+                }
+            }
+            .font(.footnote)
             if settings.settings.aiChoiceEnabled {
                 Section("选词引擎") {
                     ForEach(IMESettings.AIMode.allCases.filter { $0 != .off }, id: \.self) { mode in
@@ -409,6 +417,12 @@ private struct CloudSection: View {
             TextField("Base URL（HTTPS）", text: field(\.cloudBaseURL)).keyboardType(.URL)
             SecureField("API Key", text: field(\.cloudAPIKey))
             TextField("Model", text: field(\.cloudModel))
+            Picker("云端超时", selection: $draft.cloudTimeoutMs) {
+                ForEach(IMESettings.cloudTimeoutOptions, id: \.self) { ms in
+                    Text("\(String(ms)) ms").tag(ms)
+                }
+            }
+            .onChange(of: draft.cloudTimeoutMs) { result = "" }
             Button("保存") {
                 guard draft.cloudAPIKey.isEmpty || CloudChat(draft) != nil else {
                     result = "请检查 HTTPS 地址、密钥和模型名称"
@@ -419,6 +433,7 @@ private struct CloudSection: View {
                     $0.cloudBaseURL = draft.cloudBaseURL
                     $0.cloudAPIKey = draft.cloudAPIKey
                     $0.cloudModel = draft.cloudModel
+                    $0.cloudTimeoutMs = draft.cloudTimeoutMs
                 }
                 result = store.saveError ?? "已保存"
             }
