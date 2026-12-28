@@ -122,6 +122,16 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(loaded.aiMode, .local)
     }
 
+    func testHapticMigrationAndRoundTrip() throws {
+        var settings = try JSONDecoder().decode(IMESettings.self, from: Data(#"{"haptics":false}"#.utf8))
+        XCTAssertFalse(settings.haptics)
+        XCTAssertEqual(settings.hapticStyle, .system)
+        settings.hapticStyle = .heavy
+        let restored = try JSONDecoder().decode(IMESettings.self, from: JSONEncoder().encode(settings))
+        XCTAssertFalse(restored.haptics)
+        XCTAssertEqual(restored.hapticStyle, .heavy)
+    }
+
     func testCloudMixedText() {
         XCTAssertEqual(CloudReranker.clean("“升级 iOS 26！”", pinyin: "shengjiios"), "升级 iOS 26！")
         XCTAssertEqual(CloudReranker.clean("5G", pinyin: "wuji"), "5G")

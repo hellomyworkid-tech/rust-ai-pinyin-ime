@@ -177,6 +177,8 @@ final class IdleToolbarView: UIView {
         scroll.showsVerticalScrollIndicator = false
         scroll.alwaysBounceHorizontal = true
         scroll.delaysContentTouches = false
+        // iOS 26 的上下边缘虚化会覆盖整条低高度联想栏。
+        scroll.hideEdgeEffects()
         scroll.accessibilityIdentifier = "idlePredictionScroll"
         addSubview(scroll)
         predictionScrollView = scroll

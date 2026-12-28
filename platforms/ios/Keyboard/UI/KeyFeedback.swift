@@ -8,6 +8,8 @@ final class KeyFeedback {
     private(set) var clickEnabled = false
     private(set) var hapticsEnabled = false
     private var generator: UIImpactFeedbackGenerator?
+    private var style: IMESettings.HapticStyle = .system
+    private var intensity: CGFloat = 0.45
     private var trackpadActivateGenerator: UIImpactFeedbackGenerator?
     private var trackpadStepGenerator: UISelectionFeedbackGenerator?
     private var deleteStepGenerator: UISelectionFeedbackGenerator?
@@ -21,20 +23,34 @@ final class KeyFeedback {
     func configure(settings: IMESettings, hasFullAccess: Bool) {
         clickEnabled = settings.keyClickSound
         hapticsEnabled = settings.haptics && hasFullAccess
+        if style != settings.hapticStyle {
+            style = settings.hapticStyle
+            generator = nil
+        }
         if !hapticsEnabled {
             generator = nil
             trackpadActivateGenerator = nil
             trackpadStepGenerator = nil
             deleteStepGenerator = nil
             deleteBurstGenerator = nil
+        } else if generator == nil, let view {
+            let impact: UIImpactFeedbackGenerator.FeedbackStyle
+            switch style {
+            case .system: impact = .light; intensity = 0.45
+            case .light: impact = .light; intensity = 0.25
+            case .medium: impact = .medium; intensity = 0.7
+            case .heavy: impact = .heavy; intensity = 1
+            }
+            generator = UIImpactFeedbackGenerator(style: impact, view: view)
+            generator?.prepare()
         }
     }
 
     func keyDown() {
         if clickEnabled { UIDevice.current.playInputClick() }
-        guard hapticsEnabled, let view else { return }
-        if generator == nil { generator = UIImpactFeedbackGenerator(style: .light, view: view) }
-        generator?.impactOccurred()
+        guard hapticsEnabled, let generator else { return }
+        generator.impactOccurred(intensity: intensity)
+        generator.prepare()
     }
 
     /// 长按空格进入触控板光标控制时的触感确认

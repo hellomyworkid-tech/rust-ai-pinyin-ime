@@ -18,7 +18,7 @@ protocol CandidateBarDelegate: AnyObject {
 }
 
 /// 横向滚动的候选栏，右侧是展开候选网格的按钮。候选格子复用。
-final class CandidateBarView: UIView, UIScrollViewDelegate {
+final class CandidateBarView: UIView, UIScrollViewDelegate, UIGestureRecognizerDelegate {
     weak var delegate: CandidateBarDelegate?
 
     private let scrollView = TouchCancellingScrollView()
@@ -55,6 +55,10 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         scrollView.delegate = self
         scrollView.hideEdgeEffects()
         addSubview(scrollView)
+        let pullDown = UISwipeGestureRecognizer(target: self, action: #selector(expandBySwipe))
+        pullDown.direction = .down
+        pullDown.delegate = self
+        scrollView.addGestureRecognizer(pullDown)
 
         summaryLabel.text = "全部候选"
         summaryLabel.font = .systemFont(ofSize: 15, weight: .medium)
@@ -86,6 +90,18 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    // 横向滚动的 pan 会先于 swipe 识别，不让它吞掉下拉手势。
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
+                           shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
+        otherGestureRecognizer === scrollView.panGestureRecognizer
+    }
+
+    @objc private func expandBySwipe() {
+        guard !scrollView.isHidden, !candidates.isEmpty else { return }
+        hideDeleteButton()
+        delegate?.candidateBarDidToggleExpand(self)
     }
 
     func setExpanded(_ expanded: Bool) {

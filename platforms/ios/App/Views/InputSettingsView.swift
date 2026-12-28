@@ -149,6 +149,14 @@ struct InputSettingsView: View {
                     .accessibilityIdentifier("toggle-keyClickSound")
                 Toggle("触感反馈", isOn: settings.binding(\.haptics))
                     .accessibilityIdentifier("toggle-haptics")
+                if settings.settings.haptics {
+                    Picker("震动强度", selection: settings.binding(\.hapticStyle)) {
+                        Text("系统键盘").tag(IMESettings.HapticStyle.system)
+                        Text("轻").tag(IMESettings.HapticStyle.light)
+                        Text("中").tag(IMESettings.HapticStyle.medium)
+                        Text("强").tag(IMESettings.HapticStyle.heavy)
+                    }
+                }
             } header: {
                 Text("候选与按键")
             } footer: {

@@ -444,6 +444,11 @@ struct IMESettings: Codable, Equatable {
     var keyClickSound = true
     /// 触感反馈需要「允许完全访问」，未开启时自动失效
     var haptics = true
+    // 沿用原开关表示关闭，快捷面板重新开启时仍保留上次的强度。
+    enum HapticStyle: String, Codable {
+        case system, light, medium, heavy
+    }
+    var hapticStyle: HapticStyle = .system
     /// 常用词候选后面跟上对应的表情（打 mao，「猫」后面是 🐈 🐱），和系统键盘一样
     var emojiCandidates = true
     /// 未打字时在键盘顶栏显示下一词联想条（默认关闭，开启后在直板全键盘/九宫格空闲态也可直接点选续词）
@@ -539,6 +544,7 @@ struct IMESettings: Codable, Equatable {
         keyPreview = c.value(.keyPreview) ?? d.keyPreview
         keyClickSound = c.value(.keyClickSound) ?? d.keyClickSound
         haptics = c.value(.haptics) ?? d.haptics
+        hapticStyle = c.value(.hapticStyle) ?? d.hapticStyle
         emojiCandidates = c.value(.emojiCandidates) ?? d.emojiCandidates
         portraitIdleNextWordBar = c.value(.portraitIdleNextWordBar) ?? d.portraitIdleNextWordBar
         splitUnfoldedKeyboard = c.value(.splitUnfoldedKeyboard) ?? d.splitUnfoldedKeyboard
