@@ -43,8 +43,12 @@ enum EngineFactory {
     private static let appSupportDirectory: URL? = AppGroup.localSupportDirectory
         .appendingPathComponent("AIPinyin", isDirectory: true)
 
-    /// 个人词频存在键盘自己的容器里：没有「允许完全访问」时键盘写不了 App Group，自己的容器始终可写
-    static var userDictionaryURL: URL? { appSupportDirectory?.appendingPathComponent("user_dict.json") }
+    /// 引擎仍只持有一个路径；无共享写权限时退回键盘沙盒。
+    static var userDictionaryURL: URL? {
+        guard let local = appSupportDirectory?.appendingPathComponent("user_dict.json") else { return nil }
+        return UserDictionary.keyboardURL(privateURL: local,
+                                          sharedDirectory: AppGroup.hasSharedContainer ? AppGroup.sharedDirectory : nil)
+    }
 
     /// 未上屏组合的暂存快照（切应用、截图或收起键盘后回到同一输入框时恢复），同样存在键盘自己的容器里
     static var pendingCompositionsURL: URL? { appSupportDirectory?.appendingPathComponent("pending_compositions.json") }

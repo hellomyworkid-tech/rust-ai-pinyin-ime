@@ -32,7 +32,10 @@ struct RootView: View {
                 NavigationStack { AboutView() }
             }
         }
-        .onAppear { settings.iCloud.start(settings) }
+        .onAppear {
+            settings.iCloud.start(settings)
+            settings.folderSync.start(settings)
+        }
         .onOpenURL { url in
             guard url.scheme?.lowercased() == "aipinyin" else { return }
             switch url.host?.lowercased() {
@@ -53,6 +56,7 @@ struct RootView: View {
             // 从系统设置、Apple 智能设置或键盘快捷面板回来：重新检查各种状态
             settings.reload()
             settings.iCloud.refresh()
+            settings.folderSync.schedule()
             keyboard.refresh()
             apple.refresh()
             voice.refresh()

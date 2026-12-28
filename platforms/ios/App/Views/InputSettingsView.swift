@@ -1,4 +1,5 @@
 import SwiftUI
+import UniformTypeIdentifiers
 
 /// 输入设置：键盘布局、折叠屏适配、拼音与纠错（模糊音收进二级页）、表情候选及按键反馈。
 struct InputSettingsView: View {
@@ -178,6 +179,7 @@ struct InputSettingsView: View {
                 Text("关掉快捷设置键后键盘里就没有入口了，只能回到这里重新打开。改动立即保存，键盘下次出现时生效。")
             }
             ICloudSyncSection(sync: settings.iCloud)
+            FolderSyncSection(sync: settings.folderSync)
         }
         .navigationTitle("输入设置")
         .onAppear { phraseCount = PhraseStore.load().count }
@@ -250,6 +252,40 @@ private struct ICloudSyncSection: View {
             Text("iCloud 同步")
         } footer: {
             Text("自动同步所有输入法设置及云端 API Key（含语音密钥）。密钥随设置保存到 iCloud，不使用钥匙串。首次开启优先拉取已有设置；手动上传或拉取将覆盖对应端设置。键盘修改在主 App 再次打开时同步。")
+        }
+    }
+}
+
+private struct FolderSyncSection: View {
+    @ObservedObject var sync: FolderSyncManager
+    @State private var choosing = false
+    @State private var selectionError: String?
+
+    var body: some View {
+        Section {
+            LabeledContent("文件夹", value: sync.name ?? "未绑定")
+            LabeledContent("上次同步", value: sync.lastSync?.formatted(date: .abbreviated, time: .standard) ?? "尚未同步")
+            Button(sync.name == nil ? "选择同步文件夹" : "更换文件夹") {
+                selectionError = nil
+                choosing = true
+            }
+            if sync.name != nil {
+                Button("取消绑定", role: .destructive) { sync.unbind() }
+                Button("立即双向同步") { sync.sync() }
+            }
+            if let selectionError { Text(selectionError).font(.footnote) }
+            if !sync.message.isEmpty { Text(sync.message).font(.footnote) }
+        } header: {
+            Text("iCloud 云盘文件夹同步（免证书权限）")
+        } footer: {
+            Text("请选择仅自己可访问的专用文件夹。绑定后立即双向同步，设置（含明文 API Key）以较新者为准；词库和常用语合并去重，删除可能被另一端恢复。系统导入的常用语不上传。键盘需共享 App Group 并允许完全访问。")
+        }
+        .disabled(sync.running)
+        .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder]) { result in
+            switch result {
+            case .success(let url): sync.bind(url)
+            case .failure(let error): selectionError = error.localizedDescription
+            }
         }
     }
 }

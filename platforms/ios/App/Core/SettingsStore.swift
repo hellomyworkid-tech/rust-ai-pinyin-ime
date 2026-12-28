@@ -8,6 +8,7 @@ final class SettingsStore: ObservableObject {
     @Published private(set) var settings: IMESettings
     @Published var saveError: String?
 
+    let folderSync = FolderSyncManager()
     let iCloud: ICloudSyncManager
     @Published private(set) var cloudRevision = 0
     private let persist: (IMESettings) throws -> Void
@@ -29,6 +30,7 @@ final class SettingsStore: ObservableObject {
             try persist(next)
             saveError = nil
             iCloud.localSaved()
+            folderSync.schedule()
         } catch {
             saveError = "设置没有保存成功：\(error.localizedDescription)"
         }
@@ -38,6 +40,7 @@ final class SettingsStore: ObservableObject {
     func applyRemote(_ value: IMESettings) throws {
         try persist(value)
         settings = value
+        folderSync.schedule()
         cloudRevision += 1
         saveError = nil
     }
@@ -47,6 +50,7 @@ final class SettingsStore: ObservableObject {
         let latest = loader()
         if latest != settings {
             settings = latest
+            cloudRevision += 1
         }
     }
 }

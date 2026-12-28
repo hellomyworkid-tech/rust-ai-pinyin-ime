@@ -44,6 +44,7 @@ struct PhraseListView: View {
             }
         }
         .navigationTitle("常用语")
+        .onReceive(settings.folderSync.$lastSync) { _ in phrases = PhraseStore.load() }
         .toolbar {
             ToolbarItem(placement: .topBarTrailing) { EditButton() }
             ToolbarItem(placement: .topBarTrailing) {
@@ -141,6 +142,7 @@ struct PhraseListView: View {
     private func persist() {
         do {
             try PhraseStore.save(phrases)
+            settings.folderSync.schedule()
             // 存盘时会被清洗（去空白、丢空正文、截断到上限），读回来才是真正生效的内容
             phrases = PhraseStore.load()
         } catch {
