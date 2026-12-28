@@ -37,10 +37,13 @@ final class RustEngine: IMEEngine {
         }
     }
 
+    let dictionaryURL: URL?
+
     /// - Parameters:
     ///   - lexiconURL: AIMELX03 词库文件。只读 mmap，不占键盘的内存配额
     ///   - userDictionaryURL: 个人词频文件，必须在键盘自己能写的目录里；nil 表示只留在内存
     init(lexiconURL: URL, userDictionaryURL: URL?) throws {
+        dictionaryURL = userDictionaryURL
         // 头文件和静态库都来自 scripts/build-rust.sh 打的同一个 xcframework；对不上说明打包出了错
         guard ime_ffi_abi_version() == IME_FFI_ABI_VERSION else {
             throw Failure.creationFailed("C 接口版本不符：库是 \(ime_ffi_abi_version())，头文件是 \(IME_FFI_ABI_VERSION)")

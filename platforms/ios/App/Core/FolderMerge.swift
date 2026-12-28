@@ -45,14 +45,14 @@ enum FolderMerge {
             let file = SettingsFile(settings: settings ?? IMESettings(), updatedAt: date)
             return (nil, try encoder.encode(file), "已上传设置", nil)
         }
-        let count = try coordinate("user_dict.json", local, folder) { _, a, b in
+        let count = try coordinate(UserDictionary.fileName, local, folder) { _, a, b in
             let left = try a.map { try decoder.decode(UserDictionary.self, from: $0) }
             let right = try b.map { try decoder.decode(UserDictionary.self, from: $0) }
             var merged = left ?? right ?? UserDictionary()
             if left != nil, let right { merged.merge(right) }
             let data = try encoder.encode(merged)
             return (left == merged || (left == nil && right == nil) ? nil : data,
-                    right == merged ? nil : data, merged.records.count, nil)
+                    right == merged ? nil : data, "\(merged.records.count)（自造词 \(merged.manualCount)）", nil)
         }
         let total = try coordinate("phrases.json", local, folder) { _, a, b in
             let left = try a.map { try decoder.decode([Phrase].self, from: $0) } ?? []
@@ -62,7 +62,7 @@ enum FolderMerge {
             return (left == merged ? nil : try encoder.encode(merged),
                     b != nil && right == shared ? nil : try encoder.encode(shared), shared.count, nil)
         }
-        return "\(status) · 词条 \(count) · 常用语 \(total)"
+        return "\(status) · 词条 \(count) · 常用语 \(total)\n\(local.appendingPathComponent(UserDictionary.fileName).path)"
     }
 
     /// 同一协调窗口内读、合并、写回。Rust 通过 rename 写文件，不参与文件协调，提交前额外检查本地快照。

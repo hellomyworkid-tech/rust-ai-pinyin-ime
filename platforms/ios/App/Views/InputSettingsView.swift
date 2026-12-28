@@ -5,10 +5,15 @@ import UniformTypeIdentifiers
 struct InputSettingsView: View {
     var body: some View {
         List {
-            NavigationLink("键盘与输入") { KeyboardInputSettings() }
-            NavigationLink("外观与反馈") { AppearanceSettings() }
-            NavigationLink("词库与常用语") { DictionarySettings() }
-            NavigationLink("同步与备份") { BackupSettings() }
+            Section("输入体验") {
+                NavigationLink { KeyboardInputSettings() } label: { Label("键盘与输入", systemImage: "keyboard") }
+                NavigationLink { AppearanceSettings() } label: { Label("外观与反馈", systemImage: "paintpalette") }
+            }
+            Section("数据管理") {
+                NavigationLink { DictionarySettings() } label: { Label("词库与常用语", systemImage: "book.closed") }
+                NavigationLink { BackupSettings() } label: { Label("同步与备份", systemImage: "icloud") }
+                NavigationLink { FileManagerView() } label: { Label("文件管理与 Wi-Fi 传输", systemImage: "folder") }
+            }
         }
         .navigationTitle("设置")
     }
@@ -219,7 +224,7 @@ private struct ICloudSyncSection: View {
 
 private struct FolderSyncSection: View {
     @ObservedObject var sync: FolderSyncManager
-    @Binding var choosing: Bool
+    let choose: () -> Void
 
     var body: some View {
         Section {
@@ -231,7 +236,7 @@ private struct FolderSyncSection: View {
             }
             LabeledContent("上次同步", value: sync.lastSync?.formatted(date: .abbreviated, time: .standard) ?? "尚未同步")
             Button(sync.name == nil ? "选择同步文件夹" : "更换文件夹") {
-                choosing = true
+                choose()
             }
             if sync.name != nil {
                 Button("取消绑定", role: .destructive) { sync.unbind() }
@@ -344,39 +349,46 @@ private struct DictionarySettings: View {
 
 private struct BackupSettings: View {
     @EnvironmentObject private var settings: SettingsStore
-    @State private var choosing = false
+    @StateObject private var picker = FolderPickerPresenter()
     var body: some View {
         Form {
-            FolderSyncSection(sync: settings.folderSync, choosing: $choosing)
+            FolderSyncSection(sync: settings.folderSync) { picker.present(sync: settings.folderSync) }
             ICloudSyncSection(sync: settings.iCloud)
             NavigationLink("WebDAV 同步配置") { WebDAVSettings() }
         }
         .navigationTitle("同步与备份")
-        .sheet(isPresented: $choosing) {
-            FolderPickerView { url in
-                choosing = false
-                if let url { settings.folderSync.bind(url) }
-            }
-        }
+        .background(PickerAnchor(presenter: picker))
     }
 }
 
-struct FolderPickerView: UIViewControllerRepresentable {
-    let completion: (URL?) -> Void
-    func makeCoordinator() -> Coordinator { Coordinator(completion) }
-    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+// 使用当前页面的窗口，不从可能包含多个场景的 connectedScenes 猜测宿主。
+private struct PickerAnchor: UIViewRepresentable {
+    let presenter: FolderPickerPresenter
+    func makeUIView(context: Context) -> UIView {
+        let view = UIView()
+        presenter.anchor = view
+        return view
+    }
+    func updateUIView(_ view: UIView, context: Context) { presenter.anchor = view }
+}
+
+@MainActor
+private final class FolderPickerPresenter: NSObject, ObservableObject, UIDocumentPickerDelegate {
+    weak var anchor: UIView?
+    private weak var sync: FolderSyncManager?
+    func present(sync: FolderSyncManager) {
+        guard var host = anchor?.window?.rootViewController else { sync.pickerFailed(); return }
+        while let top = host.presentedViewController { host = top }
+        guard !host.isBeingDismissed, !(host is UIDocumentPickerViewController) else { return }
+        self.sync = sync
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.delegate = self
         picker.allowsMultipleSelection = false
-        picker.delegate = context.coordinator
-        return picker
+        host.present(picker, animated: true)
     }
-    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
-    final class Coordinator: NSObject, UIDocumentPickerDelegate {
-        let completion: (URL?) -> Void
-        init(_ completion: @escaping (URL?) -> Void) { self.completion = completion }
-        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-            completion(urls.first)
-        }
-        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { completion(nil) }
+    func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        guard let url = urls.first else { sync?.pickerFailed(); return }
+        sync?.bind(url)
     }
+    func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { sync = nil }
 }

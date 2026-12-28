@@ -24,6 +24,8 @@ final class FolderSyncManager: ObservableObject {
         schedule()
     }
 
+    func pickerFailed() { message = "无法打开文件夹，请返回同步页重试" }
+
     func bind(_ url: URL) {
         guard !running, url.startAccessingSecurityScopedResource() else {
             message = "无法访问，请重新选择文件夹"; return

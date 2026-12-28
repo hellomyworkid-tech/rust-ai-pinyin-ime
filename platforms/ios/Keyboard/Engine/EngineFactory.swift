@@ -45,7 +45,7 @@ enum EngineFactory {
 
     /// 引擎仍只持有一个路径；无共享写权限时退回键盘沙盒。
     static var userDictionaryURL: URL? {
-        guard let local = appSupportDirectory?.appendingPathComponent("user_dict.json") else { return nil }
+        guard let local = appSupportDirectory?.appendingPathComponent(UserDictionary.fileName) else { return nil }
         return UserDictionary.keyboardURL(privateURL: local,
                                           sharedDirectory: AppGroup.hasSharedContainer ? AppGroup.sharedDirectory : nil)
     }

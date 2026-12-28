@@ -2,6 +2,10 @@ import Foundation
 
 /// 与 crates/ime-core/src/user_dict.rs 的 serde 文件对应。旧版本可缺省的字段也允许缺省。
 struct UserDictionary: Codable, Equatable {
+    static let fileName = "user_dict.json"
+    static var sharedURL: URL? { AppGroup.sharedDirectory?.appendingPathComponent(fileName) }
+    var manualCount: Int { records.values.filter { $0.manual == true }.count }
+
     struct Record: Codable, Equatable {
         let text: String
         let code_key: String
@@ -48,9 +52,10 @@ struct UserDictionary: Codable, Equatable {
 
     /// 无完全访问时容器可能可读不可写。先验证同目录创建/改名权限，再让 Rust 使用它。
     static func keyboardURL(privateURL: URL, sharedDirectory: URL?) -> URL {
+        try? FileManager.default.createDirectory(at: privateURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         guard let directory = sharedDirectory else { return privateURL }
         let fm = FileManager.default
-        let shared = directory.appendingPathComponent("user_dict.json")
+        let shared = directory.appendingPathComponent(fileName)
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: true)
             let probe = directory.appendingPathComponent(".dict-\(UUID().uuidString)")

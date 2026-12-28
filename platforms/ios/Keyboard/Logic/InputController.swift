@@ -222,6 +222,13 @@ final class InputController {
     /// 引擎还没建时不用管（新建的引擎本来就用最新的词库和个人词库）
     func keyboardWillAppear() {
         guard let engine else { return }
+        // 完全访问权限变化后，热启动的 Rust 引擎不能继续持有旧沙盒路径。
+        if let rust = engine as? RustEngine, AppGroup.hasSharedContainer,
+           let shared = UserDictionary.sharedURL,
+           (rust.dictionaryURL == shared) != FileManager.default.isWritableFile(atPath: shared.deletingLastPathComponent().path) {
+            dropEngine()
+            return
+        }
         if currentLexicon() != engineLexicon {
             dropEngine()
             return

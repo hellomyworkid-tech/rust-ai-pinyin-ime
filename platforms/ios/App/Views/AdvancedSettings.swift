@@ -93,11 +93,20 @@ struct PersonalWordsView: View {
     @State private var words: [String] = []
     @State private var error = ""
     @State private var confirming = false
-    private var url: URL? { AppGroup.sharedDirectory?.appendingPathComponent("user_dict.json") }
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var count = 0
+    private var url: URL? { UserDictionary.sharedURL }
     var body: some View {
         List {
             if !AppGroup.hasSharedContainer { Text("请为主 App 与键盘分配相同的 App Group。") }
             if !error.isEmpty { Text(error).foregroundStyle(.red) }
+            if AppGroup.hasSharedContainer, let url {
+                Section("共享词库") {
+                    Text(url.path).font(.caption.monospaced()).textSelection(.enabled)
+                    Text("共 \(count) 条 · 自造词 \(words.count) 条")
+                    Button("刷新词库") { edit() }
+                }
+            }
             Section("个人自造词") {
                 if words.isEmpty { Text("暂无共享词条，请开启完全访问并使用一次键盘。") }
                 ForEach(words, id: \.self) { key in
@@ -112,6 +121,7 @@ struct PersonalWordsView: View {
         }
         .navigationTitle("个人自造词")
         .onAppear { edit() }
+        .onChange(of: scenePhase) { _, phase in if phase == .active { edit() } }
         .confirmationDialog("清除全部词频、自造词和上下文记忆？", isPresented: $confirming) {
             Button("确认清空", role: .destructive) { edit(clear: true) }
         }
@@ -129,6 +139,7 @@ struct PersonalWordsView: View {
                 guard try UserDictionary.readIfPresent(url) == original else { throw CocoaError(.fileWriteFileExists) }
                 try data.write(to: url, options: .atomic)
             }
+            count = dict.records.count
             words = dict.records.compactMap { $0.value.manual == true ? $0.key : nil }.sorted()
             error = ""
         } catch { self.error = error.localizedDescription }
