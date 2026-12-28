@@ -50,10 +50,12 @@ targets:
     entitlements:
       path: Generated/App.entitlements
       properties:
+        com.apple.developer.ubiquity-kvstore-identifier: $(TeamIdentifierPrefix)$(CFBundleIdentifier)
         com.apple.security.application-groups: &app_groups [group.com.zengji.aipinyin]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zengji.aipinyin
+        CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # 只上 iPhone。XcodeGen 给每个 iOS target 预设了 "1,2"，会盖掉上面工程级的 "1"，所以 target 里再写一遍
         TARGETED_DEVICE_FAMILY: "1"

@@ -177,6 +177,7 @@ struct InputSettingsView: View {
             } footer: {
                 Text("关掉快捷设置键后键盘里就没有入口了，只能回到这里重新打开。改动立即保存，键盘下次出现时生效。")
             }
+            ICloudSyncSection(sync: settings.iCloud)
         }
         .navigationTitle("输入设置")
         .onAppear { phraseCount = PhraseStore.load().count }
@@ -229,5 +230,26 @@ struct FuzzyPinyinView: View {
             }
         }
         .accessibilityIdentifier("toggle-\(title)")
+    }
+}
+
+private struct ICloudSyncSection: View {
+    @ObservedObject var sync: ICloudSyncManager
+
+    var body: some View {
+        Section {
+            Toggle("iCloud 自动同步", isOn: Binding(get: { sync.iCloudSyncEnabled }, set: sync.setEnabled))
+                .disabled(!sync.available && !sync.iCloudSyncEnabled)
+            Text(sync.available ? "当前签名支持 iCloud" : "当前签名未包含 iCloud 权限，需使用支持 iCloud 的证书签名")
+                .font(.footnote)
+            LabeledContent("上次同步", value: sync.lastSync?.formatted(date: .abbreviated, time: .standard) ?? "尚未同步")
+            Button("立即上传到 iCloud") { sync.upload() }.disabled(!sync.available)
+            Button("从 iCloud 拉取") { sync.download() }.disabled(!sync.available)
+            if !sync.message.isEmpty { Text(sync.message).font(.footnote) }
+        } header: {
+            Text("iCloud 同步")
+        } footer: {
+            Text("自动同步所有输入法设置及云端 API Key（含语音密钥）。密钥随设置保存到 iCloud，不使用钥匙串。首次开启优先拉取已有设置；手动上传或拉取将覆盖对应端设置。键盘修改在主 App 再次打开时同步。")
+        }
     }
 }

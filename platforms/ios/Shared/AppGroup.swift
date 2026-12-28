@@ -11,7 +11,7 @@ enum AppGroup {
     ).first ?? URL(fileURLWithPath: NSHomeDirectory(), isDirectory: true)
         .appendingPathComponent("Library/Application Support", isDirectory: true)
 
-    private static func profileGroups(in bundleURL: URL) -> [String] {
+    static func profileEntitlements(in bundleURL: URL) -> [String: Any] {
         let profile = bundleURL.appendingPathComponent("embedded.mobileprovision")
         let closing = Data("</plist>".utf8)
         guard let data = try? Data(contentsOf: profile),
@@ -20,8 +20,12 @@ enum AppGroup {
               let plist = try? PropertyListSerialization.propertyList(
                 from: data.subdata(in: start.lowerBound..<end.upperBound), options: [], format: nil
               ) as? [String: Any],
-              let entitlements = plist["Entitlements"] as? [String: Any] else { return [] }
-        return entitlements["com.apple.security.application-groups"] as? [String] ?? []
+              let entitlements = plist["Entitlements"] as? [String: Any] else { return [:] }
+        return entitlements
+    }
+
+    private static func profileGroups(in bundleURL: URL) -> [String] {
+        profileEntitlements(in: bundleURL)["com.apple.security.application-groups"] as? [String] ?? []
     }
 
     private static func resolveContainer() -> (url: URL, groupID: String?) {

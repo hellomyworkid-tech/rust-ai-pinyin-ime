@@ -61,7 +61,7 @@ struct AIChoiceView: View {
             }
             .font(.footnote)
             if settings.settings.cloudRerankEnabled {
-                CloudSection(draft: settings.settings)
+                CloudSection(draft: settings.settings).id(settings.cloudRevision)
             }
         }
         .navigationTitle("AI 选词")

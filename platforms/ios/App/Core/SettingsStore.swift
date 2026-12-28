@@ -8,10 +8,13 @@ final class SettingsStore: ObservableObject {
     @Published private(set) var settings: IMESettings
     @Published var saveError: String?
 
+    let iCloud: ICloudSyncManager
+    @Published private(set) var cloudRevision = 0
     private let persist: (IMESettings) throws -> Void
 
-    init(initial: IMESettings = IMESettings.load(),
+    init(initial: IMESettings = IMESettings.load(), iCloud: ICloudSyncManager? = nil,
          persist: @escaping (IMESettings) throws -> Void = { try $0.save() }) {
+        self.iCloud = iCloud ?? ICloudSyncManager()
         settings = initial
         self.persist = persist
     }
@@ -25,9 +28,18 @@ final class SettingsStore: ObservableObject {
         do {
             try persist(next)
             saveError = nil
+            iCloud.localSaved()
         } catch {
             saveError = "设置没有保存成功：\(error.localizedDescription)"
         }
+    }
+
+    // 远端写入走同一持久化入口，但不触发回传。
+    func applyRemote(_ value: IMESettings) throws {
+        try persist(value)
+        settings = value
+        cloudRevision += 1
+        saveError = nil
     }
 
     /// App 回到前台时重读一次设置（开启完全访问后，用户可能在键盘快捷面板里改过开关）

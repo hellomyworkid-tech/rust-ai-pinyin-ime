@@ -339,4 +339,69 @@ final class SettingsStoreTests: XCTestCase {
         fuzzy.typoCorrection = true
         XCTAssertEqual(fuzzy.enabledPhoneticCount, 0)
     }
+    private final class MemoryKVS: SettingsKVS {
+        var data: Data?
+        var writes = 0
+        func data(forKey key: String) -> Data? { data }
+        func set(_ value: Any?, forKey key: String) { data = value as? Data; writes += 1 }
+        func synchronize() -> Bool { true }
+    }
+
+    func testICloudRemoteFirstAndLocalSave() throws {
+        let name = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let kvs = MemoryKVS()
+        let sync = ICloudSyncManager(defaults: defaults, provider: { kvs })
+        let store = SettingsStore(initial: IMESettings(), iCloud: sync, persist: { try $0.save(to: self.fileURL) })
+        sync.start(store)
+        var remote = IMESettings()
+        remote.cloudAPIKey = "test-key"
+        remote.cloudASRAPIKey = "test-voice"
+        remote.cloudTimeoutMs = 2000
+        remote.hapticStyle = .heavy
+        kvs.data = try JSONEncoder().encode(ICloudSyncManager.Snapshot(updatedAt: 123, settings: remote))
+        sync.setEnabled(true)
+        XCTAssertEqual(kvs.writes, 0)
+        XCTAssertEqual(IMESettings.load(from: fileURL), remote)
+        store.update { $0.cloudAPIKey = "changed" }
+        let saved = try JSONDecoder().decode(ICloudSyncManager.Snapshot.self, from: XCTUnwrap(kvs.data))
+        XCTAssertEqual(saved.settings, store.settings)
+        XCTAssertEqual(saved.settings.cloudAPIKey, "changed")
+        XCTAssertEqual(kvs.writes, 1)
+        kvs.data = try JSONEncoder().encode(ICloudSyncManager.Snapshot(updatedAt: 124, settings: remote))
+        sync.externalChange(NSUbiquitousKeyValueStoreServerChange)
+        XCTAssertEqual(store.settings.cloudAPIKey, "changed")
+        kvs.data = try JSONEncoder().encode(ICloudSyncManager.Snapshot(updatedAt: saved.updatedAt + 1, settings: remote))
+        sync.externalChange(NSUbiquitousKeyValueStoreServerChange)
+        XCTAssertEqual(store.settings, remote)
+        XCTAssertEqual(kvs.writes, 1)
+        sync.setEnabled(false)
+        store.update { $0.cloudAPIKey = "local" }
+        XCTAssertEqual(kvs.writes, 1)
+        sync.download()
+        XCTAssertEqual(store.settings, remote)
+    }
+
+    func testICloudColdCacheAndMissingPermission() throws {
+        let name = UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
+        defer { defaults.removePersistentDomain(forName: name) }
+        let kvs = MemoryKVS()
+        let sync = ICloudSyncManager(defaults: defaults, provider: { kvs })
+        let store = SettingsStore(initial: IMESettings(), iCloud: sync, persist: { _ in })
+        let denied = ICloudSyncManager(defaults: defaults, provider: { nil })
+        denied.start(store)
+        denied.setEnabled(true)
+        XCTAssertFalse(denied.iCloudSyncEnabled)
+        XCTAssertFalse(denied.available)
+        sync.start(store)
+        sync.setEnabled(true)
+        store.update { $0.cloudRerankEnabled = true }
+        XCTAssertEqual(kvs.writes, 0)
+        sync.externalChange(NSUbiquitousKeyValueStoreInitialSyncChange)
+        XCTAssertEqual(kvs.writes, 1)
+        sync.externalChange(NSUbiquitousKeyValueStoreAccountChange)
+        XCTAssertFalse(sync.iCloudSyncEnabled)
+    }
 }
