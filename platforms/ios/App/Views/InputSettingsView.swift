@@ -264,6 +264,11 @@ private struct FolderSyncSection: View {
     var body: some View {
         Section {
             LabeledContent("文件夹", value: sync.name ?? "未绑定")
+            if sync.running { ProgressView("正在合并设置、词库和常用语…") }
+            if !AppGroup.hasSharedContainer {
+                Text("未共享 App Group，键盘私有词库无法同步。")
+                    .font(.footnote).foregroundStyle(.orange)
+            }
             LabeledContent("上次同步", value: sync.lastSync?.formatted(date: .abbreviated, time: .standard) ?? "尚未同步")
             Button(sync.name == nil ? "选择同步文件夹" : "更换文件夹") {
                 selectionError = nil

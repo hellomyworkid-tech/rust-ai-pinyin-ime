@@ -49,7 +49,7 @@ struct Phrase: Codable, Identifiable, Equatable {
 /// 已知代价：没开完全访问时键盘里的修改只存在键盘容器里，App 看不到（App 读不到扩展的容器）。
 /// 开启完全访问后键盘直接写共享文件，两边就一致了。
 enum PhraseStore {
-    /// 最多存这么多条：键盘面板一屏放不下更多，也没有人真的会翻两百条常用语
+    /// 系统批量导入上限。双向合并后可能超过此值，编辑保存不能截断已有条目。
     static let maxCount = 200
 
     static var url: URL? { AppGroup.sharedDirectory?.appendingPathComponent("phrases.json") }
@@ -66,7 +66,6 @@ enum PhraseStore {
         guard let url else { throw CocoaError(.fileNoSuchFile) }
         let cleaned = phrases
             .filter(\.isValid)
-            .prefix(maxCount)
             .map { phrase in
                 var cleaned = phrase
                 cleaned.text = phrase.trimmedText

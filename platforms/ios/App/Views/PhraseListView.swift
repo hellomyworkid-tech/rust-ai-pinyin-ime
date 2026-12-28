@@ -143,7 +143,7 @@ struct PhraseListView: View {
         do {
             try PhraseStore.save(phrases)
             settings.folderSync.schedule()
-            // 存盘时会被清洗（去空白、丢空正文、截断到上限），读回来才是真正生效的内容
+            // 存盘时会被清洗（去空白、丢空正文），读回来才是真正生效的内容
             phrases = PhraseStore.load()
         } catch {
             saveError = error.localizedDescription

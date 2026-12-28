@@ -65,5 +65,14 @@ final class FolderSyncTests: XCTestCase {
         let file = try Data(contentsOf: folder.appendingPathComponent("settings.json"))
         let uploaded = try JSONDecoder().decode(FolderMerge.SettingsFile.self, from: file)
         XCTAssertEqual(uploaded.settings, settings)
+
+        // 合并两端常用语后，下一次编辑保存不能静默丢掉第 201 条及以后内容。
+        let extra = (0..<PhraseStore.maxCount).map { Phrase(text: "短语-\($0)") }
+        try PhraseStore.save(extra, to: folder.appendingPathComponent("phrases.json"))
+        _ = try FolderMerge.run(local: local, folder: folder)
+        var all = PhraseStore.load(from: phraseURL)
+        all[0].alias = "更新"
+        try PhraseStore.save(all, to: phraseURL)
+        XCTAssertEqual(PhraseStore.load(from: phraseURL).count, PhraseStore.maxCount + 2)
     }
 }
