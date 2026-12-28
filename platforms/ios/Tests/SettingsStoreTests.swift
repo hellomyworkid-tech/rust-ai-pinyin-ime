@@ -122,9 +122,22 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(loaded.aiMode, .local)
     }
 
+    func testCloudSettingsMigration() throws {
+        let legacy = try JSONDecoder().decode(IMESettings.self, from: Data(#"{"aiMode":"local"}"#.utf8))
+        XCTAssertEqual([legacy.cloudBaseURL, legacy.cloudAPIKey, legacy.cloudModel], ["", "", ""])
+        var cloud = legacy
+        cloud.aiMode = .cloud
+        cloud.cloudBaseURL = "https://example.org/v1/chat/completions/"
+        cloud.cloudAPIKey = "test"
+        cloud.cloudModel = "model"
+        let decoded = try JSONDecoder().decode(IMESettings.self, from: JSONEncoder().encode(cloud))
+        XCTAssertEqual(decoded, cloud)
+        XCTAssertNotNil(CloudChat(decoded))
+    }
+
     func testUnknownEnumValueOrWrongTypeResetsOnlyThatField() throws {
         let loaded = try loadAfterEditing { object in
-            object["aiMode"] = "cloud"
+            object["aiMode"] = "future_mode"
             object["keyClickSound"] = "yes"
             object["fuzzy"] = 42
         }

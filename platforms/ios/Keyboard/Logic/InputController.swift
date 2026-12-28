@@ -56,6 +56,37 @@ final class InputController {
         let matches = settings.systemTextReplacementEnabled && !insertsRawText
             ? replacements[view.rawInput ?? ""] ?? [] : []
         pager.apply(view, replacements: matches)
+        scheduleCloud(view)
+    }
+
+    var allowsCloud: () -> Bool = { false }
+    private var cloudConfigured = false
+    private var cloudTask: Task<Void, Never>?
+
+    func cancelCloud() {
+        cloudTask?.cancel()
+        cloudTask = nil
+    }
+
+    private func scheduleCloud(_ snapshot: IMEView) {
+        cancelCloud()
+        guard cloudConfigured, settings.aiMode == .cloud, snapshot.visible, snapshot.activeSyllableIndex == nil,
+              !pager.hasReplacement, !pager.candidates.isEmpty, !insertsRawText else { return }
+        let raw = snapshot.rawInput ?? snapshot.preeditText
+        let spans = snapshot.syllableSpans
+        guard !raw.isEmpty, spans.count >= 4 || raw.count >= 8, allowsCloud() else { return }
+        cloudTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            guard !Task.isCancelled, let settings = self?.settings, settings.aiMode == .cloud,
+                  self?.allowsCloud() == true, self?.view == snapshot else { return }
+            let pinyin = spans.isEmpty ? raw : spans.map { $0.pinyin ?? $0.codeKey }.joined(separator: " ")
+            let candidates = snapshot.visibleCandidates.prefix(10).map(\.text)
+            guard let text = await CloudReranker.rerank(pinyin: pinyin, candidates: candidates, settings: settings),
+                  !Task.isCancelled, let self, self.allowsCloud(), self.settings.aiMode == .cloud,
+                  self.view == snapshot, !self.holdsAIRefresh, self.pager.candidates.first?.text != text else { return }
+            self.pager.promoteCloud(text, raw: raw)
+            self.notifyChange()
+        }
     }
     /// 用户在普通输入框里选定的中 / 英文
     private var prefersChinese = true
@@ -144,7 +175,13 @@ final class InputController {
 
     func apply(_ newSettings: IMESettings) {
         let layoutChanged = settings.keyboardLayout != newSettings.keyboardLayout
+        let cloudChanged = settings.aiMode != newSettings.aiMode || settings.cloudBaseURL != newSettings.cloudBaseURL
+            || settings.cloudAPIKey != newSettings.cloudAPIKey || settings.cloudModel != newSettings.cloudModel
         settings = newSettings
+        if cloudChanged {
+            cloudConfigured = settings.aiMode == .cloud && CloudChat(settings) != nil
+            if view.visible { updatePager(view) }
+        }
         if !newSettings.pairedSymbols { pairedStack.clear() }
         if layoutChanged, isComposing {
             resetComposition()
@@ -352,6 +389,7 @@ final class InputController {
 
     /// 字母。大小写已由界面按上档键处理好
     func typeLetter(_ letter: Character) {
+        cancelCloud()
         if insertsRawText {
             insert(String(letter))
             notifyChange()
@@ -469,7 +507,7 @@ final class InputController {
             notifyChange()
             return
         }
-        if pager.hasReplacement { selectCandidate(at: 0); return }
+        if pager.hasReplacement || pager.hasCloudTop { selectCandidate(at: 0); return }
         let wasComposing = engine?.isComposing ?? false
         let aiReady = wasComposing ? (!(engine?.aiPending ?? false) && !pendingAIRefresh) : false
         send(.space) { insert(" ") }
@@ -516,6 +554,7 @@ final class InputController {
     var selectedText: String? { output?.selectedText }
 
     func backspace() {
+        cancelCloud()
         if insertsRawText {
             deleteBackward()
             notifyChange()
@@ -729,6 +768,13 @@ final class InputController {
     /// 点选候选，index 是 pager.candidates 里的下标（不一定等于引擎的全局下标，见 CandidatePager）
     func selectCandidate(at index: Int) {
         guard let engine, engine.isComposing else { return }
+        if index == 0, pager.hasCloudTop, let text = pager.candidates.first?.text {
+            resetComposition()
+            pendingRetroactiveDot = false
+            insert(text)
+            notifyChange()
+            return
+        }
         if let text = pager.replacement(at: index) {
             guard settings.systemTextReplacementEnabled else { return }
             resetComposition()
@@ -880,6 +926,7 @@ final class InputController {
         }
         let measureDecode = (key == .backspace && engine.isComposing)
         let start = measureDecode ? now() : 0
+        cancelCloud()
         let result = engine.handle(key)
         if measureDecode {
             let end = now()

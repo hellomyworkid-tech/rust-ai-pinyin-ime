@@ -25,7 +25,7 @@ struct AIChoiceView: View {
 
             switch settings.settings.aiMode {
             case .cloud:
-                CloudSection()
+                CloudSection(draft: settings.settings)
             case .off:
                 Section {
                     Text("键盘只按词频和规则排序候选，不调用任何模型。")
@@ -120,7 +120,7 @@ struct AIChoiceView: View {
 
     static func title(_ mode: IMESettings.AIMode) -> String {
         switch mode {
-        case .cloud: return "云端模型（OpenAI 兼容）"
+        case .cloud: return "云端模型（OpenAI 兼容 API）"
         case .off: return "关闭"
         case .apple: return "Apple 端侧模型"
         case .local: return "本地模型"
@@ -360,70 +360,76 @@ private struct ModelRow: View {
 
 private struct CloudSection: View {
     @EnvironmentObject private var store: SettingsStore
+    @State var draft: IMESettings
     @State private var testing = false
     @State private var result = ""
     @AppStorage("customCloudBaseURL") private var customURL = ""
     @AppStorage("customCloudModel") private var customModel = ""
 
     private func field(_ path: WritableKeyPath<IMESettings, String>) -> Binding<String> {
-        Binding(get: { store.settings[keyPath: path] }, set: { value in
-            store.update {
-                if path == \.cloudBaseURL && value != $0.cloudBaseURL { $0.cloudAPIKey = "" }
-                $0[keyPath: path] = value
-            }
+        Binding(get: { draft[keyPath: path] }, set: { value in
+            if path == \.cloudBaseURL && value != draft.cloudBaseURL { draft.cloudAPIKey = "" }
+            if path != \.cloudAPIKey { draft.cloudProvider = "custom" }
+            draft[keyPath: path] = value
             result = ""
         })
     }
 
     private func preset(_ id: String, _ title: String, _ url: String, _ model: String) -> some View {
         Button {
-            let old = store.settings
+            let old = draft
             if old.cloudProvider == "custom" {
                 if id == "custom" { return }
                 customURL = old.cloudBaseURL
                 customModel = old.cloudModel
             }
-            store.update {
-                if $0.cloudBaseURL != url { $0.cloudAPIKey = "" }
-                $0.cloudProvider = id
-                $0.cloudBaseURL = url
-                $0.cloudModel = model
-            }
+            if draft.cloudBaseURL != url { draft.cloudAPIKey = "" }
+            draft.cloudProvider = id
+            draft.cloudBaseURL = url
+            draft.cloudModel = model
             result = ""
         } label: {
             HStack {
                 Text(title)
                 Spacer()
-                if store.settings.cloudProvider == id { Image(systemName: "checkmark") }
+                if draft.cloudProvider == id { Image(systemName: "checkmark") }
             }
         }
     }
 
     var body: some View {
         Section("服务商") {
-            preset("zhipu", "智谱 BigModel", "https://open.bigmodel.cn/api/paas/v4", "glm-4.5-flash")
+            preset("zhipu", "智谱免费", "https://open.bigmodel.cn/api/paas/v4", "glm-4-flash")
             preset("siliconflow", "硅基流动 SiliconFlow", "https://api.siliconflow.cn/v1", "Qwen/Qwen2.5-7B-Instruct")
-            preset("gemini", "Google AI Studio", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash-lite")
+            preset("gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash-lite")
             preset("custom", "自建中转", customURL, customModel)
         }
         .disabled(testing)
         Section {
             TextField("Base URL（HTTPS）", text: field(\.cloudBaseURL)).keyboardType(.URL)
             SecureField("API Key", text: field(\.cloudAPIKey))
-            TextField("模型名称", text: field(\.cloudModel))
-            Button(testing ? "测试中…" : "测试连接") {
-                guard let chat = CloudChat(store.settings) else {
+            TextField("Model", text: field(\.cloudModel))
+            Button("保存") {
+                guard draft.cloudAPIKey.isEmpty || CloudChat(draft) != nil else {
                     result = "请检查 HTTPS 地址、密钥和模型名称"
                     return
                 }
+                store.update {
+                    $0.cloudProvider = draft.cloudProvider
+                    $0.cloudBaseURL = draft.cloudBaseURL
+                    $0.cloudAPIKey = draft.cloudAPIKey
+                    $0.cloudModel = draft.cloudModel
+                }
+                result = store.saveError ?? "已保存"
+            }
+            Button(testing ? "测试中…" : "测试连接") {
                 testing = true
                 result = ""
                 Task {
                     defer { testing = false }
-                    let start = ProcessInfo.processInfo.systemUptime
                     do {
-                        _ = try await chat.complete("只回复 OK", probe: true)
-                        result = "连接成功 · \(Int((ProcessInfo.processInfo.systemUptime - start) * 1000)) ms"
+                        let ms = try await CloudReranker.testConnection(settings: draft)
+                        result = "连接成功 · \(ms) ms"
                     } catch {
                         result = "连接失败：\(error.localizedDescription)"
                     }

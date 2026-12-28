@@ -13,7 +13,8 @@ struct CloudChat: Sendable {
         guard !key.isEmpty, !model.isEmpty, let url = URL(string: base),
               url.scheme?.lowercased() == "https", url.host?.isEmpty == false,
               url.user == nil, url.password == nil, url.query == nil, url.fragment == nil else { return nil }
-        endpoint = url.appendingPathComponent("chat/completions")
+        guard let root = URL(string: base.trimmingCharacters(in: CharacterSet(charactersIn: "/"))) else { return nil }
+        endpoint = root.path.hasSuffix("/chat/completions") ? root : root.appendingPathComponent("chat/completions")
     }
 
     private final class NoRedirect: NSObject, URLSessionTaskDelegate {
@@ -21,7 +22,13 @@ struct CloudChat: Sendable {
                         willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest,
                         completionHandler: @escaping (URLRequest?) -> Void) { completionHandler(nil) }
     }
-    private static let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+    private static let session: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 0.8
+        config.timeoutIntervalForResource = 0.8
+        return URLSession(configuration: config, delegate: NoRedirect(), delegateQueue: nil)
+    }()
+    private static let voiceSession = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
 
     struct Failure: LocalizedError {
         let errorDescription: String?
@@ -41,22 +48,22 @@ struct CloudChat: Sendable {
         }
     }
 
-    func complete(_ prompt: String, probe: Bool = false, polish: Bool = false) async throws -> String {
-        var request = URLRequest(url: endpoint, timeoutInterval: probe ? 10 : (polish ? 3 : 1))
+    func complete(_ prompt: String, polish: Bool = false) async throws -> String {
+        var request = URLRequest(url: endpoint, timeoutInterval: polish ? 3 : 0.8)
         request.httpMethod = "POST"
         request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: [
-            "model": model, "temperature": 0, "max_tokens": polish ? 2048 : 64,
+            "model": model, "temperature": polish ? 0.0 : 0.1, "max_tokens": polish ? 2048 : 64,
             "messages": [["role": "user", "content": prompt]]
         ])
         try Task.checkCancellation()
-        let (data, response) = try await Self.session.data(for: request)
+        let (data, response) = try await (polish ? Self.voiceSession : Self.session).data(for: request)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
         guard (200..<300).contains(status) else { throw Failure(errorDescription: "HTTP \(status)") }
         guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
               let choices = json["choices"] as? [[String: Any]],
-              (!polish || (choices.first?["finish_reason"] as? String) != "length"),
+              (choices.first?["finish_reason"] as? String) != "length",
               let message = choices.first?["message"] as? [String: Any],
               let content = message["content"] as? String,
               !content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {

@@ -558,6 +558,7 @@ final class KeyboardViewController: UIInputViewController {
         }
 
         input.output = proxyOutput
+        input.allowsCloud = { [weak self] in self?.hasFullAccess == true }
         input.onChange = { [weak self] in self?.render() }
         input.onEngineCreated = { [weak self] engine in self?.ai.attach(engine) }
         input.onEngineDropped = { [weak self] in self?.aiStorage?.detachEngine() }
@@ -784,6 +785,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
+        input.cancelCloud()
         let shown = "shownFor=\(KeyboardTrace.ms(since: appearStartedAt))ms"
         let report = input.takeLatencyReport()
         if let latency = report.summary {
@@ -1078,7 +1080,7 @@ final class KeyboardViewController: UIInputViewController {
         rootView.keyboard.apply(config)
 
         // 候选样式由快捷设置切换：经典候选栏 / 星语整句词块行，两者同框不同时可见
-        let displayStyle: IMESettings.CandidateStyle = input.pager.hasReplacement ? .classic : settings.candidateStyle
+        let displayStyle: IMESettings.CandidateStyle = (input.pager.hasReplacement || settings.aiMode == .cloud) ? .classic : settings.candidateStyle
         rootView.setCandidateStyle(displayStyle)
         // 候选词 / 编码字号：下发到各候选视图，并按新字号重算顶部条与键盘高度
         rootView.setFontSizes(candidate: settings.candidateFontSize,

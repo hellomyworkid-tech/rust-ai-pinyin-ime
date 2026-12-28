@@ -17,7 +17,7 @@ private struct NovaEngineBox: @unchecked Sendable {
 @MainActor
 final class AIController {
     var allowsCloud: () -> Bool = { false }
-    private var cloudChooser: AppleModelChooser?
+    private var cloudReady = false
     let chooser: AppleModelChooser
     let localLoader: LocalModelLoader
     private weak var engine: IMEEngine?
@@ -151,7 +151,6 @@ final class AIController {
         // 引擎作废了请求（输入结束等）：中止那次推理，不再交回结果
         engine.onChoiceCancel = { [weak self] id in
             self?.chooser.cancel(id: id)
-            self?.cloudChooser?.cancel(id: id)
         }
         let deferLoad = pendingDeferColdLocalLoad
         pendingDeferColdLocalLoad = false
@@ -165,8 +164,7 @@ final class AIController {
         deferredLocalLoadWorkItem?.cancel()
         deferredLocalLoadWorkItem = nil
         clearNovaRetryState()
-        cloudChooser?.reset()
-        cloudChooser = nil
+        cloudReady = false
         chooser.reset()
         novaGeneration &+= 1
         if let engine, engine.isNovaLoaded {
@@ -234,21 +232,15 @@ final class AIController {
             return
         }
         pendingDeferColdLocalLoad = false
-        cloudChooser?.cancel()
-        cloudChooser = nil
+        cloudReady = false
         switch newSettings.aiMode {
         case .cloud:
             chooser.cancel()
             unloadNova(into: engine)
             localLoader.unload(into: engine)
-            guard allowsCloud(), let chat = CloudChat(newSettings) else {
-                engine.onChoiceRequest = nil
-                return
-            }
-            let cloud = AppleModelChooser(model: CloudChoiceModel(chat: chat), timeout: 1.2, debounce: 0.15)
-            cloud.deliver = chooser.deliver
-            cloudChooser = cloud
-            engine.onChoiceRequest = { [weak cloud] request in cloud?.request(request) }
+            // 云端由 InputController 在本地候选展示后调度，避免引擎重复发起请求。
+            engine.onChoiceRequest = nil
+            cloudReady = allowsCloud() && CloudChat(newSettings) != nil
         case .apple:
             unloadNova(into: engine)
             wireAppleRoute(into: engine, deferColdLocalLoad: deferColdLocalLoad)
@@ -643,8 +635,7 @@ final class AIController {
         deferredLocalLoadWorkItem?.cancel()
         deferredLocalLoadWorkItem = nil
         chooser.cancel()
-        cloudChooser?.cancel()
-        cloudChooser = nil
+        cloudReady = false
         // 键盘收起时整份卸载 Nova：Rust 在「没有活跃引擎」时连 `SHARED_NOVA` 一起清掉
         // （tree_lm 的权重 mmap、前缀树与 KV 都会放手），这是拿回内存最直接的一步；
         // 想让下次呼出更快，可改成只 `trim` 掉 KV（见 `LocalModelLoader.controllerDidDisappear`）。
@@ -716,7 +707,7 @@ final class AIController {
     /// 一眼就能看出是哪种原因（完整原因仍看状态行与 trace.log）。
     var activeModelBadge: String? {
         switch settings.aiMode {
-        case .cloud: return cloudChooser == nil ? nil : "云端"
+        case .cloud: return !cloudReady ? nil : "云端"
         case .off:
             return nil
         case .apple:
@@ -757,7 +748,7 @@ final class AIController {
     /// 给用户看的一句话状态。Apple 模式按 apply() 时定下的路线写，不实时读 Apple 端侧模型的可用性
     var statusText: String {
         switch settings.aiMode {
-        case .cloud: return cloudChooser == nil ? "请检查完全访问和云端配置" : "AI 选词 · 云端模型"
+        case .cloud: return !cloudReady ? "请检查完全访问和云端配置" : "AI 选词 · 云端模型"
         case .off:
             return "AI 选词已关闭"
         case .apple:
@@ -818,7 +809,7 @@ final class AIController {
     /// 顶栏只显示需要注意的状态。正常加载完成不显示：模型名和内存读数都在空格键上。
     var topBarNotice: String? {
         switch settings.aiMode {
-        case .cloud: return cloudChooser == nil ? "请检查完全访问和云端配置" : nil
+        case .cloud: return !cloudReady ? "请检查完全访问和云端配置" : nil
         case .off:
             return nil
         case .apple:
