@@ -10,35 +10,14 @@ struct AIChoiceView: View {
 
     var body: some View {
         Form {
-            Section {
-                Toggle("AI 选词", isOn: settings.binding(\.aiChoiceEnabled))
-            } footer: {
-                Text("后台异步重排候选词，不阻塞打字。关闭后保留上次选择的引擎。键盘下次出现时生效。")
-            }
-            Section("App Group") {
-                if let id = AppGroup.activeGroupID {
-                    Text("✅ 已共享（\(id)）")
-                } else {
-                    Text("⚠️ 未检测到共享 App Group（键盘无法读取此设置，请在自签工具中为 App 与键盘分配同一 App Group）")
+            Section("本地选词引擎") {
+                ForEach(IMESettings.AIMode.allCases, id: \.self) { mode in
+                    modeRow(mode)
                 }
             }
-            .font(.footnote)
-            if settings.settings.aiChoiceEnabled {
-                Section("选词引擎") {
-                    ForEach(IMESettings.AIMode.allCases.filter { $0 != .off }, id: \.self) { mode in
-                        modeRow(mode)
-                    }
-                }
-            }
-
             switch settings.settings.aiMode {
-            case .cloud:
-                CloudSection(draft: settings.settings)
             case .off:
-                Section {
-                    Text("键盘只按词频和规则排序候选，不调用任何模型。")
-                        .font(.subheadline)
-                }
+                EmptyView()
             case .apple:
                 AppleModelSection()
             case .local:
@@ -65,6 +44,24 @@ struct AIChoiceView: View {
                 } header: {
                     Text("星语 Nova")
                 }
+            }
+            Section {
+                Toggle("云端异步重排（可与本地模型叠加）", isOn: settings.binding(\.cloudRerankEnabled))
+            } header: {
+                Text("OpenAI 兼容 API")
+            } footer: {
+                Text("开启后，输入至少 4 个音节且停顿时，会向服务商发送拼音和前 10 个候选，不发送上文。需允许完全访问，键盘下次出现时生效。")
+            }
+            Section("App Group") {
+                if let id = AppGroup.activeGroupID {
+                    Text("✅ 已共享（\(id)）")
+                } else {
+                    Text("⚠️ 未检测到共享 App Group（键盘无法读取此设置，请在自签工具中为 App 与键盘分配同一 App Group）")
+                }
+            }
+            .font(.footnote)
+            if settings.settings.cloudRerankEnabled {
+                CloudSection(draft: settings.settings)
             }
         }
         .navigationTitle("AI 选词")
@@ -128,7 +125,6 @@ struct AIChoiceView: View {
 
     static func title(_ mode: IMESettings.AIMode) -> String {
         switch mode {
-        case .cloud: return "云端模型（OpenAI 兼容 API）"
         case .off: return "关闭"
         case .apple: return "Apple 端侧模型"
         case .local: return "本地模型"
@@ -138,8 +134,7 @@ struct AIChoiceView: View {
 
     static func summary(_ mode: IMESettings.AIMode) -> String {
         switch mode {
-        case .cloud: return "需允许完全访问。会将拼音和前 10 个候选发送至所选服务商，不发送上文。"
-        case .off: return "只按规则选词，不使用任何模型。"
+        case .off: return "本地仅使用词库和规则，不影响云端重排。"
         case .apple: return "用系统自带的 Apple 智能模型。不用下载，几乎不占键盘内存；需要支持 Apple 智能的设备。实测选词不如本地模型准，每次约等半秒。"
         case .local: return "下载一个开源小模型，在键盘里运行。要下载约 400–500 MB，键盘运行时多占 50–80 MB 内存；实测选词更准，约 0.1 秒出结果。"
         case .nova: return "星语 Nova Lite 直接内置在键盘里，无需下载和联网，自签也能用。逐字 beam 整句生成，准确率比本地 Qwen 更高。"

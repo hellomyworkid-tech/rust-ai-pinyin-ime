@@ -881,7 +881,9 @@ final class KeyboardLayoutTests: XCTestCase {
         let scroll = toolbar.subviews.first { $0.accessibilityIdentifier == "idlePredictionScroll" } as? UIScrollView
         XCTAssertNotNil(scroll)
         XCTAssertEqual(scroll?.isHidden, false)
-        let firstBtn = scroll?.subviews.first { $0.accessibilityIdentifier == "idlePrediction-0" } as? UIButton
+        let firstBtn = scroll?.subviews.first { $0.accessibilityIdentifier == "idlePrediction-0" } as? UIControl
+        XCTAssertEqual(firstBtn?.subviews.compactMap { $0 as? UILabel }.first?.text, "攻势")
+        XCTAssertTrue(scroll?.topEdgeEffect.isHidden == true && scroll?.bottomEdgeEffect.isHidden == true)
         XCTAssertEqual(firstBtn?.accessibilityLabel, "攻势")
         firstBtn?.sendActions(for: .touchUpInside)
         XCTAssertEqual(picked, ["攻势"])

@@ -16,8 +16,6 @@ private struct NovaEngineBox: @unchecked Sendable {
 /// 不是 .local 时，引擎里若还有本地模型（包括加载失败、过期的加载留下的）一律卸掉：引擎在两者都装上时只用本地模型。
 @MainActor
 final class AIController {
-    var allowsCloud: () -> Bool = { false }
-    private var cloudReady = false
     let chooser: AppleModelChooser
     let localLoader: LocalModelLoader
     private weak var engine: IMEEngine?
@@ -164,7 +162,6 @@ final class AIController {
         deferredLocalLoadWorkItem?.cancel()
         deferredLocalLoadWorkItem = nil
         clearNovaRetryState()
-        cloudReady = false
         chooser.reset()
         novaGeneration &+= 1
         if let engine, engine.isNovaLoaded {
@@ -232,15 +229,7 @@ final class AIController {
             return
         }
         pendingDeferColdLocalLoad = false
-        cloudReady = false
         switch newSettings.aiMode {
-        case .cloud:
-            chooser.cancel()
-            unloadNova(into: engine)
-            localLoader.unload(into: engine)
-            // 云端由 InputController 在本地候选展示后调度，避免引擎重复发起请求。
-            engine.onChoiceRequest = nil
-            cloudReady = allowsCloud() && CloudChat(newSettings) != nil
         case .apple:
             unloadNova(into: engine)
             wireAppleRoute(into: engine, deferColdLocalLoad: deferColdLocalLoad)
@@ -613,7 +602,7 @@ final class AIController {
                 return
             }
             scheduleNovaLoad(into: engine, deferIfCold: false, startIndex: startIndex)
-        case .off, .cloud:
+        case .off:
             break
         }
     }
@@ -635,7 +624,6 @@ final class AIController {
         deferredLocalLoadWorkItem?.cancel()
         deferredLocalLoadWorkItem = nil
         chooser.cancel()
-        cloudReady = false
         // 键盘收起时整份卸载 Nova：Rust 在「没有活跃引擎」时连 `SHARED_NOVA` 一起清掉
         // （tree_lm 的权重 mmap、前缀树与 KV 都会放手），这是拿回内存最直接的一步；
         // 想让下次呼出更快，可改成只 `trim` 掉 KV（见 `LocalModelLoader.controllerDidDisappear`）。
@@ -707,7 +695,6 @@ final class AIController {
     /// 一眼就能看出是哪种原因（完整原因仍看状态行与 trace.log）。
     var activeModelBadge: String? {
         switch settings.aiMode {
-        case .cloud: return !cloudReady ? nil : "云端"
         case .off:
             return nil
         case .apple:
@@ -748,7 +735,6 @@ final class AIController {
     /// 给用户看的一句话状态。Apple 模式按 apply() 时定下的路线写，不实时读 Apple 端侧模型的可用性
     var statusText: String {
         switch settings.aiMode {
-        case .cloud: return !cloudReady ? "请检查完全访问和云端配置" : "AI 选词 · 云端模型"
         case .off:
             return "AI 选词已关闭"
         case .apple:
@@ -809,7 +795,6 @@ final class AIController {
     /// 顶栏只显示需要注意的状态。正常加载完成不显示：模型名和内存读数都在空格键上。
     var topBarNotice: String? {
         switch settings.aiMode {
-        case .cloud: return !cloudReady ? "请检查完全访问和云端配置" : nil
         case .off:
             return nil
         case .apple:

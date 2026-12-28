@@ -46,7 +46,7 @@ final class IdleToolbarView: UIView {
     /// 仅在开启「空闲态显示下一词联想」且有词可展时按需创建，关闭状态下零冷启动视图开销
     private var predictionScrollView: TouchCancellingScrollView?
     private static let predictionFont = UIFont.systemFont(ofSize: 16, weight: .regular)
-    private var predictionButtons: [SafeHitButton] = []
+    private var predictionButtons: [PredictionControl] = []
 
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
@@ -192,12 +192,8 @@ final class IdleToolbarView: UIView {
         }
         let scroll = ensurePredictionScrollView()
         while predictionButtons.count < idlePredictions.count {
-            let button = SafeHitButton(type: .system)
-            button.titleLabel?.font = Self.predictionFont
-            button.setTitleColor(KeyboardTheme.keyText, for: .normal)
-            button.backgroundColor = KeyboardTheme.panelCard
-            button.layer.cornerRadius = 8
-            button.layer.cornerCurve = .continuous
+            let button = PredictionControl(frame: .zero)
+            button.label.font = Self.predictionFont
             let idx = predictionButtons.count
             button.addAction(UIAction { [weak self] _ in
                 guard let self, idx < self.idlePredictions.count else { return }
@@ -210,7 +206,7 @@ final class IdleToolbarView: UIView {
             if idx < idlePredictions.count {
                 let word = idlePredictions[idx]
                 button.isHidden = false
-                button.setTitle(word, for: .normal)
+                button.label.text = word
                 button.accessibilityLabel = word
                 button.accessibilityIdentifier = "idlePrediction-\(idx)"
             } else {
@@ -406,6 +402,40 @@ final class IdleToolbarView: UIView {
             }
             scroll.contentSize = CGSize(width: max(0, x - gap), height: middleRect.height)
         }
+    }
+}
+
+/// 不使用系统按钮的标题过渡或材质层。文字始终在不透明的动态底色上方。
+private final class PredictionControl: UIControl {
+    let label = UILabel()
+    var bottomDeadZone: CGFloat = 0
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        isAccessibilityElement = true
+        accessibilityTraits = .button
+        backgroundColor = KeyboardTheme.letterKey
+        layer.cornerRadius = 8
+        layer.cornerCurve = .continuous
+        label.textColor = KeyboardTheme.keyText
+        label.textAlignment = .center
+        label.isUserInteractionEnabled = false
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override var isHighlighted: Bool {
+        didSet { backgroundColor = isHighlighted ? KeyboardTheme.letterKeyPressed : KeyboardTheme.letterKey }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        label.frame = bounds
+    }
+
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        point.y < bounds.height - bottomDeadZone && super.point(inside: point, with: event)
     }
 }
 

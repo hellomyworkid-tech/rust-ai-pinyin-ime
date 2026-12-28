@@ -468,6 +468,7 @@ final class KeyboardView: UIView {
             switch item {
             case .splitKeyboard: return "分离"
             case .idlePrediction: return "联想"
+            case .cloudRerank: return "云端重排"
             case .emoji: return "表情"
             case .typoCorrection: return "纠错"
             case .keyClickSound: return "按键"

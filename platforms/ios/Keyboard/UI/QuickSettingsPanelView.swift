@@ -4,6 +4,7 @@ import UIKit
 enum QuickSettingsToggle: CaseIterable {
     case splitKeyboard
     case idlePrediction
+    case cloudRerank
     case emoji
     case typoCorrection
     case keyClickSound
@@ -396,10 +397,10 @@ final class QuickSettingsPanelView: UIView,
                   title: nova.modeTileTitle,
                   isOn: s.aiMode == .nova, dimmed: !nova.isReady, compact: compact,
                   emphasized: s.aiMode == .nova)
-        configure(.mode(.cloud), icon: "cloud", title: "云端模型",
-                  isOn: s.aiMode == .cloud, dimmed: !newState.hasFullAccess || CloudChat(s) == nil,
-                  compact: compact, emphasized: s.aiMode == .cloud)
-        configure(.mode(.off), icon: "power", title: "AI 选词",
+        configure(.toggle(.cloudRerank), icon: "cloud", title: "云端重排",
+                  isOn: s.cloudRerankEnabled, dimmed: !newState.hasFullAccess || CloudChat(s) == nil,
+                  compact: compact, emphasized: s.cloudRerankEnabled)
+        configure(.mode(.off), icon: "power", title: "本地选词",
                   isOn: s.aiChoiceEnabled, dimmed: false, compact: compact, emphasized: s.aiChoiceEnabled)
         // Nova 模式下给一个手动重启入口：自动退避重试失败后还能一键重载，不必收起键盘
         if s.aiMode == .nova {
@@ -689,7 +690,7 @@ final class QuickSettingsPanelView: UIView,
         switch category {
         case .common:
             return [.mode(.apple), .mode(.local), .mode(.nova), .mode(.off),
-                    .mode(.cloud), .scheme, .toggle(.candidateStyle), .candidateSettings]
+                    .toggle(.cloudRerank), .scheme, .toggle(.candidateStyle), .candidateSettings]
         case .candidate:
             return [.toggle(.candidateStyle), .candidateSettings,
                     .toggle(.inlineAlternatives), .novaInlineSettings,

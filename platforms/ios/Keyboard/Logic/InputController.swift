@@ -62,30 +62,52 @@ final class InputController {
     var allowsCloud: () -> Bool = { false }
     private var cloudConfigured = false
     private var cloudTask: Task<Void, Never>?
+    private struct CloudInput: Equatable {
+        let raw: String
+        let pinyin: String
+    }
+    private var cloudInput: CloudInput?
+    private var cloudResult: String?
 
     func cancelCloud() {
         cloudTask?.cancel()
         cloudTask = nil
+        cloudInput = nil
+        cloudResult = nil
     }
 
     private func scheduleCloud(_ snapshot: IMEView) {
+        guard cloudConfigured, snapshot.visible, snapshot.activeSyllableIndex == nil,
+              snapshot.syllableSpans.count >= 4, !pager.hasReplacement,
+              !pager.candidates.isEmpty, !insertsRawText, allowsCloud() else {
+            cancelCloud()
+            return
+        }
+        let key = CloudInput(raw: snapshot.rawInput ?? snapshot.preeditText,
+                             pinyin: snapshot.syllableSpans.map { $0.pinyin ?? $0.codeKey }.joined(separator: " "))
+        // 本地异步刷新只改变候选时，保留在途请求或把已返回的云端结果重新置顶。
+        if cloudInput == key {
+            if let cloudResult { pager.promoteCloud(cloudResult, raw: key.raw) }
+            return
+        }
         cancelCloud()
-        guard cloudConfigured, settings.aiMode == .cloud, snapshot.visible, snapshot.activeSyllableIndex == nil,
-              !pager.hasReplacement, !pager.candidates.isEmpty, !insertsRawText else { return }
-        let raw = snapshot.rawInput ?? snapshot.preeditText
-        let spans = snapshot.syllableSpans
-        guard !raw.isEmpty, spans.count >= 4 || raw.count >= 8, allowsCloud() else { return }
+        guard !key.raw.isEmpty else { return }
+        cloudInput = key
         cloudTask = Task { @MainActor [weak self] in
             do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
-            guard !Task.isCancelled, let settings = self?.settings, settings.aiMode == .cloud,
-                  self?.allowsCloud() == true, self?.view == snapshot else { return }
-            let pinyin = spans.isEmpty ? raw : spans.map { $0.pinyin ?? $0.codeKey }.joined(separator: " ")
-            let candidates = snapshot.visibleCandidates.prefix(10).map(\.text)
-            guard let text = await CloudReranker.rerank(pinyin: pinyin, candidates: candidates, settings: settings),
-                  !Task.isCancelled, let self, self.allowsCloud(), self.settings.aiMode == .cloud,
-                  self.view == snapshot, !self.holdsAIRefresh, self.pager.candidates.first?.text != text else { return }
-            self.pager.promoteCloud(text, raw: raw)
-            self.notifyChange()
+            guard !Task.isCancelled, let settings = self?.settings, settings.cloudRerankEnabled,
+                  self?.allowsCloud() == true, self?.cloudInput == key,
+                  let candidates = self?.pager.candidates.prefix(10).map(\.text) else { return }
+            guard let text = await CloudReranker.rerank(pinyin: key.pinyin, candidates: candidates, settings: settings),
+                  !Task.isCancelled, let self, self.allowsCloud(), self.settings.cloudRerankEnabled,
+                  self.cloudInput == key else { return }
+            self.cloudResult = text
+            if self.holdsAIRefresh {
+                self.pendingAIRefresh = true
+            } else if self.pager.candidates.first?.text != text {
+                self.pager.promoteCloud(text, raw: key.raw)
+                self.notifyChange()
+            }
         }
     }
     /// 用户在普通输入框里选定的中 / 英文
@@ -175,12 +197,14 @@ final class InputController {
 
     func apply(_ newSettings: IMESettings) {
         let layoutChanged = settings.keyboardLayout != newSettings.keyboardLayout
-        let cloudChanged = settings.aiMode != newSettings.aiMode || settings.cloudBaseURL != newSettings.cloudBaseURL
+        let cloudChanged = settings.cloudRerankEnabled != newSettings.cloudRerankEnabled
+            || settings.cloudBaseURL != newSettings.cloudBaseURL
             || settings.cloudAPIKey != newSettings.cloudAPIKey || settings.cloudModel != newSettings.cloudModel
             || settings.cloudTimeoutMs != newSettings.cloudTimeoutMs
         settings = newSettings
         if cloudChanged {
-            cloudConfigured = settings.aiMode == .cloud && CloudChat(settings) != nil
+            cancelCloud()
+            cloudConfigured = settings.cloudRerankEnabled && CloudChat(settings) != nil
             if view.visible { updatePager(view) }
         }
         if !newSettings.pairedSymbols { pairedStack.clear() }
@@ -309,6 +333,7 @@ final class InputController {
 
     /// 九宫格数字键（`'2'...'9'`）或输入中分词键（`'\''`）
     func typeT9Key(_ char: Character) {
+        cancelCloud()
         guard isChineseMode else {
             insert(String(char))
             return

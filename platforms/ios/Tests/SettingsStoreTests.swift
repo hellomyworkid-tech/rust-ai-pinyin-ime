@@ -145,7 +145,11 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(legacy.cloudTimeoutMs, 1500)
         var cloud = legacy
         cloud.cloudTimeoutMs = 2000
-        cloud.aiMode = .cloud
+        XCTAssertFalse(legacy.cloudRerankEnabled)
+        let migrated = try JSONDecoder().decode(IMESettings.self, from: Data(#"{"aiMode":"cloud","lastAIChoiceMode":"cloud"}"#.utf8))
+        XCTAssertTrue(migrated.cloudRerankEnabled)
+        XCTAssertEqual(migrated.aiMode, .off)
+        cloud.cloudRerankEnabled = true
         cloud.cloudBaseURL = "https://example.org/v1/chat/completions/"
         cloud.cloudAPIKey = "test"
         cloud.cloudModel = "model"

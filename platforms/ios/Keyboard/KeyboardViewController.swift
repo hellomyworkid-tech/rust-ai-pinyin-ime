@@ -49,7 +49,6 @@ final class KeyboardViewController: UIInputViewController {
     private var ai: AIController {
         if let existing = aiStorage { return existing }
         let created = AIController()
-        created.allowsCloud = { [weak self] in self?.hasFullAccess == true }
         created.onStatusChange = { [weak self] status in
             guard let self else { return }
             let loadedNow = created.localLoader.state == .loaded
@@ -963,7 +962,19 @@ final class KeyboardViewController: UIInputViewController {
         traits = newTraits
         // 先把 documentID 置空，避免 beginField 内部 resetComposition 触发 render 时误删即将接管的记录
         documentID = nil
-        rootView.overrideUserInterfaceStyle = textDocumentProxy.keyboardAppearance == .dark ? .dark : .unspecified
+        // 同一输入框的 returnKeyType 等临时变化不应重置外观；代理短暂失效时沿用上一帧。
+        if let newID, newID != previousDocID {
+            let style: UIUserInterfaceStyle
+            switch textDocumentProxy.keyboardAppearance ?? .default {
+            case .light: style = .light
+            case .dark: style = .dark
+            case .default: style = .unspecified
+            @unknown default: style = .unspecified
+            }
+            if rootView.overrideUserInterfaceStyle != style {
+                rootView.overrideUserInterfaceStyle = style
+            }
+        }
         shift.reset()
         page = newTraits.startPage
         isSymbolPanelLocked = false
@@ -1080,7 +1091,7 @@ final class KeyboardViewController: UIInputViewController {
         rootView.keyboard.apply(config)
 
         // 候选样式由快捷设置切换：经典候选栏 / 星语整句词块行，两者同框不同时可见
-        let displayStyle: IMESettings.CandidateStyle = (input.pager.hasReplacement || settings.aiMode == .cloud) ? .classic : settings.candidateStyle
+        let displayStyle: IMESettings.CandidateStyle = (input.pager.hasReplacement || input.pager.hasCloudTop) ? .classic : settings.candidateStyle
         rootView.setCandidateStyle(displayStyle)
         // 候选词 / 编码字号：下发到各候选视图，并按新字号重算顶部条与键盘高度
         rootView.setFontSizes(candidate: settings.candidateFontSize,
@@ -1326,7 +1337,6 @@ final class KeyboardViewController: UIInputViewController {
 
     private var diagnosticsAIRouteLabel: String {
         switch settings.aiMode {
-        case .cloud: return "云端模型"
         case .off:
             return "仅规则"
         case .apple:
@@ -1597,7 +1607,6 @@ extension KeyboardViewController: KeyboardViewDelegate {
             var order: [IMESettings.AIMode] = [.apple]
             if ModelCatalog.all.contains(where: \.isDownloaded) { order.append(.local) }
             if NovaModel.resolved(preferenceID: settings.novaModelID).isReady { order.append(.nova) }
-            if settings.aiMode == .cloud || (hasFullAccess && CloudChat(settings) != nil) { order.append(.cloud) }
             order.append(.off)
             let idx = order.firstIndex(of: settings.aiMode) ?? 0
             applyAIMode(order[(idx + 1) % order.count])
@@ -1630,13 +1639,6 @@ extension KeyboardViewController: KeyboardViewDelegate {
         panelNotice = nil
         settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         switch mode {
-        case .cloud:
-            guard hasFullAccess, CloudChat(settings) != nil, AppGroup.hasSharedContainer else {
-                panelNotice = "请开启完全访问并在 App 配置云端模型，检查共享权限"
-                render()
-                return
-            }
-            settings.aiMode = .cloud
         case .local:
             let downloaded = ModelCatalog.all.filter(\.isDownloaded)
             guard !downloaded.isEmpty else {
@@ -2710,6 +2712,13 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
                 // 直板机横屏（含竖屏预设）切横屏分离开关
                 settings.splitLandscapeKeyboard.toggle()
             }
+        case .cloudRerank:
+            if !settings.cloudRerankEnabled && (!hasFullAccess || !AppGroup.hasSharedContainer || CloudChat(settings) == nil) {
+                panelNotice = "请开启完全访问并在 App 配置云端模型，检查共享权限"
+                render()
+                return
+            }
+            settings.cloudRerankEnabled.toggle()
         case .idlePrediction:
             settings.portraitIdleNextWordBar.toggle()
         case .emoji:

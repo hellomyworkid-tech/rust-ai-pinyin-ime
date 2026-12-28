@@ -14,7 +14,6 @@ struct IMESettings: Codable, Equatable {
         /// 星语 Nova Lite（GPT-2 逐字 beam，进程内整句生成）：模型与 charmap 内置进键盘 bundle，
         /// 自签 / 无 App Group 完全访问也能用；与 .local 互斥（Rust 层保证同一时刻只加载一个本地 backend）。
         case nova
-        case cloud
     }
 
     /// 字母键上滑/下滑可绑定什么动作。两种：直接上屏一个字符（数字/标点/字母），或执行一个功能动作。
@@ -409,6 +408,7 @@ struct IMESettings: Codable, Equatable {
     }
     var voiceDirectInsertEnabled = false
     var voiceLexiconMatchEnabled = true
+    var cloudRerankEnabled = false
     var cloudProvider: String = "custom"
     var cloudBaseURL: String = ""
     var cloudAPIKey: String = ""
@@ -511,7 +511,11 @@ struct IMESettings: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let d = IMESettings()
-        aiMode = c.value(.aiMode) ?? d.aiMode
+        // 旧版 cloud 是互斥模式，迁移时不额外启动端侧模型。
+        let mode: String? = c.value(.aiMode)
+        let wasCloud = mode == "cloud"
+        aiMode = wasCloud ? .off : (mode.flatMap(AIMode.init(rawValue:)) ?? d.aiMode)
+        cloudRerankEnabled = wasCloud || (c.value(.cloudRerankEnabled) ?? false)
         let rememberedMode: AIMode = c.value(.lastAIChoiceMode) ?? .apple
         lastAIChoiceMode = aiMode != .off ? aiMode : (rememberedMode == .off ? .apple : rememberedMode)
         voiceDirectInsertEnabled = c.value(.voiceDirectInsertEnabled) ?? d.voiceDirectInsertEnabled
