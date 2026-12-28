@@ -51,13 +51,13 @@ permissions:
 
 jobs:
   ipa:
-    # 部署目标是 iOS 26.0，需要 Xcode 26+，显式选择 Xcode 26.3
-    runs-on: macos-15
+    # 部署目标是 iOS 26.0，需要 Xcode 26+，动态选择可用的 Xcode 26+
+    runs-on: macos-26
     # 冷缓存时 llama.cpp 要编两份（真机 + 模拟器），留足时间
     timeout-minutes: 120
 
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+      HOMEBREW_NO_AUTO_UPDATE: 1
       LEXICON_VERSION: '2026.12.05'
       LEXICON_URL: 'https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/releases/download/lexicon-2026.12.05/merged_lexicon-2026.12.05.bin.xz'
       # 解压后（键盘 mmap 的那个文件）的 SHA-256，与 platforms/ios/Shared/LexiconCatalog.swift 里的 installedSHA256 一致
@@ -76,7 +76,7 @@ jobs:
       # 手动触发用弹窗里选的；打 tag 出包用 Release；分支推送用 Debug（不做 LTO / 剥离，编得快，
       # 产物里还带完整词库，可以直接装机验证）
       CONFIGURATION: ${{ inputs.configuration || (startsWith(github.ref, 'refs/tags/') && 'Release' || 'Debug') }}
-      HAS_SIGNING: ${{ secrets.APPSTORE_KEY_ID != '' && secrets.APPSTORE_ISSUER_ID != '' && secrets.APPSTORE_PRIVATE_KEY != '' && secrets.IOS_TEAM_ID != '' }}
+      HAS_SIGNING: ${{ startsWith(github.ref, 'refs/tags/ios-v') && secrets.APPSTORE_KEY_ID != '' && secrets.APPSTORE_ISSUER_ID != '' && secrets.APPSTORE_PRIVATE_KEY != '' && secrets.IOS_TEAM_ID != '' }}
 
     steps:
       - uses: actions/checkout@v4
@@ -84,17 +84,41 @@ jobs:
           # 词库源码包和 llama 源码都在别的仓库里，但这里只需要本仓库的完整历史
           fetch-depth: 1
 
-      # 本文件同时放在 main（默认分支）和 ios-port-work 上：GitHub 只让默认分支上的
-      # 工作流出现「Run workflow」按钮，而 iOS 工程只在 ios-port-work 上。
+      # 本文件同时放在 main（默认分支）和 ios-shuangpin-migration 上：GitHub 只让默认分支上的
+      # 工作流出现「Run workflow」按钮，而 iOS 工程只在 ios-shuangpin-migration 上。
       # 在 main 上直接跑会在后面报一堆看不懂的错，这里先拦住
       - name: 确认分支上有 iOS 工程
         run: |
           if [ ! -f platforms/ios/project.yml ]; then
             echo "error: 当前 ref（$GITHUB_REF_NAME）上没有 platforms/ios/project.yml。" >&2
-            echo "这个工作流要在 ios-port-work 分支上运行：Run workflow 时把分支切到 ios-port-work。" >&2
+            echo "这个工作流要在 ios-shuangpin-migration 分支上运行：Run workflow 时把分支切到 ios-shuangpin-migration。" >&2
             exit 1
           fi
           echo "分支 $GITHUB_REF_NAME 上的 iOS 版本：$(grep -m1 MARKETING_VERSION platforms/ios/project.yml | tr -d ' ')"
+
+      - name: 选择稳定 Xcode 与安装工具链
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, re
+          candidates = []
+          for path in Path('/Applications').glob('Xcode_*.app'):
+              match = re.fullmatch(r'Xcode_([0-9.]+)\.app', path.name)
+              if match:
+                  version = tuple(map(int, match[1].split('.')))
+                  if version >= (26,): candidates.append((version, str(path)))
+          if not candidates: raise SystemExit('Xcode 26+ is required')
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              print('DEVELOPER_DIR=' + max(candidates)[1] + '/Contents/Developer', file=env)
+          PY
+          for tool in ninja cmake xcodegen; do
+            command -v "$tool" >/dev/null || brew install "$tool"
+          done
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
 
       - name: 打印工具链版本
         run: |
@@ -104,9 +128,8 @@ jobs:
           rustc -V
           cmake --version | head -1
           ninja --version
+          xcodegen --version
 
-      - name: 安装 Rust 的 iOS 目标
-        run: rustup target add aarch64-apple-ios aarch64-apple-ios-sim
 
       # llama.cpp 的静态库。缓存键用 build_llama.sh 的内容哈希：脚本里写着固定提交号，
       # 改提交号会自然换一个缓存。缓存里不含 build/ 目录（见下面 rm），只留源码和成品库
@@ -115,7 +138,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: third_party/llama
-          key: llama-${{ runner.os }}-${{ hashFiles('scripts/build_llama.sh') }}
+          key: llama-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVELOPER_DIR }}-${{ hashFiles('scripts/build_llama.sh') }}
 
       - name: 编译 llama.cpp（缓存未命中时）
         if: steps.cache-llama.outputs.cache-hit != 'true'
@@ -142,7 +165,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p data/compiled
-          curl -fL --retry 3 -o "$RUNNER_TEMP/lexicon.bin.xz" "$LEXICON_URL"
+          curl -fL --connect-timeout 20 --max-time 300 --retry 4 --retry-all-errors --retry-max-time 600 -o "$RUNNER_TEMP/lexicon.bin.xz" "$LEXICON_URL"
           # macOS 默认没有 xz 命令，用 python 的 lzma 解压
           python3 - "$RUNNER_TEMP/lexicon.bin.xz" data/compiled/merged_lexicon.bin <<'PY'
           import lzma, shutil, sys
@@ -167,15 +190,7 @@ jobs:
       - name: 取星语 Nova Lite 模型（.novaplugin → model.gguf）
         run: |
           set -euo pipefail
-          set +e
-          curl -fL --retry 3 --connect-timeout 20 \
-            -o "$RUNNER_TEMP/nova-1-lite.novaplugin" \
-            "https://ghfast.top/https://github.com/nova-ime/nova-model/releases/download/nova-1/nova-1-lite.novaplugin"
-          mirrored=$?
-          set -e
-          if [ "$mirrored" -ne 0 ]; then
-            curl -fL --retry 3 -o "$RUNNER_TEMP/nova-1-lite.novaplugin" "$NOVA_LITE_PLUGIN_URL"
-          fi
+          curl -fL --connect-timeout 20 --max-time 300 --retry 4 --retry-all-errors --retry-max-time 600 -o "$RUNNER_TEMP/nova-1-lite.novaplugin" "$NOVA_LITE_PLUGIN_URL"
           actual_plugin="$(shasum -a 256 "$RUNNER_TEMP/nova-1-lite.novaplugin" | cut -d' ' -f1)"
           if [ "$actual_plugin" != "$NOVA_LITE_PLUGIN_SHA256" ]; then
             echo "error: Nova Lite 插件包 SHA-256 不符（$actual_plugin）" >&2
@@ -202,15 +217,7 @@ jobs:
       - name: 取星语 Nova-1 GPT-2 完整模型（v1 gpt2.gguf → 内置键盘）
         run: |
           set -euo pipefail
-          set +e
-          curl -fL --retry 3 --connect-timeout 20 \
-            -o "$RUNNER_TEMP/gpt2.raw.gguf" \
-            "https://ghfast.top/https://github.com/nova-ime/nova-model/releases/download/v1/gpt2.gguf"
-          mirrored=$?
-          set -e
-          if [ "$mirrored" -ne 0 ]; then
-            curl -fL --retry 3 -o "$RUNNER_TEMP/gpt2.raw.gguf" "$NOVA_GPT2_URL"
-          fi
+          curl -fL --connect-timeout 20 --max-time 300 --retry 4 --retry-all-errors --retry-max-time 600 -o "$RUNNER_TEMP/gpt2.raw.gguf" "$NOVA_GPT2_URL"
           actual_raw="$(shasum -a 256 "$RUNNER_TEMP/gpt2.raw.gguf" | cut -d' ' -f1)"
           if [ "$actual_raw" != "$NOVA_GPT2_RAW_SHA256" ]; then
             echo "error: 原始 gpt2.gguf SHA-256 不符（$actual_raw）" >&2
@@ -223,8 +230,6 @@ jobs:
       - name: 编译 Rust 引擎并打包 ImeFFI.xcframework
         run: zsh platforms/ios/scripts/build-rust.sh
 
-      - name: 安装 xcodegen
-        run: brew install xcodegen
 
       - name: 生成 Xcode 工程
         working-directory: platforms/ios
@@ -232,26 +237,19 @@ jobs:
           xcodegen generate
           ls -d AIPinyin.xcodeproj
 
-      # 单测断言要跑模拟器，这里只编不跑：先把「测试代码能不能过编译」这条守住
-      # （Swift 没有类型检查就不算验证过）。真跑断言请本地
-      # `xcodebuild test -scheme AIPinyin -destination 'platform=iOS Simulator,name=iPhone 17'`。
-      # 只报告不挡出包：这是附加检查，不该因为它把安装包卡住
-      - name: 编译单元测试 target（不运行）
-        continue-on-error: true
+      - name: 在可用 iPhone 模拟器运行单元测试
         working-directory: platforms/ios
+        continue-on-error: true
+        timeout-minutes: 20
         run: |
-          # 只 tail 会把 `error:` 行截掉，编译失败时看不到原因。先落盘再筛。
-          set +e
-          xcodebuild build-for-testing \
-            -project AIPinyin.xcodeproj \
-            -scheme AIPinyin \
-            -destination 'generic/platform=iOS Simulator' \
-            CODE_SIGNING_ALLOWED=NO \
-            > "$RUNNER_TEMP/testbuild.log" 2>&1
-          status=$?
-          grep -E "error: |TEST BUILD (FAILED|SUCCEEDED)" "$RUNNER_TEMP/testbuild.log" | sort -u | head -120 || true
-          tail -20 "$RUNNER_TEMP/testbuild.log"
-          exit $status
+          set -euo pipefail
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json,sys
+          devices=json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for k in sorted(devices, reverse=True) if "iOS-" in k and int(k.split("iOS-")[1].split("-")[0]) >= 26 for d in devices[k] if d["name"].startswith("iPhone")))')
+          xcodebuild test -skipPackagePluginValidation -skipMacroValidation \
+            -project AIPinyin.xcodeproj -scheme AIPinyin -only-testing:AIPinyinTests \
+            -destination "platform=iOS Simulator,id=$device" CODE_SIGNING_ALLOWED=NO
 
       - name: 写入 App Store Connect API Key
         if: env.HAS_SIGNING == 'true'
@@ -267,7 +265,7 @@ jobs:
         if: env.HAS_SIGNING != 'true'
         run: |
           set -euo pipefail
-          xcodebuild archive \
+          xcodebuild archive -skipPackagePluginValidation -skipMacroValidation \
             -project platforms/ios/AIPinyin.xcodeproj \
             -scheme AIPinyin \
             -configuration "$CONFIGURATION" \
@@ -286,7 +284,7 @@ jobs:
           APPSTORE_ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
         run: |
           set -euo pipefail
-          xcodebuild archive \
+          xcodebuild archive -skipPackagePluginValidation -skipMacroValidation \
             -project platforms/ios/AIPinyin.xcodeproj \
             -scheme AIPinyin \
             -configuration "$CONFIGURATION" \
@@ -305,7 +303,7 @@ jobs:
         run: |
           set -euo pipefail
           APP="build/AIPinyin.xcarchive/Products/Applications/AIPinyin.app"
-          test -d "$APP" || { echo "error: 没有 $APP" >&2; ls -R build | head -50 >&2; exit 1; }
+          test -d "$APP" || { echo "error: 没有 $APP" >&2; find build -maxdepth 5 >&2; exit 1; }
 
           VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")"
           BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")"

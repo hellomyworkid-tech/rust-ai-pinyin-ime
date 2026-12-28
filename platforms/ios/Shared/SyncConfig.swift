@@ -3,7 +3,7 @@ import Foundation
 /// WebDAV 同步配置（网址、账号、密码、要同步的数据类型、上次同步结果）。
 ///
 /// 主存是 App Group 里的 `sync_config.json`（App 与键盘共用），键盘没有完全访问写不进去时
-/// 退回键盘自己的容器（`EngineFactory.syncConfigURL`），读的时候两份取较新的一份 ——
+/// 退回键盘自己的容器（`Self.fallbackURL`），读的时候两份取较新的一份 ——
 /// 与 `IMESettings` / `PhraseStore` 的覆盖文件规则一致。
 struct SyncConfig: Codable, Equatable {
     var url: String = ""
@@ -66,12 +66,15 @@ struct SyncConfig: Codable, Equatable {
     // MARK: - 存取
 
     /// App Group 里的主配置文件
+    private static var fallbackURL: URL? {
+        AppGroup.localSupportDirectory.appendingPathComponent("AIPinyin/sync_config.json")
+    }
     static var sharedURL: URL? { AppGroup.sharedDirectory?.appendingPathComponent("sync_config.json") }
 
     static func load() -> SyncConfig {
         let fm = FileManager.default
         let shared = sharedURL
-        let fallback = EngineFactory.syncConfigURL
+        let fallback = Self.fallbackURL
         let hasShared = shared.map { fm.fileExists(atPath: $0.path) } ?? false
         let hasFallback = fallback.map { fm.fileExists(atPath: $0.path) } ?? false
         if hasShared, hasFallback, let s = shared, let f = fallback {
@@ -95,17 +98,17 @@ struct SyncConfig: Codable, Equatable {
     /// 键盘侧保存：优先写 App Group，失败退回键盘自己的容器
     func save() {
         if let shared = Self.sharedURL, (try? save(to: shared)) != nil {
-            if let fallback = EngineFactory.syncConfigURL {
+            if let fallback = Self.fallbackURL {
                 try? FileManager.default.removeItem(at: fallback)
             }
             return
         }
-        if let fallback = EngineFactory.syncConfigURL {
+        if let fallback = Self.fallbackURL {
             try? save(to: fallback)
         }
     }
 
-    private func save(to url: URL) throws {
+    func save(to url: URL) throws {
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
         try JSONEncoder().encode(self).write(to: url, options: .atomic)
     }

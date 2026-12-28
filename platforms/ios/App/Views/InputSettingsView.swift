@@ -1,13 +1,21 @@
 import SwiftUI
+import UIKit
 import UniformTypeIdentifiers
 
-/// 输入设置：键盘布局、折叠屏适配、拼音与纠错（模糊音收进二级页）、表情候选及按键反馈。
 struct InputSettingsView: View {
+    var body: some View {
+        List {
+            NavigationLink("键盘与输入") { KeyboardInputSettings() }
+            NavigationLink("外观与反馈") { AppearanceSettings() }
+            NavigationLink("词库与常用语") { DictionarySettings() }
+            NavigationLink("同步与备份") { BackupSettings() }
+        }
+        .navigationTitle("设置")
+    }
+}
+
+private struct KeyboardInputSettings: View {
     @EnvironmentObject private var settings: SettingsStore
-
-    /// 常用语条数：在二级页里增删之后返回时要跟着变，所以用 @State + onAppear 重读
-    @State private var phraseCount = PhraseStore.load().count
-
     var body: some View {
         Form {
             Section {
@@ -108,24 +116,6 @@ struct InputSettingsView: View {
             }
 
             Section {
-                NavigationLink {
-                    PhraseListView()
-                } label: {
-                    HStack {
-                        Text("常用语")
-                        Spacer()
-                        Text(phraseCount == 0 ? "未设置" : "\(phraseCount) 条")
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .accessibilityIdentifier("nav-phrases")
-            } header: {
-                Text("内容与词库")
-            } footer: {
-                Text("常用语在键盘面板里点选上屏。设了「隐私别名」的条目在键盘里只显示别名、不显示正文，旁边有人也读不出内容。")
-            }
-
-            Section {
                 Toggle(isOn: settings.binding(\.emojiCandidates)) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("候选里显示表情")
@@ -146,43 +136,14 @@ struct InputSettingsView: View {
                 }
                 .accessibilityIdentifier("toggle-portraitIdleNextWordBar")
 
-                Toggle("按键音", isOn: settings.binding(\.keyClickSound))
-                    .accessibilityIdentifier("toggle-keyClickSound")
-                Toggle("触感反馈", isOn: settings.binding(\.haptics))
-                    .accessibilityIdentifier("toggle-haptics")
-                if settings.settings.haptics {
-                    Picker("震动强度", selection: settings.binding(\.hapticStyle)) {
-                        Text("系统键盘").tag(IMESettings.HapticStyle.system)
-                        Text("轻").tag(IMESettings.HapticStyle.light)
-                        Text("中").tag(IMESettings.HapticStyle.medium)
-                        Text("强").tag(IMESettings.HapticStyle.heavy)
-                    }
-                }
-            } header: {
-                Text("候选与按键")
-            } footer: {
-                Text("表情来自 Unicode CLDR，选中只上屏表情，不记进个人词库。第三方键盘的按键音和触感反馈都需要打开「允许完全访问」才生效（设置 › 通用 › 键盘 › 键盘 › AI 拼音）。按键音还要看手机静音开关与系统「声音与触感」设置。改动立即保存，键盘下次出现时生效。")
+                Toggle("成对标点", isOn: settings.binding(\.pairedSymbols))
+            } header: { Text("候选与标点") }
+            Section("手势") {
+                NavigationLink("字母上下滑映射") { SwipeSettings() }
+                NavigationLink("空格扇形菜单") { FanSettings() }
             }
-
-            Section {
-                Toggle("显示快捷设置键", isOn: settings.binding(\.toolbarQuickSettings))
-                    .accessibilityIdentifier("toggle-toolbarQuickSettings")
-                Toggle("显示语音输入键", isOn: settings.binding(\.voiceInput))
-                    .accessibilityIdentifier("toggle-voiceInput")
-                Toggle("显示剪贴板键", isOn: settings.binding(\.toolbarClipboard))
-                    .accessibilityIdentifier("toggle-toolbarClipboard")
-                Toggle("显示常用语键", isOn: settings.binding(\.toolbarPhrase))
-                    .accessibilityIdentifier("toggle-toolbarPhrase")
-            } header: {
-                Text("工具栏按钮")
-            } footer: {
-                Text("关掉快捷设置键后键盘里就没有入口了，只能回到这里重新打开。改动立即保存，键盘下次出现时生效。")
-            }
-            ICloudSyncSection(sync: settings.iCloud)
-            FolderSyncSection(sync: settings.folderSync)
         }
-        .navigationTitle("输入设置")
-        .onAppear { phraseCount = PhraseStore.load().count }
+        .navigationTitle("键盘与输入")
     }
 
     private var fuzzySummary: String {
@@ -258,8 +219,7 @@ private struct ICloudSyncSection: View {
 
 private struct FolderSyncSection: View {
     @ObservedObject var sync: FolderSyncManager
-    @State private var choosing = false
-    @State private var selectionError: String?
+    @Binding var choosing: Bool
 
     var body: some View {
         Section {
@@ -271,14 +231,12 @@ private struct FolderSyncSection: View {
             }
             LabeledContent("上次同步", value: sync.lastSync?.formatted(date: .abbreviated, time: .standard) ?? "尚未同步")
             Button(sync.name == nil ? "选择同步文件夹" : "更换文件夹") {
-                selectionError = nil
                 choosing = true
             }
             if sync.name != nil {
                 Button("取消绑定", role: .destructive) { sync.unbind() }
                 Button("立即双向同步") { sync.sync() }
             }
-            if let selectionError { Text(selectionError).font(.footnote) }
             if !sync.message.isEmpty { Text(sync.message).font(.footnote) }
         } header: {
             Text("iCloud 云盘文件夹同步（免证书权限）")
@@ -286,11 +244,139 @@ private struct FolderSyncSection: View {
             Text("请选择仅自己可访问的专用文件夹。绑定后立即双向同步，设置（含明文 API Key）以较新者为准；词库和常用语合并去重，删除可能被另一端恢复。系统导入的常用语不上传。键盘需共享 App Group 并允许完全访问。")
         }
         .disabled(sync.running)
-        .fileImporter(isPresented: $choosing, allowedContentTypes: [.folder]) { result in
-            switch result {
-            case .success(let url): sync.bind(url)
-            case .failure(let error): selectionError = error.localizedDescription
+    }
+}
+
+private struct AppearanceSettings: View {
+    @EnvironmentObject private var settings: SettingsStore
+    var body: some View {
+        Form {
+            Section("候选与编码") {
+                Picker("候选样式", selection: settings.binding(\.candidateStyle)) {
+                    ForEach(IMESettings.CandidateStyle.allCases, id: \.self) { Text($0.title).tag($0) }
+                }
+                size("候选字号", \.candidateFontSize, IMESettings.candidateFontSizeRange)
+                size("编码字号", \.syllableFontSize, IMESettings.syllableFontSizeRange)
+                Picker("双拼编码", selection: settings.binding(\.syllableDisplay)) {
+                    ForEach(IMESettings.SyllableDisplay.pickerOrder, id: \.self) { Text($0.title).tag($0) }
+                }
+                Toggle("常显短词备选", isOn: settings.binding(\.inlineAlternatives))
+                Toggle("显示候选概率", isOn: settings.binding(\.showCandidateProbability))
+                Toggle("显示键盘内存占用", isOn: settings.binding(\.showsMemoryUsage))
+                DisclosureGroup("星语备选数量（含首选）") {
+                    size("单字", \.novaInlineSingleTotal)
+                    size("双字", \.novaInlineDoubleTotal)
+                    size("三字", \.novaInlineTripleTotal)
+                    size("四字", \.novaInlineQuadTotal)
+                }
+            }
+            Section {
+                Toggle("按键气泡", isOn: settings.binding(\.keyPreview))
+                Toggle("按键音", isOn: settings.binding(\.keyClickSound))
+                    .accessibilityIdentifier("toggle-keyClickSound")
+                Toggle("触感反馈", isOn: settings.binding(\.haptics))
+                    .accessibilityIdentifier("toggle-haptics")
+                if settings.settings.haptics {
+                    Picker("震动强度", selection: settings.binding(\.hapticStyle)) {
+                        Text("系统键盘").tag(IMESettings.HapticStyle.system)
+                        Text("轻").tag(IMESettings.HapticStyle.light)
+                        Text("中").tag(IMESettings.HapticStyle.medium)
+                        Text("强").tag(IMESettings.HapticStyle.heavy)
+                    }
+                }
+            } header: {
+                Text("候选与按键")
+            } footer: {
+                Text("第三方键盘的按键音和触感反馈都需要打开「允许完全访问」才生效（设置 › 通用 › 键盘 › 键盘 › AI 拼音）。按键音还要看手机静音开关与系统「声音与触感」设置。")
+            }
+
+            Section {
+                Toggle("显示快捷设置键", isOn: settings.binding(\.toolbarQuickSettings))
+                    .accessibilityIdentifier("toggle-toolbarQuickSettings")
+                Toggle("显示语音输入键", isOn: settings.binding(\.voiceInput))
+                    .accessibilityIdentifier("toggle-voiceInput")
+                Toggle("显示剪贴板键", isOn: settings.binding(\.toolbarClipboard))
+                    .accessibilityIdentifier("toggle-toolbarClipboard")
+                Toggle("显示常用语键", isOn: settings.binding(\.toolbarPhrase))
+                    .accessibilityIdentifier("toggle-toolbarPhrase")
+            } header: {
+                Text("工具栏按钮")
+            } footer: {
+                Text("关掉快捷设置键后键盘里就没有入口了，只能回到这里重新打开。")
             }
         }
+        .navigationTitle("外观与反馈")
+    }
+    private func size(_ title: String, _ key: WritableKeyPath<IMESettings, Int>,
+                      _ range: ClosedRange<Int> = IMESettings.novaInlineTotalRange) -> some View {
+        Stepper("\(title)：\(settings.settings[keyPath: key])", value: settings.binding(key), in: range)
+    }
+}
+
+private struct DictionarySettings: View {
+    @State private var phraseCount = 0
+    var body: some View {
+        Form {
+            Section {
+                NavigationLink {
+                    PhraseListView()
+                } label: {
+                    HStack {
+                        Text("常用语")
+                        Spacer()
+                        Text(phraseCount == 0 ? "未设置" : "\(phraseCount) 条")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("nav-phrases")
+            } header: {
+                Text("内容与词库")
+            } footer: {
+                Text("常用语在键盘面板里点选上屏。设了「隐私别名」的条目在键盘里只显示别名、不显示正文，旁边有人也读不出内容。")
+            }
+
+            NavigationLink("个人自造词与学习记忆") { PersonalWordsView() }
+        }
+        .navigationTitle("词库与常用语")
+        .onAppear { phraseCount = PhraseStore.load().count }
+    }
+}
+
+private struct BackupSettings: View {
+    @EnvironmentObject private var settings: SettingsStore
+    @State private var choosing = false
+    var body: some View {
+        Form {
+            FolderSyncSection(sync: settings.folderSync, choosing: $choosing)
+            ICloudSyncSection(sync: settings.iCloud)
+            NavigationLink("WebDAV 同步配置") { WebDAVSettings() }
+        }
+        .navigationTitle("同步与备份")
+        .sheet(isPresented: $choosing) {
+            FolderPickerView { url in
+                choosing = false
+                if let url { settings.folderSync.bind(url) }
+            }
+        }
+    }
+}
+
+struct FolderPickerView: UIViewControllerRepresentable {
+    let completion: (URL?) -> Void
+    func makeCoordinator() -> Coordinator { Coordinator(completion) }
+    func makeUIViewController(context: Context) -> UIDocumentPickerViewController {
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.allowsMultipleSelection = false
+        picker.delegate = context.coordinator
+        return picker
+    }
+    func updateUIViewController(_ controller: UIDocumentPickerViewController, context: Context) {}
+    final class Coordinator: NSObject, UIDocumentPickerDelegate {
+        let completion: (URL?) -> Void
+        init(_ completion: @escaping (URL?) -> Void) { self.completion = completion }
+        func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+            completion(urls.first)
+        }
+        func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { completion(nil) }
     }
 }

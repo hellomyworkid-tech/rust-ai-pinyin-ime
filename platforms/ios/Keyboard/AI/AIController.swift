@@ -182,6 +182,7 @@ final class AIController {
         let previous = settings
         settings = newSettings
         let novaTreeCapChanged = newSettings.novaTreeCap != previous.novaTreeCap
+            || newSettings.novaRestartID != previous.novaRestartID
         if newSettings.aiMode != previous.aiMode
             || newSettings.novaModelID != previous.novaModelID
             || novaTreeCapChanged {

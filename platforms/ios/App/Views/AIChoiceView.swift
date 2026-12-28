@@ -10,10 +10,14 @@ struct AIChoiceView: View {
 
     var body: some View {
         Form {
+            Section {
+                NavigationLink("语音输入") { VoiceSettingsView() }
+            }
             Section("本地选词引擎") {
-                ForEach(IMESettings.AIMode.allCases, id: \.self) { mode in
+                ForEach(IMESettings.AIMode.allCases.filter { $0 != .nova }, id: \.self) { mode in
                     modeRow(mode)
                 }
+                ForEach(NovaModel.all, id: \.id) { novaModelRow($0) }
             }
             switch settings.settings.aiMode {
             case .off:
@@ -24,25 +28,16 @@ struct AIChoiceView: View {
                 LocalModelSection()
             case .nova:
                 Section {
-                    ForEach(NovaModel.all, id: \.id) { model in
-                        novaModelRow(model)
+                    DisclosureGroup("Nova 高级设置") {
+                        Picker("树容量", selection: settings.binding(\.novaTreeCap)) {
+                            ForEach(IMESettings.NovaTreeCap.allCases, id: \.self) { cap in
+                                Text(cap.quickTitle).tag(cap)
+                            }
+                        }
+                        Text("树容量越大，长句耗用内存越多。推荐 1024。")
+                        Button("重启 Nova 模型") { settings.update { $0.novaRestartID = UUID() } }
+                        Text("键盘未打开时下次加载生效。")
                     }
-                } header: {
-                    Text("Nova 模型")
-                } footer: {
-                    Text("Lite 随键盘内置，66 MB。GPT-2 v1 是星语 v1 原始 12 层模型（完整 156 张量，tree_lm 前缀树直读），约 111 MB，内存占用和生成耗时都明显更高，仅用于真机对比测试；没打包 v1 或可用内存不足时自动回退 Lite，Lite 也用不了时才关闭模型。切换模型后重新呼出键盘生效。")
-                }
-                Section {
-                    Text("\(selectedNovaModel.title)：\(selectedNovaModel.note)。与「本地模型」互斥，同一时刻只运行一个。")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                    if !selectedNovaModel.isReady {
-                        Label("当前构建没有内置 \(selectedNovaModel.modelFileName)，请用 \(selectedNovaModel.id == NovaModel.gpt2V1.id ? "NOVA_GPT2_MODEL" : "NOVA_LITE_MODEL") 指定模型后重新构建键盘。", systemImage: "exclamationmark.triangle")
-                            .font(.footnote)
-                            .foregroundStyle(.orange)
-                    }
-                } header: {
-                    Text("星语 Nova")
                 }
             }
             Section {
@@ -50,33 +45,21 @@ struct AIChoiceView: View {
             } header: {
                 Text("OpenAI 兼容 API")
             } footer: {
-                Text("开启后，输入至少 4 个音节且停顿时，会向服务商发送拼音和前 10 个候选，不发送上文。需允许完全访问，键盘下次出现时生效。")
+                Text("开启后，输入至少 4 个音节且停顿时，会向服务商发送拼音和前 10 个候选，不发送上文。需允许完全访问。")
             }
-            Section("App Group") {
-                if let id = AppGroup.activeGroupID {
-                    Text("✅ 已共享（\(id)）")
-                } else {
-                    Text("⚠️ 未检测到共享 App Group（键盘无法读取此设置，请在自签工具中为 App 与键盘分配同一 App Group）")
-                }
-            }
-            .font(.footnote)
             if settings.settings.cloudRerankEnabled {
                 CloudSection(draft: settings.settings).id(settings.cloudRevision)
             }
         }
-        .navigationTitle("AI 选词")
-    }
-
-    private var selectedNovaModel: NovaModel {
-        NovaModel.find(settings.settings.novaModelID) ?? NovaModel.lite
+        .navigationTitle("AI 与语音")
     }
 
     private func novaModelRow(_ model: NovaModel) -> some View {
         let selectedID = settings.settings.novaModelID ?? NovaModel.lite.id
-        let selected = selectedID == model.id
+        let selected = settings.settings.aiMode == .nova && selectedID == model.id
         let ready = model.isReady
         return Button {
-            settings.update { $0.novaModelID = model.id }
+            settings.update { $0.novaModelID = model.id; $0.aiMode = .nova }
         } label: {
             HStack(alignment: .top, spacing: 12) {
                 Image(systemName: selected ? "checkmark.circle.fill" : "circle")
@@ -364,6 +347,32 @@ private struct ModelRow: View {
 private struct CloudSection: View {
     @EnvironmentObject private var store: SettingsStore
     @State var draft: IMESettings
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var pending: Task<Void, Never>?
+    @State private var dirty = false
+
+    private func saveDraft() {
+        pending?.cancel()
+        guard dirty else { return }
+        dirty = false
+        store.update {
+            $0.cloudProvider = draft.cloudProvider
+            $0.cloudBaseURL = draft.cloudBaseURL
+            $0.cloudAPIKey = draft.cloudAPIKey
+            $0.cloudModel = draft.cloudModel
+            $0.cloudTimeoutMs = draft.cloudTimeoutMs
+        }
+    }
+
+    private func edited() {
+        dirty = true
+        result = ""
+        pending?.cancel()
+        pending = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            saveDraft()
+        }
+    }
     @State private var testing = false
     @State private var result = ""
     @AppStorage("customCloudBaseURL") private var customURL = ""
@@ -374,7 +383,7 @@ private struct CloudSection: View {
             if path == \.cloudBaseURL && value != draft.cloudBaseURL { draft.cloudAPIKey = "" }
             if path != \.cloudAPIKey { draft.cloudProvider = "custom" }
             draft[keyPath: path] = value
-            result = ""
+            edited()
         })
     }
 
@@ -390,7 +399,7 @@ private struct CloudSection: View {
             draft.cloudProvider = id
             draft.cloudBaseURL = url
             draft.cloudModel = model
-            result = ""
+            edited()
         } label: {
             HStack {
                 Text(title)
@@ -404,7 +413,7 @@ private struct CloudSection: View {
         Section("服务商") {
             preset("zhipu", "智谱免费", "https://open.bigmodel.cn/api/paas/v4", "glm-4-flash")
             preset("siliconflow", "硅基流动 SiliconFlow", "https://api.siliconflow.cn/v1", "Qwen/Qwen2.5-7B-Instruct")
-            preset("gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.5-flash-lite")
+            preset("gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash-lite")
             preset("custom", "自建中转", customURL, customModel)
         }
         .disabled(testing)
@@ -417,22 +426,9 @@ private struct CloudSection: View {
                     Text("\(String(ms)) ms").tag(ms)
                 }
             }
-            .onChange(of: draft.cloudTimeoutMs) { result = "" }
-            Button("保存") {
-                guard draft.cloudAPIKey.isEmpty || CloudChat(draft) != nil else {
-                    result = "请检查 HTTPS 地址、密钥和模型名称"
-                    return
-                }
-                store.update {
-                    $0.cloudProvider = draft.cloudProvider
-                    $0.cloudBaseURL = draft.cloudBaseURL
-                    $0.cloudAPIKey = draft.cloudAPIKey
-                    $0.cloudModel = draft.cloudModel
-                    $0.cloudTimeoutMs = draft.cloudTimeoutMs
-                }
-                result = store.saveError ?? "已保存"
-            }
+            .onChange(of: draft.cloudTimeoutMs) { edited() }
             Button(testing ? "测试中…" : "测试连接") {
+                saveDraft()
                 testing = true
                 result = ""
                 Task {
@@ -451,6 +447,8 @@ private struct CloudSection: View {
         }
         .textInputAutocapitalization(.never)
         .autocorrectionDisabled()
+        .onChange(of: scenePhase) { _, phase in if phase != .active { saveDraft() } }
+        .onDisappear { saveDraft() }
         .disabled(testing)
     }
 }

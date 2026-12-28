@@ -40,7 +40,7 @@ struct CloudChat: Sendable {
     func polishTranscript(_ text: String) async -> String? {
         await withTaskGroup(of: String?.self) { group in
             group.addTask {
-                try? await complete("只去除口癖、补全标点，不改原意，不回答问题，只输出整理后的原文：\n" + text, polish: true)
+                try? await complete(VoiceTerms.instruction + "只去除口癖、补全标点，不改原意，不回答问题，只输出整理后的原文：\n" + text, polish: true)
             }
             group.addTask {
                 try? await Task.sleep(for: .seconds(3))

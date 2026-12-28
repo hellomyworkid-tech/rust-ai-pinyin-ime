@@ -66,20 +66,8 @@ final class KeyboardViewController: UIInputViewController {
     }
 
     private var voiceStorage: VoiceInputController?
-    /// 内存读数开关（纯本机诊断，不进 IMESettings 的 App Group 共享配置）。
-    /// 默认沿用原行为：调试构建显示、正式构建不显示；用户可在快捷设置里覆盖。
-    private var showsMemoryUsage: Bool = {
-        let key = KeyboardViewController.showsMemoryUsageKey
-        if UserDefaults.standard.object(forKey: key) == nil {
-            #if DEBUG
-            return true
-            #else
-            return false
-            #endif
-        }
-        return UserDefaults.standard.bool(forKey: key)
-    }()
-    private static let showsMemoryUsageKey = "keyboard.showsMemoryUsage"
+    private var showsMemoryUsage: Bool { settings.showsMemoryUsage }
+    private var settingsWatcher: SettingsWatcher?
     /// 内存读数每秒都在变，单独挂一个定时器只刷空格右下角那个角标（不整盘重配键面）
     private var memoryTicker: Timer?
     /// 剪贴板历史存在键盘自己的容器里
@@ -117,7 +105,7 @@ final class KeyboardViewController: UIInputViewController {
             },
             vocabulary: { [weak self] in
                 guard let self else { return [] }
-                return self.input.ensureEngine().voiceVocabulary(limit: 100)
+                return self.voiceTerms
             },
             correct: { [weak self] (text: String) -> String in
                 guard let self else { return text }
@@ -163,6 +151,7 @@ final class KeyboardViewController: UIInputViewController {
         return created
     }
 
+    private var voiceTerms: [String] = []
     private var voiceMatcher = VoiceLexiconMatcher()
     private var markedVoiceDocument: UUID?
     private var markedVoiceText = ""
@@ -174,7 +163,11 @@ final class KeyboardViewController: UIInputViewController {
         if settings.voiceLexiconMatchEnabled {
             let phrases = PhraseStore.loadForKeyboard(overrideURL: EngineFactory.phrasesOverrideURL)
             voiceMatcher = VoiceLexiconMatcher(phrases: phrases)
-            _ = input.ensureEngine().reloadUserDictionaryIfChanged()
+            let engine = input.ensureEngine()
+            _ = engine.reloadUserDictionaryIfChanged()
+            voiceTerms = VoiceTerms.vocabulary(personal: engine.voiceVocabulary(limit: 100), phrases: phrases)
+        } else {
+            voiceTerms = []
         }
         voice.begin(hasFullAccess: effectiveHasFullAccess)
     }
@@ -395,6 +388,18 @@ final class KeyboardViewController: UIInputViewController {
         let start = KeyboardTrace.now
         super.viewDidLoad()
         feedback = KeyFeedback(view: rootView)
+        settingsWatcher = SettingsWatcher { [weak self] in
+            guard let self, self.isVisible, !self.appearSetupPending else { return }
+            let latest = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+            guard latest != self.settings else { return }
+            let old = self.settings
+            self.reloadSettings()
+            if old.aiMode != latest.aiMode || old.novaTreeCap != latest.novaTreeCap ||
+                old.novaModelID != latest.novaModelID || old.novaRestartID != latest.novaRestartID ||
+                old.localModelID != latest.localModelID { self.ensureEngineAndAI() }
+            self.syncMemoryTicker()
+            self.render()
+        }
         rootView.keyboard.delegate = self
         rootView.keyboard.globeButton.addTarget(
             self,
@@ -2767,12 +2772,8 @@ extension KeyboardViewController: QuickSettingsPanelDelegate, LetterSwipeConfigD
         case .toolbarVoice:
             settings.voiceInput.toggle()
         case .memoryReadout:
-            // 内存读数走本机 UserDefaults，不进 IMESettings
-            showsMemoryUsage.toggle()
-            UserDefaults.standard.set(showsMemoryUsage, forKey: Self.showsMemoryUsageKey)
+            settings.showsMemoryUsage.toggle()
             syncMemoryTicker()
-            render()
-            return
         }
         settings.saveFromKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
         markAutoSyncDirty()

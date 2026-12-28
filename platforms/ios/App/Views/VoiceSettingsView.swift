@@ -16,16 +16,13 @@ struct VoiceSettingsView: View {
     var body: some View {
         Form {
             Section {
-                Toggle("键盘显示语音键", isOn: settings.binding(\.voiceInput))
-                    .accessibilityIdentifier("toggle-voiceInput")
-
                 HStack {
                     Text("麦克风权限")
                     Spacer()
                     microphoneAccessory
                 }
             } header: {
-                Text("基础开关")
+                Text("录音权限")
             } footer: {
                 Text("点键盘顶部的麦克风即可直接说话，需要打开「允许完全访问」（设置 › 通用 › 键盘 › 键盘 › AI 拼音）。")
             }
@@ -35,7 +32,7 @@ struct VoiceSettingsView: View {
                 Text("Apple 和 SenseVoice 的中间结果会在输入框中实时更新，完成时定稿。云端和 Qwen3 仅在返回最终结果后上屏。")
                     .font(.footnote).foregroundStyle(.secondary)
                 Toggle("词库配对纠错", isOn: settings.binding(\.voiceLexiconMatchEnabled))
-                Text("在本机结合个人词典、常用语和系统词库匹配同音字词，再按设置润色。关闭后不使用个人词表或同音纠错。")
+                Text("Apple 识别可使用个人词条及非隐私常用语（最多 100 条）。本地纠错后，润色仅提示保留原文已出现的相关词。关闭后不使用个人词表或同音纠错。")
                     .font(.footnote).foregroundStyle(.secondary)
             } header: {
                 Text("上屏方式")

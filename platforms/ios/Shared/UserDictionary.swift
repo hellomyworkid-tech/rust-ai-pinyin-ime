@@ -82,3 +82,15 @@ struct UserDictionary: Codable, Equatable {
         catch CocoaError.fileReadNoSuchFile { return nil }
     }
 }
+
+extension UserDictionary {
+    mutating func forgetManual(_ key: String) {
+        guard let record = records[key], record.manual == true else { return }
+        records[key] = nil
+        let code = record.code_key
+        custom_words[code]?.removeAll { $0 == record.text }
+        if custom_words[code]?.isEmpty == true { custom_words[code] = nil }
+        context_choices = context_choices?.filter { !($0.key.hasSuffix("\t" + code) && $0.value.text == record.text) }
+        user_bigrams = user_bigrams.filter { !$0.key.components(separatedBy: "\t").contains(record.text) }
+    }
+}

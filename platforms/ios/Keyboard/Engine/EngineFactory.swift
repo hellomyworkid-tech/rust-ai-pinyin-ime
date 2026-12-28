@@ -62,9 +62,6 @@ enum EngineFactory {
     /// 键盘里增删改过的常用语：没开「允许完全访问」时写不进 App Group，退回这里存
     static var phrasesOverrideURL: URL? { appSupportDirectory?.appendingPathComponent("phrases_override.json") }
 
-    /// WebDAV 同步配置：没开「允许完全访问」写不进 App Group 时退回这里存
-    static var syncConfigURL: URL? { appSupportDirectory?.appendingPathComponent("sync_config.json") }
-
     /// WebDAV 同步基线（上次成功同步的设置与集合），只存在键盘自己的容器里
     static var syncStateURL: URL? { appSupportDirectory?.appendingPathComponent("sync_state.json") }
 

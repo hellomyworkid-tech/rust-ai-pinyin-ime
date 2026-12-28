@@ -476,6 +476,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             && Self.polishLengthRange.contains(VoicePolishGuard.contentCount(base))
         if cloud != nil || local {
             let selectedPolisher = self.polisher
+            let terms = matchLexicon ? VoiceTerms.relevant(vocabulary(), in: base) : []
             phase = .polishing
             if directInsert && transcript != base { onPreview?(base) }
             transcript = base
@@ -486,14 +487,16 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             let gen = polishGeneration
             polishTask?.cancel()
             polishTask = Task { @MainActor [weak self] in
-                let raw: String?
-                if let cloud { raw = await cloud.polishTranscript(base) }
-                else { raw = await selectedPolisher?.polish(base) }
+                let raw = await VoiceTerms.$protectedWords.withValue(terms) { () async -> String? in
+                    if let cloud { return await cloud.polishTranscript(base) }
+                    return await selectedPolisher?.polish(base)
+                }
                 guard let self, self.polishGeneration == gen, self.phase == .polishing else { return }
                 self.polishTask = nil
                 let notice = self.pendingPartialNotice
                 self.pendingPartialNotice = nil
-                let final = raw.flatMap { VoicePolishGuard.accept(original: base, polished: $0) } ?? base
+                let accepted = raw.flatMap { VoicePolishGuard.accept(original: base, polished: $0) }
+                let final = accepted.flatMap { value in terms.allSatisfy { value.contains($0) } ? value : nil } ?? base
                 self.phase = .idle
                 self.transcript = ""
                 if !final.isEmpty {

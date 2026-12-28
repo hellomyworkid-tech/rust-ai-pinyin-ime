@@ -15,6 +15,14 @@ struct HomeView: View {
                 Text("检测方式：读取系统「已添加键盘」的列表。iOS 只告诉 App 键盘有没有被添加，看不出你此刻用的是哪个键盘。")
             }
 
+            Section("App Group") {
+                if let id = AppGroup.activeGroupID {
+                    Text("✅ 已共享（\(id)）")
+                } else {
+                    Text("⚠️ 未检测到共享 App Group（键盘无法读取此设置，请在自签工具中为 App 与键盘分配同一 App Group）")
+                }
+            }
+            .font(.footnote)
             LexiconSection()
 
             Section("三步添加键盘") {

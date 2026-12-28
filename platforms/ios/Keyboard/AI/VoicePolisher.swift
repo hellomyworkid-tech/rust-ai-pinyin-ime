@@ -112,7 +112,7 @@ final class AppleVoicePolisher: VoicePolishing {
             return nil
         }
 
-        let prompt = "待整理文本：\(text)"
+        let prompt = VoiceTerms.instruction + "待整理文本：\(text)"
         let sessionBox = takeSession().map(SendableSessionBox.init)
         let timeoutNs = UInt64(Self.timeoutSeconds * 1_000_000_000)
 
@@ -280,14 +280,14 @@ final class LocalLLMVoicePolisher: VoicePolishing {
         var prompt = ""
         if model.loraURL != nil {
             prompt += "<|im_start|>system\n\(loraSystemPrompt)<|im_end|>\n"
-            prompt += "<|im_start|>user\n待整理文本：\(text)<|im_end|>\n"
+            prompt += "<|im_start|>user\n\(VoiceTerms.instruction)待整理文本：\(text)<|im_end|>\n"
         } else {
             prompt += "<|im_start|>system\n\(baseSystemPrompt)<|im_end|>\n"
             for pair in baseFewShot {
                 prompt += "<|im_start|>user\n\(pair.user)<|im_end|>\n"
                 prompt += "<|im_start|>assistant\n\(pair.assistant)<|im_end|>\n"
             }
-            prompt += "<|im_start|>user\n原文：\(text)<|im_end|>\n"
+            prompt += "<|im_start|>user\n\(VoiceTerms.instruction)原文：\(text)<|im_end|>\n"
         }
         prompt += "<|im_start|>assistant\n"
         if model.isQwen3 {

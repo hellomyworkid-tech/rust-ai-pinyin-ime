@@ -436,6 +436,8 @@ struct IMESettings: Codable, Equatable {
     var localModelID: String?
     /// 选用的星语 Nova 模型（NovaModel 里的 id）；nil 表示用默认 Lite
     var novaModelID: String?
+    var novaRestartID: UUID?
+    var showsMemoryUsage = false
     /// Nova tree_lm 前缀树节点上限挡位
     var novaTreeCap: NovaTreeCap = .cap1024
     var fuzzy = Fuzzy()
@@ -543,6 +545,8 @@ struct IMESettings: Codable, Equatable {
             c.value(.novaInlineQuadTotal) ?? d.novaInlineQuadTotal)
         localModelID = c.value(.localModelID)
         novaModelID = c.value(.novaModelID)
+        novaRestartID = c.value(.novaRestartID)
+        showsMemoryUsage = c.value(.showsMemoryUsage) ?? false
         novaTreeCap = c.value(.novaTreeCap) ?? d.novaTreeCap
         fuzzy = c.value(.fuzzy) ?? d.fuzzy
         keyPreview = c.value(.keyPreview) ?? d.keyPreview

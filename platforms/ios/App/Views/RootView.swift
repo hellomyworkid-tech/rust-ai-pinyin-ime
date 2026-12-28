@@ -2,7 +2,7 @@ import SwiftUI
 
 struct RootView: View {
     enum SectionTab: Hashable {
-        case home, ai, voice, input, about
+        case home, ai, input, about
     }
 
     @EnvironmentObject private var settings: SettingsStore
@@ -14,18 +14,21 @@ struct RootView: View {
     @Environment(\.scenePhase) private var scenePhase
     @State private var selectedTab: SectionTab = .home
 
+    @State private var voiceOpen = false
+    @State private var watcher: SettingsWatcher?
+
     var body: some View {
         TabView(selection: $selectedTab) {
             Tab("首页", systemImage: "keyboard", value: .home) {
                 NavigationStack { HomeView() }
             }
-            Tab("AI 选词", systemImage: "sparkles", value: .ai) {
-                NavigationStack { AIChoiceView() }
+            Tab("AI 与语音", systemImage: "sparkles", value: .ai) {
+                NavigationStack {
+                    AIChoiceView()
+                        .navigationDestination(isPresented: $voiceOpen) { VoiceSettingsView() }
+                }
             }
-            Tab("语音输入", systemImage: "mic", value: .voice) {
-                NavigationStack { VoiceSettingsView() }
-            }
-            Tab("输入设置", systemImage: "slider.horizontal.3", value: .input) {
+            Tab("设置", systemImage: "slider.horizontal.3", value: .input) {
                 NavigationStack { InputSettingsView() }
             }
             Tab("关于", systemImage: "info.circle", value: .about) {
@@ -33,6 +36,17 @@ struct RootView: View {
             }
         }
         .onAppear {
+            if watcher == nil {
+                watcher = SettingsWatcher { [weak settings] in
+                    guard let settings, settings.saveError == nil else { return }
+                    let previous = settings.settings
+                    settings.reload()
+                    if previous != settings.settings {
+                        settings.iCloud.localSaved()
+                        settings.folderSync.schedule()
+                    }
+                }
+            }
             settings.iCloud.start(settings)
             settings.folderSync.start(settings)
         }
@@ -40,9 +54,11 @@ struct RootView: View {
             guard url.scheme?.lowercased() == "aipinyin" else { return }
             switch url.host?.lowercased() {
             case "ai":
+                voiceOpen = false
                 selectedTab = .ai
             case "voice":
-                selectedTab = .voice
+                selectedTab = .ai
+                voiceOpen = true
             case "settings", "input":
                 selectedTab = .input
             case "about":
