@@ -1,0 +1,316 @@
+import AVFAudio
+import Foundation
+import os
+
+@_silgen_name("ime_sv_load")
+private func ime_sv_load(_ modelPath: UnsafePointer<CChar>, _ useITN: Int32) -> UnsafeMutableRawPointer?
+
+@_silgen_name("ime_sv_free")
+private func ime_sv_free(_ handle: UnsafeMutableRawPointer?)
+
+@_silgen_name("ime_sv_transcribe_pcm16")
+private func ime_sv_transcribe_pcm16(
+    _ handle: UnsafeMutableRawPointer?,
+    _ samples: UnsafePointer<Int16>,
+    _ nSamples: Int32,
+    _ lang: UnsafePointer<CChar>?,
+    _ nThreads: Int32
+) -> UnsafeMutablePointer<CChar>?
+
+@_silgen_name("ime_sv_free_string")
+private func ime_sv_free_string(_ text: UnsafeMutablePointer<CChar>?)
+
+/// 基于 `SenseVoice.cpp`（只读 mmap + CPU 后端）的端侧离线语音识别器。
+///
+/// 特点：
+/// - 权重文件通过只读 `mmap` 映射，不计入 iOS 键盘扩展的 `phys_footprint`；
+/// - 经由 `VoiceAudioChunker` 控制每次推理窗口 ≤ 5.5 秒（停顿处提前出字，连续长句在能量谷底切分），
+///   将单次前向峰值内存稳控在 ~75 MiB 以内；
+/// - `finish()` / `cancel()` 完成后立即调用 `ime_sv_free` 释放计算图缓冲，把内存交还给后续的本地 LLM 整理或选词。
+@MainActor
+final class SenseVoiceTranscriber {
+    nonisolated private static let targetSampleRate: Double = 16_000
+    nonisolated private static let inferenceThreads: Int32 = 4
+
+    /// 跨线程共享的原生句柄与取消标志：所有 `ime_sv_*` 调用都在同一条串行队列上执行，确保无数据竞争。
+    private final class NativeRuntime: @unchecked Sendable {
+        let queue = DispatchQueue(label: "com.zengji.aipinyin.sensevoice", qos: .userInitiated)
+        private let cancelLock = OSAllocatedUnfairLock(initialState: false)
+        private var handle: UnsafeMutableRawPointer?
+
+        var isCancelled: Bool {
+            cancelLock.withLock { $0 }
+        }
+
+        func markCancelled() {
+            cancelLock.withLock { $0 = true }
+        }
+
+        func load(modelPath: String) async throws {
+            try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+                queue.async {
+                    guard !self.isCancelled else {
+                        cont.resume(throwing: OnDeviceTranscriber.Failure.recognition("已取消加载"))
+                        return
+                    }
+                    let loaded = modelPath.withCString { ime_sv_load($0, 1) }
+                    guard let loaded else {
+                        cont.resume(throwing: OnDeviceTranscriber.Failure.recognition("本地语音模型加载失败，请尝试重新下载"))
+                        return
+                    }
+                    self.handle = loaded
+                    cont.resume(returning: ())
+                }
+            }
+        }
+
+        func decodeSegment(_ samples: [Int16], language: String = "auto") async -> String? {
+            await withCheckedContinuation { (cont: CheckedContinuation<String?, Never>) in
+                queue.async {
+                    guard !self.isCancelled, let handle = self.handle, !samples.isEmpty else {
+                        cont.resume(returning: nil)
+                        return
+                    }
+                    let result: String? = samples.withUnsafeBufferPointer { buf in
+                        guard let base = buf.baseAddress else { return nil }
+                        let raw = language.withCString { langPtr in
+                            ime_sv_transcribe_pcm16(handle, base, Int32(buf.count), langPtr, SenseVoiceTranscriber.inferenceThreads)
+                        }
+                        guard let raw else { return nil }
+                        defer { ime_sv_free_string(raw) }
+                        return String(cString: raw)
+                    }
+                    cont.resume(returning: result)
+                }
+            }
+        }
+
+        func release() async {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                queue.async {
+                    if let h = self.handle {
+                        self.handle = nil
+                        ime_sv_free(h)
+                    }
+                    cont.resume(returning: ())
+                }
+            }
+        }
+
+        deinit {
+            if let h = handle {
+                handle = nil
+                ime_sv_free(h)
+            }
+        }
+    }
+
+    struct FinishSummary: Equatable {
+        let transcript: String
+        let status: VoiceFinishStatus
+        let receivedChunks: Int
+        let receivedInputSamples: Int
+        let convertedSamples: Int
+        let dispatchedSegments: Int
+        let dispatchedSamples: Int
+        let nativeFailureCount: Int
+        let emptyReturnCount: Int
+        let filteredEmptyCount: Int
+        let meaningfulSegmentCount: Int
+        let chunkerDiagnostics: VoiceAudioChunker.Diagnostics
+    }
+
+    private let runtime: NativeRuntime
+    private let resampler: VoiceResampler
+    private let onTranscript: @MainActor (String) -> Void
+
+    private var chunker = VoiceAudioChunker()
+    private var committedSegments: [String] = []
+    private var decodeTailTask: Task<Void, Never>?
+    private var isFinished = false
+
+    private var receivedChunks = 0
+    private var receivedInputSamples = 0
+    private var convertedSamples = 0
+    private var dispatchedSegments = 0
+    private var dispatchedSamples = 0
+    private var nativeFailureCount = 0
+    private var emptyReturnCount = 0
+    private var filteredEmptyCount = 0
+    private var meaningfulSegmentCount = 0
+
+    private init(
+        runtime: NativeRuntime,
+        targetFormat: AVAudioFormat,
+        onTranscript: @escaping @MainActor (String) -> Void
+    ) {
+        self.runtime = runtime
+        self.resampler = VoiceResampler(targetFormat: targetFormat)
+        self.onTranscript = onTranscript
+    }
+
+    static func prepare(
+        modelPath: String,
+        onTranscript: @escaping @MainActor (String) -> Void
+    ) async throws -> SenseVoiceTranscriber {
+        guard !modelPath.isEmpty, FileManager.default.fileExists(atPath: modelPath) else {
+            throw OnDeviceTranscriber.Failure.modelNotInstalled
+        }
+        guard let targetFormat = AVAudioFormat(
+            commonFormat: .pcmFormatInt16,
+            sampleRate: targetSampleRate,
+            channels: 1,
+            interleaved: true
+        ) else {
+            throw OnDeviceTranscriber.Failure.recognition("无法初始化 16 kHz 音频格式")
+        }
+
+        let runtime = NativeRuntime()
+        try await runtime.load(modelPath: modelPath)
+        return SenseVoiceTranscriber(
+            runtime: runtime,
+            targetFormat: targetFormat,
+            onTranscript: onTranscript
+        )
+    }
+
+    func appendPCM16(_ data: Data, sampleRate: Double) {
+        guard !isFinished, sampleRate > 0 else { return }
+        let frameCount = data.count / MemoryLayout<Int16>.size
+        guard frameCount > 0 else { return }
+        receivedChunks += 1
+        receivedInputSamples += frameCount
+
+        let samples16k = resampler.resampleTo16kPCM16(data, sampleRate: sampleRate)
+        guard !samples16k.isEmpty else { return }
+        convertedSamples += samples16k.count
+        let segments = chunker.append(samples16k)
+        for seg in segments {
+            enqueueSegmentDecode(seg)
+        }
+    }
+
+    func flushForPause() {
+        guard !isFinished else { return }
+        let drained = resampler.flushConverter()
+        if !drained.isEmpty {
+            convertedSamples += drained.count
+            let ready = chunker.append(drained)
+            for seg in ready {
+                enqueueSegmentDecode(seg)
+            }
+        }
+        // 重建重采样滤波器状态，避免暂停前后的残余抽头互相污染
+        resampler.reset()
+        if let segment = chunker.flushForPause() {
+            enqueueSegmentDecode(segment)
+        }
+    }
+
+    func finish() async -> String {
+        await finishWithSummary().transcript
+    }
+
+    func finishWithSummary() async -> FinishSummary {
+        if !isFinished {
+            isFinished = true
+
+            // 冲刷重采样滤波器尾帧 + 剩余音频缓冲区
+            let drained = resampler.flushConverter()
+            if !drained.isEmpty {
+                convertedSamples += drained.count
+                let ready = chunker.append(drained)
+                for seg in ready {
+                    enqueueSegmentDecode(seg)
+                }
+            }
+            if let tail = chunker.finish() {
+                enqueueSegmentDecode(tail)
+            }
+
+            if let pending = decodeTailTask {
+                await pending.value
+                decodeTailTask = nil
+            }
+
+            // 立即释放 SenseVoice 计算图缓冲与 mmap，把内存空间还给后续本地 LLM 语音整理与选词
+            await runtime.release()
+        }
+
+        let joined = VoiceAudioChunker.joinSegments(committedSegments)
+        let status: VoiceFinishStatus
+        if !joined.isEmpty {
+            status = nativeFailureCount > 0 ? .partialRecognitionFailure : .ok
+        } else if receivedInputSamples == 0 {
+            status = .noAudioCaptured
+        } else if convertedSamples == 0 {
+            status = .audioProcessingFailed
+        } else if dispatchedSegments == 0 {
+            status = .noSpeechDetected
+        } else if nativeFailureCount > 0 && emptyReturnCount == 0 && filteredEmptyCount == 0 {
+            status = .nativeRecognitionFailed
+        } else {
+            status = .noValidText
+        }
+
+        return FinishSummary(
+            transcript: joined,
+            status: status,
+            receivedChunks: receivedChunks,
+            receivedInputSamples: receivedInputSamples,
+            convertedSamples: convertedSamples,
+            dispatchedSegments: dispatchedSegments,
+            dispatchedSamples: dispatchedSamples,
+            nativeFailureCount: nativeFailureCount,
+            emptyReturnCount: emptyReturnCount,
+            filteredEmptyCount: filteredEmptyCount,
+            meaningfulSegmentCount: meaningfulSegmentCount,
+            chunkerDiagnostics: chunker.diagnostics
+        )
+    }
+
+    func cancel() async {
+        guard !isFinished else { return }
+        isFinished = true
+        runtime.markCancelled()
+        chunker.reset()
+        decodeTailTask?.cancel()
+        if let pending = decodeTailTask {
+            await pending.value
+            decodeTailTask = nil
+        }
+        await runtime.release()
+    }
+
+    // MARK: - 串行分段调度
+
+    private func enqueueSegmentDecode(_ samples: [Int16]) {
+        dispatchedSegments += 1
+        dispatchedSamples += samples.count
+        let previous = decodeTailTask
+        let runtime = self.runtime
+        decodeTailTask = Task { @MainActor [weak self] in
+            await previous?.value
+            guard let self, !Task.isCancelled, !runtime.isCancelled else { return }
+            let decoded = await runtime.decodeSegment(samples, language: "auto")
+            guard !Task.isCancelled, !runtime.isCancelled else { return }
+            guard let text = decoded else {
+                self.nativeFailureCount += 1
+                return
+            }
+            if text.isEmpty {
+                self.emptyReturnCount += 1
+                return
+            }
+            if VoiceAudioChunker.isMeaningfulTranscript(text) {
+                self.meaningfulSegmentCount += 1
+                self.committedSegments.append(text)
+                let joined = VoiceAudioChunker.joinSegments(self.committedSegments)
+                self.onTranscript(joined)
+            } else {
+                self.filteredEmptyCount += 1
+            }
+        }
+    }
+
+}

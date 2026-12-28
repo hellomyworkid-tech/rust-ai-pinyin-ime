@@ -134,6 +134,60 @@ final class InputControllerTests: XCTestCase {
         XCTAssertEqual(output.inserted, ["“", "<ni>", "”"])
     }
 
+    func testSmartPunctuationForTimeDecimalAndHostPortInChineseMode() {
+        // 1. 12:00（空闲直接敲数字与冒号，首次读宿主上文后自动输出半角 :）
+        controller.typeSymbol("1")
+        controller.typeSymbol("2")
+        controller.typeSymbol(":")
+        controller.typeSymbol("0")
+        controller.typeSymbol("0")
+        XCTAssertEqual(output.hostText, "12:00")
+
+        // 2. 3.14
+        output.hostText = "价格"
+        controller.hostTextDidChange()
+        controller.typeSymbol("3")
+        controller.typeSymbol(".")
+        controller.typeSymbol("1")
+        controller.typeSymbol("4")
+        XCTAssertEqual(output.hostText, "价格3.14")
+
+        // 3. localhost:8080（组合态输入英文词后直接按冒号，提交后立即看到 localhost 并输出半角 :）
+        output.hostText = "访问"
+        controller.hostTextDidChange()
+        type("localhost")
+        controller.returnKey() // 提交原文 localhost
+        controller.typeSymbol(":")
+        for d in "8080" { controller.typeSymbol(String(d)) }
+        XCTAssertEqual(output.hostText, "访问localhost:8080")
+
+        // 4. 中文句中英文词后打句号再接纯小写域名后缀：后置将「。」自动升级为「.」
+        output.hostText = "打开GitHub"
+        controller.hostTextDidChange()
+        controller.typeSymbol(".")
+        XCTAssertEqual(output.hostText, "打开GitHub。")
+        type("com")
+        controller.returnKey()
+        XCTAssertEqual(output.hostText, "打开GitHub.com")
+
+        // 5. 中文句中英文词后打句号再接中文句子：保持中文句号「。」
+        output.hostText = "我买了iPhone"
+        controller.hostTextDidChange()
+        controller.typeSymbol(".")
+        XCTAssertEqual(output.hostText, "我买了iPhone。")
+        type("hao")
+        controller.space() // RecordingEngine 提交 "<hao>"（非纯小写英文后缀）
+        XCTAssertEqual(output.hostText, "我买了iPhone。<hao>")
+
+        // 6. 英文词后打中文句号「。」，随后用语音上屏纯小写英文（如 ok / com）：绝不把上一句的「。」回溯改成「.」
+        output.hostText = "打开GitHub"
+        controller.hostTextDidChange()
+        controller.typeSymbol(".")
+        XCTAssertEqual(output.hostText, "打开GitHub。")
+        controller.commitVoiceTranscript("ok")
+        XCTAssertEqual(output.hostText, "打开GitHub。ok")
+    }
+
     // MARK: - 上文
 
     func testContextIsReadOncePerCompositionAndTrackedLocally() {
@@ -184,6 +238,45 @@ final class InputControllerTests: XCTestCase {
         type("b")
         XCTAssertEqual(engine.contexts.last, "你好吗<a")
         XCTAssertEqual(output.contextReads, 1)
+    }
+
+    func testMoveCursorWhenIdleAdjustsHostPositionAndInvalidatesContext() {
+        output.hostText = "今天天气很好"
+        type("a")
+        controller.space()
+        XCTAssertEqual(output.contextReads, 1)
+        XCTAssertTrue(controller.context.isFresh)
+
+        controller.moveCursor(byCharacterOffset: -2)
+        controller.moveCursor(byCharacterOffset: 1)
+        XCTAssertEqual(output.operations.suffix(2), [.moveCursor(-2), .moveCursor(1)])
+        XCTAssertFalse(controller.context.isFresh, "移动光标后必须作废本地上文缓存")
+
+        output.hostText = "今天天"
+        type("b")
+        XCTAssertEqual(output.contextReads, 2, "光标移动后下次输入应重新读取宿主上文")
+        XCTAssertEqual(engine.contexts.last, "今天天")
+    }
+
+    func testMoveCursorWhileComposingMovesSyllableCursorInsteadOfHostText() {
+        type("nihao")
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: -2))
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: 1))
+        XCTAssertEqual(engine.handledKeys.suffix(3), [.cursorLeft, .cursorLeft, .cursorRight])
+        XCTAssertTrue(output.operations.isEmpty, "组合态移动光标不应移动宿主输入框光标")
+
+        // 撞到左/右边界后立即停止，不再向引擎重复发送冗余光标键且返回 false
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: -10))
+        XCTAssertEqual(controller.view.cursorBytePos, 0)
+        let callCountAtLeftWall = engine.handledKeys.count
+        XCTAssertFalse(controller.moveCursor(byCharacterOffset: -3))
+        XCTAssertEqual(engine.handledKeys.count, callCountAtLeftWall)
+
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: 10))
+        XCTAssertEqual(controller.view.cursorBytePos, 5)
+        let callCountAtRightWall = engine.handledKeys.count
+        XCTAssertFalse(controller.moveCursor(byCharacterOffset: 1))
+        XCTAssertFalse(controller.moveCursor(byCharacterOffset: 2))
     }
 
     // MARK: - 中英文与输入框
@@ -451,5 +544,197 @@ final class InputControllerTests: XCTestCase {
         let reader = PendingCompositionStore(fileURL: file)
         XCTAssertNil(reader.take(for: a, contextBefore: "上文甲"), "A 已经取走的记录不能被 B 写回")
         XCTAssertNil(reader.take(for: b, contextBefore: "上文乙"))
+    }
+
+    // MARK: - 九宫格（T9 拼音）与自动回退全键盘
+
+    func testNineKeyModeAutoFallsBackToQwertyInEnglishAndAsciiFields() {
+        var settings = IMESettings()
+        settings.keyboardLayout = .nineKey
+        controller.apply(settings)
+        controller.beginField(FieldTraits(keyboardType: .default))
+        XCTAssertTrue(controller.isT9ModeActive)
+
+        // 手动切英文：自动回退 26 键英文全键盘
+        controller.toggleLanguage()
+        XCTAssertFalse(controller.isChineseMode)
+        XCTAssertFalse(controller.isT9ModeActive)
+
+        // 切回中文：恢复九宫格
+        controller.toggleLanguage()
+        XCTAssertTrue(controller.isChineseMode)
+        XCTAssertTrue(controller.isT9ModeActive)
+
+        // 进入网址、邮箱、ASCII 输入框：自动切英文 26 键全键盘
+        for traits in [
+            FieldTraits(keyboardType: .URL),
+            FieldTraits(keyboardType: .emailAddress),
+            FieldTraits(keyboardType: .asciiCapable),
+        ] {
+            controller.beginField(traits)
+            XCTAssertFalse(controller.isChineseMode)
+            XCTAssertFalse(controller.isT9ModeActive)
+        }
+
+        // 回到普通中文输入框：自动恢复九宫格
+        controller.beginField(FieldTraits(keyboardType: .default))
+        XCTAssertTrue(controller.isChineseMode)
+        XCTAssertTrue(controller.isT9ModeActive)
+    }
+
+    func testNineKeyTypingSyllableLockClearAndIdlePredictions() {
+        var settings = IMESettings()
+        settings.keyboardLayout = .nineKey
+        controller.apply(settings)
+        controller.beginField(FieldTraits())
+
+        controller.typeT9Key("6")
+        controller.typeT9Key("4")
+        XCTAssertTrue(engine.t9Mode)
+        XCTAssertEqual(engine.handledKeys, [.character("6"), .character("4")])
+        XCTAssertTrue(controller.isComposing)
+
+        let opt = IMET9Syllable(syllable: "ni", start: 0, end: 2, isLocked: false)
+        controller.selectT9Syllable(opt)
+        XCTAssertEqual(engine.calls.last, .selectT9Syllable("ni", 0, 2))
+
+        controller.clearComposition()
+        XCTAssertFalse(controller.isComposing)
+        XCTAssertTrue(output.operations.isEmpty, "重输应清空组合不上屏")
+
+        // 空闲联想与连续点选上屏
+        output.hostText = "今天"
+        controller.hostTextDidChange()
+        controller.refreshIdlePredictions(limit: 4)
+        XCTAssertEqual(controller.idlePredictions, ["天气", "晚上", "我", "你"])
+
+        engine.predictedNextWords = ["不错", "真好", "很冷"]
+        controller.commitIdlePrediction("天气")
+        XCTAssertEqual(output.hostText, "今天天气")
+        XCTAssertEqual(engine.contexts.last, "今天天气")
+        XCTAssertEqual(controller.idlePredictions, ["不错", "真好", "很冷"])
+    }
+
+    func testSwitchingKeyboardLayoutResetsActiveComposition() {
+        type("nihao")
+        XCTAssertTrue(controller.isComposing)
+
+        var settings = IMESettings()
+        settings.keyboardLayout = .nineKey
+        controller.apply(settings)
+        XCTAssertFalse(controller.isComposing, "切换全键盘/九宫格时应先重置未完成组合")
+        XCTAssertTrue(controller.isT9ModeActive)
+    }
+
+    func testPendingCompositionStoreIsolatesLayoutsAndPreservesOtherLayoutSnapshot() {
+        let store = PendingCompositionStore()
+        let fieldA = UUID()
+        let t9Snap = #"{"input_buffer":"64426","t9_mode":true}"#
+        let qwertySnap = #"{"input_buffer":"nihao","t9_mode":false}"#
+
+        // 1) 九宫格下暂存 A 框 -> 切全键盘回到 A 框不取回也不误删 -> 切回九宫格仍可取回
+        store.save(t9Snap, for: fieldA, isT9: true, contextBefore: "上文")
+        XCTAssertFalse(store.hasExactEntry(for: fieldA, isT9: false))
+        XCTAssertNil(store.take(for: fieldA, isT9: false, contextBefore: "上文"))
+        // 在全键盘离开空闲 A 框时带 matchingIsT9: false 清理，不应删掉保留中的九宫格快照
+        store.remove(for: fieldA, matchingIsT9: false)
+        XCTAssertTrue(store.hasExactEntry(for: fieldA, isT9: true))
+        XCTAssertEqual(store.take(for: fieldA, isT9: true, contextBefore: "上文"), t9Snap)
+
+        // 2) 同框双布局共存（E 回归）：九宫格暂存后切全键盘再暂存另一草稿，绝不互相覆盖
+        store.save(t9Snap, for: fieldA, isT9: true, contextBefore: "上文")
+        store.save(qwertySnap, for: fieldA, isT9: false, contextBefore: "上文")
+        XCTAssertTrue(store.hasExactEntry(for: fieldA, isT9: true))
+        XCTAssertTrue(store.hasExactEntry(for: fieldA, isT9: false))
+        // 全键盘清理仅删全键盘槽位，九宫格草稿完整保留
+        store.remove(for: fieldA, matchingIsT9: false)
+        XCTAssertFalse(store.hasExactEntry(for: fieldA, isT9: false))
+        XCTAssertTrue(store.hasExactEntry(for: fieldA, isT9: true))
+        // 再存回全键盘草稿并依次取回，两条草稿互不干扰
+        store.save(qwertySnap, for: fieldA, isT9: false, contextBefore: "上文")
+        XCTAssertEqual(store.take(for: fieldA, isT9: false, contextBefore: "上文"), qwertySnap)
+        XCTAssertTrue(store.hasExactEntry(for: fieldA, isT9: true))
+        XCTAssertEqual(store.take(for: fieldA, isT9: true, contextBefore: "上文"), t9Snap)
+
+        // 3) 跨重启磁盘持久化与旧版裸 UUID 迁移兼容
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("pending-dual-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let fileURL = tmpDir.appendingPathComponent("pending.json")
+
+        let diskStore1 = PendingCompositionStore(fileURL: fileURL)
+        diskStore1.save(t9Snap, for: fieldA, isT9: true, contextBefore: "上文")
+        diskStore1.save(qwertySnap, for: fieldA, isT9: false, contextBefore: "上文")
+
+        let diskStore2 = PendingCompositionStore(fileURL: fileURL)
+        XCTAssertTrue(diskStore2.hasExactEntry(for: fieldA, isT9: true))
+        XCTAssertTrue(diskStore2.hasExactEntry(for: fieldA, isT9: false))
+        XCTAssertEqual(diskStore2.take(for: fieldA, isT9: true, contextBefore: "上文"), t9Snap)
+        XCTAssertEqual(diskStore2.take(for: fieldA, isT9: false, contextBefore: "上文"), qwertySnap)
+
+        // 4) 旧版无 isT9 标记的快照按内容自动推断
+        let legacyT9 = #"{"input_buffer":"64426"}"#
+        let legacyQwerty = #"{"input_buffer":"nihao"}"#
+        XCTAssertTrue(PendingCompositionStore.inferIsT9(from: legacyT9))
+        XCTAssertFalse(PendingCompositionStore.inferIsT9(from: legacyQwerty))
+    }
+
+    func testBeginFieldClearsStaleIdlePredictions() {
+        var settings = IMESettings()
+        settings.keyboardLayout = .nineKey
+        controller.apply(settings)
+        controller.beginField(FieldTraits())
+        controller.ensureEngine()
+        controller.refreshIdlePredictions(limit: 4)
+        XCTAssertFalse(controller.idlePredictions.isEmpty)
+
+        // 切换新输入框后立即清空旧输入框残留的联想列表
+        controller.beginField(FieldTraits())
+        XCTAssertTrue(controller.idlePredictions.isEmpty)
+    }
+
+    // MARK: - 删除键下滑撤销
+
+    /// 下滑撤销只回退最近一次删除手势；连续下滑可以逐批往回退。
+    func testUndoReversesDeleteGesturesBatchByBatch() {
+        output.hostText = "甲乙丙"
+        controller.hostTextDidChange()
+
+        // 第一次手势：删两个字，抬手封批
+        XCTAssertTrue(controller.slideDelete(-2))
+        XCTAssertEqual(output.hostText, "甲")
+        controller.sealDeleteBurst()
+
+        // 第二次手势：删一个字，抬手封批
+        XCTAssertTrue(controller.slideDelete(-1))
+        XCTAssertEqual(output.hostText, "")
+
+        XCTAssertTrue(controller.undoLastDeletion())
+        XCTAssertEqual(output.hostText, "甲", "第一次下滑只撤销第二批")
+        XCTAssertTrue(controller.undoLastDeletion())
+        XCTAssertEqual(output.hostText, "甲乙丙", "再下滑撤销第一批")
+        XCTAssertFalse(controller.undoLastDeletion(), "没有可撤销的记录时不应报成功")
+    }
+
+    /// 上滑清空（拼音组合 + 宿主文字）能被下滑整批恢复。
+    func testUndoRestoresClearAllCompositionAndHostText() {
+        output.hostText = "前文"
+        controller.hostTextDidChange()
+        type("ni")
+        XCTAssertTrue(controller.isComposing)
+
+        XCTAssertTrue(controller.clearAll())
+        XCTAssertFalse(controller.isComposing)
+        XCTAssertEqual(output.hostText, "", "上滑清空连输入框里的字一起清掉")
+
+        XCTAssertTrue(controller.undoLastDeletion())
+        XCTAssertEqual(output.hostText, "前文")
+        XCTAssertEqual(controller.view.preeditText, "ni", "拼音组合也要一起恢复")
+    }
+
+    /// 没有删过任何东西时下滑不该往宿主里插字。
+    func testUndoWithNothingDeletedIsNoop() {
+        XCTAssertFalse(controller.undoLastDeletion())
+        XCTAssertTrue(output.operations.isEmpty)
     }
 }

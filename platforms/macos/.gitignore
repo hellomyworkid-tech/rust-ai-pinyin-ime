@@ -1,0 +1,7 @@
+# XcodeGen 生成物与构建产物
+*.xcodeproj
+Generated/
+build/
+# 由 scripts/build-rust.sh 生成的大文件
+Frameworks/
+Resources/fallback_lexicon.bin

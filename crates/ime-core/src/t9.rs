@@ -655,6 +655,7 @@ const COMMON_FOLLOWERS: &[&str] = &[
     "给", "跟", "和", "对", "到", "从", "比", "们", "的", "了", "吗", "呢", "吧", "啊",
     "可以", "觉得", "知道", "喜欢", "怎么", "什么", "为什么", "时候", "地方", "东西", "问题",
     "事情", "意思", "时间", "朋友", "感觉", "工作", "生活", "大家", "自己", "这里", "那里",
+    "人", "想法", "意见", "建议", "办法", "机会", "小时", "消息", "电话", "手机", "电脑",
     "现在", "今天", "明天", "昨天", "刚才", "刚刚", "以前", "以后", "之后", "之前", "最近",
     "已经", "正在", "一直", "总是", "经常", "偶尔", "还是", "就是", "只是", "都是", "不是",
     "也是", "没有", "还没", "不要", "不用", "不会", "不想", "不能", "应该", "需要", "准备",
@@ -666,7 +667,7 @@ const COMMON_FOLLOWERS: &[&str] = &[
     "因为", "所以", "但是", "如果", "虽然", "不过", "而且", "或者", "然后", "接着",
 ];
 
-/// 主动联想展示过滤（仅过滤空闲面板未经用户拼写即主动推送的粗俗/侮辱/不雅短语，绝不影响用户主动输入拼音检索）
+/// 主动联想展示过滤（仅过滤空闲面板未经用户拼写即主动推送的粗俗/侮辱/令人不适短语，绝不影响用户主动输入拼音检索）
 fn is_blocked_proactive_prediction(prev: &str, word: &str) -> bool {
     const EXACT_BLOCKED: &[&str] = &[
         "丫", "丫的", "侬", "操", "艹", "草泥马", "妈的", "他妈", "他妈的", "她妈", "她妈的",
@@ -675,6 +676,10 @@ fn is_blocked_proactive_prediction(prev: &str, word: &str) -> bool {
         "逼", "装逼", "牛逼", "撕逼", "傻叉", "二逼", "贱人", "婊子", "妈逼", "鸡巴", "屌",
         "屁眼", "脑残", "弱智", "死妈", "杂种", "畜生", "狗屎", "放屁", "闭嘴", "死定",
         "蛋疼", "扯淡", "滚", "找死", "该死",
+        // 排泄/血腥/丧葬/自伤等不适合无提示主动弹出的词（仍可通过正常打拼音输入）
+        "屎", "尿", "屁", "粪", "拉屎", "撒尿", "人肉", "狗肉", "死讯", "尸体", "尸",
+        "上坟", "自杀", "棺材", "冥币", "火葬", "自残", "跳楼", "凶杀", "分尸", "奸杀",
+        "强奸", "嫖娼", "色情", "淫秽", "阳痿", "早泄",
     ];
     if EXACT_BLOCKED.contains(&word) {
         return true;
@@ -689,16 +694,56 @@ fn is_blocked_proactive_prediction(prev: &str, word: &str) -> bool {
     const SUBSTR_BLOCKED: &[&str] = &[
         "他妈", "她妈", "你妈", "妈逼", "傻逼", "装逼", "牛逼", "二逼", "操你", "草泥马",
         "卧槽", "狗日", "王八蛋", "鸡巴", "贱人", "婊子", "脑残", "死妈",
+        "人肉", "狗肉", "尸体", "自杀", "死讯", "上坟", "拉屎", "撒尿", "放屁",
+        "分尸", "奸杀", "强奸", "嫖娼",
     ];
     SUBSTR_BLOCKED.iter().any(|&p| word.contains(p))
+}
+
+fn is_transparent_bridge_char(c: char) -> bool {
+    matches!(c, '的' | '地' | '得' | '了' | '着' | '过' | '个')
+}
+
+fn is_cn_numeral_char(c: char) -> bool {
+    matches!(
+        c,
+        '一' | '两' | '二' | '三' | '四' | '五' | '六' | '七' | '八' | '九' | '十' | '百' | '千' | '几' | '每' | '多' | '半'
+    )
+}
+
+fn is_weak_single_head_char(c: char) -> bool {
+    matches!(
+        c,
+        '我' | '你' | '他' | '她' | '它' | '们' | '这' | '那' | '哪' | '的' | '地' | '得'
+            | '了' | '着' | '过' | '个' | '里' | '中' | '上' | '下' | '内' | '外' | '在' | '是'
+            | '有' | '不' | '很' | '太' | '最' | '更' | '都' | '也' | '就' | '还' | '又' | '把'
+            | '被' | '和' | '与' | '跟' | '对' | '向' | '从' | '到' | '为' | '大' | '小'
+    )
+}
+
+fn is_invalid_after_bridge(bridge: char, next: &str) -> bool {
+    match bridge {
+        '的' => matches!(
+            next,
+            "的" | "地" | "得" | "了" | "着" | "过" | "吗" | "呢" | "吧" | "啊" | "把" | "被"
+                | "在" | "和" | "与" | "或" | "而" | "但" | "却" | "就" | "也" | "都" | "还"
+                | "又" | "很" | "太" | "非常" | "比较" | "十分" | "极其" | "并" | "并且" | "以及"
+        ),
+        '地' | '得' => matches!(next, "的" | "地" | "得" | "了" | "吗" | "呢" | "吧"),
+        '了' | '着' | '过' => matches!(next, "了" | "着" | "过" | "的" | "地" | "得"),
+        '个' => matches!(next, "个" | "的" | "地" | "得" | "了" | "着" | "过"),
+        _ => false,
+    }
 }
 
 /// 结合光标前上文、词库 100 万条 Bigram 及个人习惯搭配，预测空闲态下一词联想列表。
 ///
 /// - 光标前为空或以标点/空白结尾时，返回高频起手词；
-/// - 光标前以中文词结尾时，综合 Bigram 搭配强度与后继词自身常用度（`ln(1 + follower_count)`），
-///   并对高扇出常见前词补充核验高频自然接续池（确保「你好/你可以/我觉得/的时候」等日常高频搭配稳居首屏），
-///   同时过滤粗俗/侮辱性主动推送词；再用高频起手词补足至 `limit` 条。
+/// - 光标前以透明虚词/量词桥接结尾（如 `...的`、`...了`、`...一个`、`...两个`）时，穿透虚词回溯前驱实词中心语
+///   （如「猛烈的 → 猛烈 → 攻势」「发动了 → 发动 → 攻击」「做了一个 → 做 → 实验」），并结合虚词自身的语法兼容分排序，
+///   彻底避免落入单字 `bg("的", *)` / `bg("了", *)` / `bg("个", *)` 的低质量固定清单；
+/// - 对 2 字及以上实词前驱适当压制高扇出单字虚词的常用度偏置，让固定搭配与 2~3 字实词稳定进入前 5；
+/// - 过滤粗俗/侮辱/令人不适的主动推送词；最后用高频起手词补足至 `limit` 条。
 pub fn predict_next_words(
     lexicon: &CompiledLexicon,
     user_dict: &UserDict,
@@ -713,28 +758,167 @@ pub fn predict_next_words(
 
     let last_char = context.chars().next_back();
     if last_char.is_some_and(is_cjk_char) {
-        // 提取末尾连续中文片段，最多取最后 4 字
+        // 提取末尾连续中文片段，最多取最后 10 字（支撑穿透虚词/代词回溯前驱实词主题）
         let cjk_tail: Vec<char> = context
             .chars()
             .rev()
             .take_while(|&c| is_cjk_char(c))
-            .take(4)
+            .take(10)
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
             .collect();
         let len = cjk_tail.len();
         let mut scored: HashMap<String, f32> = HashMap::new();
-        for w_len in (1..=len).rev() {
+
+        // 1) 若末尾落在透明虚词/量词桥接（的/地/得/了/着/过/数词+个）上，先穿透桥接检索前驱实词中心语
+        let tail_ch = cjk_tail[len - 1];
+        let mut penetrated_hits = 0usize;
+        let bridge_head_end: Option<(char, usize)> = if matches!(tail_ch, '的' | '地' | '得' | '了' | '着' | '过') {
+            (len >= 2).then_some((tail_ch, len - 1))
+        } else if tail_ch == '个' && len >= 2 && !matches!(cjk_tail[len - 2], '这' | '那' | '哪') {
+            let mut pos = len - 1;
+            let mut stripped_num = 0usize;
+            while pos > 0 && stripped_num < 3 && is_cn_numeral_char(cjk_tail[pos - 1]) {
+                pos -= 1;
+                stripped_num += 1;
+            }
+            if pos > 0 && matches!(cjk_tail[pos - 1], '了' | '着' | '过') {
+                pos -= 1;
+            }
+            (pos >= 1).then_some(('个', pos))
+        } else {
+            None
+        };
+
+        if let Some((bridge_ch, head_end)) = bridge_head_end {
+            let bridge_str = bridge_ch.to_string();
+            let head = &cjk_tail[..head_end];
+            // 构造待检索的前驱实词锚点列表：(anchor_text, weight_offset)
+            let mut anchors: Vec<(String, f32)> = Vec::new();
+            let max_w = head.len().min(4);
+            for w_len in (1..=max_w).rev() {
+                if w_len == 1 && is_weak_single_head_char(head[head.len() - 1]) {
+                    continue;
+                }
+                let s: String = head[head.len() - w_len..].iter().collect();
+                if lexicon.bigram_follower_count(&s) > 0 || !user_dict.bigram_followers(&s, 1).is_empty() {
+                    let bonus = (w_len.saturating_sub(1) as f32) * 1.6;
+                    anchors.push((s, bonus));
+                }
+            }
+            // 若紧邻桥接的前驱是代词/方位词（如「发到我的」「数学里的」「手中 的」「做了一个」）或直接中心语未命中，
+            // 向前再回溯 1~5 字寻找最近的 2 字实词主题/谓词，按距离温和衰减
+            let head_ends_weak = head.last().copied().is_some_and(is_weak_single_head_char);
+            if head_ends_weak || anchors.is_empty() {
+                let mut added_back = 0usize;
+                for dist in 1..=head.len().saturating_sub(1).min(5) {
+                    let end_i = head.len() - dist;
+                    if end_i >= 2 {
+                        let s2: String = head[end_i - 2..end_i].iter().collect();
+                        if lexicon.bigram_follower_count(&s2) > 0 && !anchors.iter().any(|(a, _)| a == &s2) {
+                            let decay = 0.55 * (dist as f32);
+                            anchors.push((s2, 1.2 - decay));
+                            added_back += 1;
+                            if added_back >= 2 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                // 对「我等了你两个」「飞机晚点了三个」这类 `数词+个` 且前驱未提供具体量词单位时，保留前驱实动词 1 字回退
+                if bridge_ch == '个' && anchors.is_empty() && head_end >= 1 {
+                    let last_h = head[head_end - 1];
+                    if !is_weak_single_head_char(last_h) {
+                        let s1 = last_h.to_string();
+                        if lexicon.bigram_follower_count(&s1) > 0 {
+                            anchors.push((s1, -0.4));
+                        }
+                    }
+                }
+            }
+
+            for (anchor, anchor_offset) in &anchors {
+                for (next, bonus) in user_dict.bigram_followers(anchor, 16) {
+                    if !next.is_empty()
+                        && next.chars().all(is_cjk_char)
+                        && next.chars().count() <= 4
+                        && !is_invalid_after_bridge(bridge_ch, next)
+                        && !is_blocked_proactive_prediction(anchor, next)
+                    {
+                        let score = bonus + anchor_offset + 3.6;
+                        scored
+                            .entry(next.to_string())
+                            .and_modify(|s| {
+                                if score > *s {
+                                    *s = score;
+                                }
+                            })
+                            .or_insert(score);
+                        penetrated_hits += 1;
+                    }
+                }
+                let fanout = lexicon.bigram_follower_count(anchor);
+                if fanout == 0 {
+                    continue;
+                }
+                let fetch = if fanout <= 256 {
+                    fanout
+                } else {
+                    limit.saturating_mul(6).clamp(96, 160)
+                };
+                for (next, bonus) in lexicon.bigram_followers(anchor, fetch) {
+                    if next.is_empty()
+                        || !next.chars().all(is_cjk_char)
+                        || next.chars().count() > 4
+                        || is_invalid_after_bridge(bridge_ch, next)
+                        || is_blocked_proactive_prediction(anchor, next)
+                    {
+                        continue;
+                    }
+                    let followers = lexicon.bigram_follower_count(next);
+                    let commonness = if followers == 0 {
+                        -1.6
+                    } else {
+                        ((followers as f32 + 1.0).ln() * 0.58).min(4.6)
+                    };
+                    let bridge_compat = (lexicon.bigram_bonus(&bridge_str, next) * 0.38).min(2.4);
+                    let single_pen = if next.chars().count() == 1 { 1.9 } else { 0.0 };
+                    let score = bonus + anchor_offset + commonness + bridge_compat - single_pen;
+                    scored
+                        .entry(next.to_string())
+                        .and_modify(|s| {
+                            if score > *s {
+                                *s = score;
+                            }
+                        })
+                        .or_insert(score);
+                    penetrated_hits += 1;
+                }
+            }
+        }
+
+        // 2) 直接后缀 Bigram（w_len = 4..=1；对透明单字虚词的原始回退在已穿透命中时大幅衰减，防「显卡/好几/日夜」霸榜）
+        let direct_max = len.min(4);
+        for w_len in (1..=direct_max).rev() {
             let suffix: String = cjk_tail[len - w_len..].iter().collect();
+            let is_bare_bridge = w_len == 1 && is_transparent_bridge_char(cjk_tail[len - 1]);
+            let bridge_attenuation = if is_bare_bridge && penetrated_hits >= 3 {
+                -5.2
+            } else if is_bare_bridge && penetrated_hits > 0 {
+                -2.6
+            } else {
+                0.0
+            };
             let len_bonus = (w_len.saturating_sub(1) as f32) * 1.8;
+
             for (next, bonus) in user_dict.bigram_followers(&suffix, 24) {
                 if !next.is_empty()
                     && next.chars().all(is_cjk_char)
                     && next.chars().count() <= 4
                     && !is_blocked_proactive_prediction(&suffix, next)
                 {
-                    let score = bonus + len_bonus + 4.0;
+                    let score = bonus + len_bonus + 4.0 + bridge_attenuation;
                     scored
                         .entry(next.to_string())
                         .and_modify(|s| {
@@ -751,7 +935,8 @@ pub fn predict_next_words(
                 continue;
             }
 
-            let mut consider_lex_follower = |next: &str, bonus: f32| {
+            let single_lex_pen = if w_len >= 2 { 1.4 } else { 0.0 };
+            let mut consider_lex_follower = |next: &str, bonus: f32, common_lift: f32| {
                 if next.is_empty()
                     || !next.chars().all(is_cjk_char)
                     || next.chars().count() > 4
@@ -761,13 +946,19 @@ pub fn predict_next_words(
                 }
                 let followers = lexicon.bigram_follower_count(next);
                 // 结合 PMI 搭配强度与后继词自身常用活跃度（逼近 log P(next | prev)）：
-                // 孤立生僻/古语词（自身极少作前驱）降权，日常高频自然接续词稳居前排
+                // 孤立生僻/古语词（自身极少作前驱）降权；2 字及以上前驱适当削弱高扇出单字虚词偏置，
+                // 让固定搭配与 2~3 字内容词稳定进入前 5。
                 let commonness = if followers == 0 {
                     -1.6
                 } else {
                     ((followers as f32 + 1.0).ln() * 0.62).min(5.0)
                 };
-                let score = bonus + len_bonus + commonness;
+                let char_pen = if next.chars().count() == 1 {
+                    single_lex_pen
+                } else {
+                    0.0
+                };
+                let score = bonus + len_bonus + commonness + common_lift + bridge_attenuation - char_pen;
                 scored
                     .entry(next.to_string())
                     .and_modify(|s| {
@@ -784,18 +975,25 @@ pub fn predict_next_words(
                 limit.saturating_mul(6).clamp(96, 160)
             };
             for (next, bonus) in lexicon.bigram_followers(&suffix, fetch) {
-                consider_lex_follower(next, bonus);
+                consider_lex_follower(next, bonus, 0.0);
             }
             // 对高扇出前词（如「的/是/我/你/在/我们」），额外对日常高频接续词做 O(1) Bigram 查分（约 0.1ms），
-            // 确保中等 PMI 但极高频的日常接续（如「的时候/的人/可以/觉得/不是」）不被低频高 PMI 词淹没
+            // 确保中等 PMI 但极高频的日常接续（如「的时候/的人/可以/觉得/不是」）不被低频高 PMI 词（如「的→显卡」）淹没
             if fanout > fetch {
+                let common_lift = if is_bare_bridge { 4.2 } else { 0.0 };
+                let bridge_ch_opt = is_bare_bridge.then_some(cjk_tail[len - 1]);
                 for &cand in COMMON_FOLLOWERS {
                     if cand == suffix {
                         continue;
                     }
+                    if let Some(bch) = bridge_ch_opt {
+                        if is_invalid_after_bridge(bch, cand) {
+                            continue;
+                        }
+                    }
                     let bonus = lexicon.bigram_bonus(&suffix, cand);
                     if bonus > 0.0 {
-                        consider_lex_follower(cand, bonus);
+                        consider_lex_follower(cand, bonus, common_lift);
                     }
                 }
             }
@@ -1483,6 +1681,110 @@ mod tests {
                 "{name}: expected >=250 3-key abbrev cases, got {checked_three_abbrev}"
             );
         }
+    }
+
+    #[test]
+    fn test_phase1_phase2_t9_beam_and_phase4_next_word_overhaul() {
+        let lex = load_test_lexicon();
+        if lex.bigram_count() == 0 {
+            return;
+        }
+        let eng = ImeCoreEngine::new(lex);
+        let empty_pins = HashMap::new();
+        let empty_locks = HashMap::new();
+
+        // 1) T9 束坍缩与异构切分保底回归：关键改期/口语句进入 Top-8 打分池
+        for (digits, target) in [
+            ("924624424946649853", "外卖改中午了"),
+            ("4264226424946854853", "航班改周六了"),
+            ("6426744424942946853", "面试改下周了"),
+            ("58243492545426", "快递咋寄件"),
+        ] {
+            let dec = eng.decode_t9_with_pins(digits, AppScene::General, "", &empty_pins, &empty_locks);
+            let full_top8: Vec<&str> = dec
+                .candidates
+                .iter()
+                .filter(|c| c.consumed_len == digits.len() && !c.tag.starts_with("[纠错"))
+                .take(8)
+                .map(|c| c.text.as_str())
+                .collect();
+            assert!(
+                full_top8.contains(&target),
+                "T9 {digits} expected {target} in top-8 scoring pool, got {full_top8:?}"
+            );
+        }
+
+        // 2) 全拼容器语境 + `里吧` 召回（支持 `备忘录`/`备注`/`草稿箱` 等非硬编码容器词）
+        for (ctx, pinyin, target) in [
+            ("放到备忘录", "liba", "里吧"),
+            ("写在备注", "liba", "里吧"),
+            ("在草稿箱", "liba", "里吧"),
+        ] {
+            let dec = eng.decode(pinyin, AppScene::General, ctx);
+            let top8: Vec<&str> = dec
+                .candidates
+                .iter()
+                .filter(|c| c.consumed_len == pinyin.len())
+                .take(8)
+                .map(|c| c.text.as_str())
+                .collect();
+            assert!(
+                top8.contains(&target),
+                "ctx={ctx} pinyin={pinyin} expected {target} in top-8, got {top8:?}"
+            );
+        }
+
+        // 3) 下一词联想 `...的` / `...了` / `...个` 穿透虚词回溯中心语，彻底告别全盘「显卡/好几/屁」
+        let de_contexts = [
+            "这篇论文的",
+            "公民享有选举的",
+            "对方发起了猛烈的",
+            "老师傅有一手精湛的",
+            "这件事对我有重大的",
+            "我的",
+            "你的",
+        ];
+        let mut unique_top1 = HashSet::new();
+        for ctx in de_contexts {
+            let preds = eng.predict_next_words(ctx, 24);
+            assert_eq!(preds.len(), 24);
+            assert_ne!(
+                preds[0], "显卡",
+                "ctx={ctx} 不应再退化为首项「显卡」: {:?}",
+                &preds[..5]
+            );
+            unique_top1.insert(preds[0].clone());
+        }
+        assert!(
+            unique_top1.len() >= 4,
+            "不同「...的」语境应产生分化预测，而非同一清单: {unique_top1:?}"
+        );
+        let menglie = eng.predict_next_words("对方发起了猛烈的", 5);
+        assert!(
+            menglie.iter().any(|w| w == "攻势" || w == "攻击" || w == "抨击"),
+            "猛烈的 -> {menglie:?}"
+        );
+        let fadong = eng.predict_next_words("敌人发动了", 5);
+        assert!(
+            fadong.iter().any(|w| w == "攻击" || w == "进攻" || w == "战争" || w == "袭击"),
+            "敌人发动了 -> {fadong:?}"
+        );
+
+        // 4) 主动联想不雅/丧葬/排泄过滤（仅影响空闲推送，不影响主动拼写）
+        for ctx in ["的", "了", "个", "做了一个", "两个", "我的", "吃"] {
+            let preds = eng.predict_next_words(ctx, 24);
+            for bad in ["屎", "尿", "屁", "人肉", "狗肉", "死讯", "尸体", "上坟", "自杀"] {
+                assert!(
+                    !preds.iter().any(|w| w == bad),
+                    "主动联想 ctx={ctx} 不应出现「{bad}」: {preds:?}"
+                );
+            }
+        }
+        let typed_sixun = eng.decode("sixun", AppScene::General, "");
+        assert!(
+            typed_sixun.candidates.iter().any(|c| c.text == "死讯"),
+            "正常拼音输入 sixun 不应受主动联想过滤影响"
+        );
     }
 }
 

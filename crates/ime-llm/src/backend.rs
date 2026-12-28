@@ -4,8 +4,36 @@
 //! 测试用实现是 [`crate::fake::FakeBackend`]。KV 操作的语义与 llama.cpp 的 `llama_memory_*` 一致。
 
 use crate::LlmError;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
+
+/// 单序列贪心文本生成选项（供语音整理等端侧生成任务使用）
+#[derive(Debug, Clone, PartialEq)]
+pub struct GenerateOptions {
+    /// 本次生成的上下文上限（token）；0 表示使用默认 768
+    pub context_size: u32,
+    /// 最多生成的 token 数
+    pub max_tokens: u32,
+    /// 可选停止串（如 `<|im_end|>`）；为 `None` 时仅在 EOG token 处停止
+    pub stop: Option<String>,
+    /// 可选 LoRA GGUF 适配器路径（仅在本次生成期间临时挂载，不影响候选打分）
+    pub lora_path: Option<PathBuf>,
+    /// LoRA 缩放系数（<= 0 时默认 1.0）
+    pub lora_scale: f32,
+}
+
+impl Default for GenerateOptions {
+    fn default() -> Self {
+        Self {
+            context_size: 768,
+            max_tokens: 160,
+            stop: Some("<|im_end|>".to_string()),
+            lora_path: None,
+            lora_scale: 1.0,
+        }
+    }
+}
 
 /// 一批解码输入中的一个 token
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,9 +154,33 @@ pub trait LmBackend: Send {
     /// 决定是否中止，不能用 [`CancelFlag::is_cancelled`]：不可中止区段里的一批即使已被取消也要算完。
     /// 默认忽略（引擎仍会在两次 `decode` 之间检查）。
     fn install_cancel(&mut self, _flag: Arc<CancelFlag>) {}
+
+    /// 释放推理上下文（KV 缓存与计算缓冲），保留模型本体。之后 KV 缓存视为空，
+    /// 下一次 `decode` 由后端自动按原参数重建上下文。默认什么也不做（假后端与不支持的后端）。
+    fn release_context(&mut self) {}
+
+    /// 提前重建被 [`Self::release_context`] 释放的上下文；上下文已存在时直接返回 `Ok`
+    fn restore_context(&mut self) -> Result<(), LlmError> {
+        Ok(())
+    }
+
+    /// 用同一个已加载模型执行单序列贪心文本生成（可选挂载 LoRA）。
+    /// 调用后会释放临时生成上下文并使打分 KV 缓存失效。
+    fn generate(&mut self, _prompt: &str, _options: &GenerateOptions) -> Result<String, LlmError> {
+        Err(LlmError::Unsupported)
+    }
 }
 
 impl<B: LmBackend + ?Sized> LmBackend for Box<B> {
+    fn release_context(&mut self) {
+        (**self).release_context()
+    }
+    fn restore_context(&mut self) -> Result<(), LlmError> {
+        (**self).restore_context()
+    }
+    fn generate(&mut self, prompt: &str, options: &GenerateOptions) -> Result<String, LlmError> {
+        (**self).generate(prompt, options)
+    }
     fn limits(&self) -> BackendLimits {
         (**self).limits()
     }

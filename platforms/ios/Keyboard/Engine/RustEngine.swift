@@ -37,10 +37,13 @@ final class RustEngine: IMEEngine {
         }
     }
 
+    let dictionaryURL: URL?
+
     /// - Parameters:
     ///   - lexiconURL: AIMELX03 词库文件。只读 mmap，不占键盘的内存配额
     ///   - userDictionaryURL: 个人词频文件，必须在键盘自己能写的目录里；nil 表示只留在内存
     init(lexiconURL: URL, userDictionaryURL: URL?) throws {
+        dictionaryURL = userDictionaryURL
         // 头文件和静态库都来自 scripts/build-rust.sh 打的同一个 xcframework；对不上说明打包出了错
         guard ime_ffi_abi_version() == IME_FFI_ABI_VERSION else {
             throw Failure.creationFailed("C 接口版本不符：库是 \(ime_ffi_abi_version())，头文件是 \(IME_FFI_ABI_VERSION)")
@@ -122,6 +125,28 @@ final class RustEngine: IMEEngine {
         return result(ime_engine_select_candidate(handle, UInt32(clamping: globalIndex)))
     }
 
+    func pickNovaChoice(visibleIndex: Int, start: Int, end: Int, from: Int, text: String) -> IMEResult {
+        guard visibleIndex >= 0, start >= 0, end > start else { return .update(currentView()) }
+        return text.withCString { pointer in
+            result(ime_engine_pick_nova_choice(
+                handle,
+                UInt32(clamping: visibleIndex),
+                UInt32(clamping: start),
+                UInt32(clamping: end),
+                UInt32(clamping: max(start, from)),
+                pointer))
+        }
+    }
+
+    func novaBlockAltPool(start: Int, end: Int) -> [IMECandidateAlternative] {
+        guard start >= 0, end > start,
+              let data = take(ime_engine_nova_block_alt_pool(
+                  handle, UInt32(clamping: start), UInt32(clamping: end))) else {
+            return []
+        }
+        return (try? JSONDecoder().decode([IMECandidateAlternative].self, from: data)) ?? []
+    }
+
     func candidates(from offset: Int, count: Int) -> [IMECandidate] {
         guard offset >= 0, count > 0,
               let data = take(ime_engine_candidates(handle, UInt32(clamping: offset), UInt32(clamping: count))) else {
@@ -138,6 +163,106 @@ final class RustEngine: IMEEngine {
     func tapSyllable(at index: Int) -> IMEResult {
         guard index >= 0 else { return .update(currentView()) }
         return result(ime_engine_tap_syllable(handle, UInt32(clamping: index)))
+    }
+
+    func selectT9Syllable(_ syllable: String, start: Int, end: Int) -> IMEResult {
+        guard !syllable.isEmpty, start >= 0, end > start else { return .update(currentView()) }
+        return syllable.withCString {
+            result(ime_engine_select_t9_syllable(handle, $0, UInt32(clamping: start), UInt32(clamping: end)))
+        }
+    }
+
+    func canForgetCandidate(atVisibleIndex index: Int) -> Bool {
+        guard index >= 0,
+              let data = take(ime_engine_can_forget_candidate(handle, UInt32(clamping: index))) else {
+            return false
+        }
+        return (try? IMEEngineJSON.decodeWordOp(data).ok) ?? false
+    }
+
+    func forgetCandidate(atVisibleIndex index: Int) -> (deleted: Bool, view: IMEView) {
+        guard index >= 0,
+              let data = take(ime_engine_forget_candidate(handle, UInt32(clamping: index))) else {
+            return (false, currentView())
+        }
+        do {
+            let decoded = try IMEEngineJSON.decodeForgetResult(data)
+            return (decoded.deleted, decoded.view)
+        } catch {
+            assertionFailure("引擎返回的删词结果无法解码：\(error)")
+            return (false, currentView())
+        }
+    }
+
+    func canForgetNovaBlock(start: Int, end: Int, text: String) -> Bool {
+        guard start >= 0, end > start else { return false }
+        return text.withCString { t in
+            guard let data = take(ime_engine_can_forget_nova_block(
+                handle, UInt32(clamping: start), UInt32(clamping: end), t)) else {
+                return false
+            }
+            return (try? IMEEngineJSON.decodeWordOp(data).ok) ?? false
+        }
+    }
+
+    func forgetNovaBlock(start: Int, end: Int, text: String) -> (deleted: Bool, view: IMEView) {
+        guard start >= 0, end > start else { return (false, currentView()) }
+        return text.withCString { t in
+            guard let data = take(ime_engine_forget_nova_block(
+                handle, UInt32(clamping: start), UInt32(clamping: end), t)) else {
+                return (false, currentView())
+            }
+            do {
+                let decoded = try IMEEngineJSON.decodeForgetResult(data)
+                return (decoded.deleted, decoded.view)
+            } catch {
+                assertionFailure("引擎返回的星语词块删词结果无法解码：\(error)")
+                return (false, currentView())
+            }
+        }
+    }
+
+    func clearUserMemory() -> IMEView {
+        view(ime_engine_clear_user_dict(handle))
+    }
+
+    @discardableResult
+    func addUserWord(code: String, text: String) -> Bool {
+        code.withCString { c in
+            text.withCString { t in
+                guard let data = take(ime_engine_add_user_word(handle, c, t)) else { return false }
+                return (try? IMEEngineJSON.decodeWordOp(data).ok) ?? false
+            }
+        }
+    }
+
+    @discardableResult
+    func removeUserWord(code: String, text: String) -> Bool {
+        code.withCString { c in
+            text.withCString { t in
+                guard let data = take(ime_engine_remove_user_word(handle, c, t)) else { return false }
+                return (try? IMEEngineJSON.decodeWordOp(data).removed) ?? false
+            }
+        }
+    }
+
+    func listUserWords() -> [IMEUserWord] {
+        guard let data = take(ime_engine_list_user_words(handle)) else { return [] }
+        do {
+            return try IMEEngineJSON.decodeUserWordList(data)
+        } catch {
+            assertionFailure("引擎返回的用户词列表无法解码：\(error)")
+            return []
+        }
+    }
+
+    func predictNextWords(limit: Int) -> [String] {
+        guard limit > 0,
+              let data = take(ime_engine_predict_next(handle, UInt32(clamping: limit))),
+              let words = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return words
     }
 
     func commitFullSentence() -> IMEResult {
@@ -179,10 +304,12 @@ final class RustEngine: IMEEngine {
 
     func apply(_ settings: IMESettings) {
         let f = settings.fuzzy
+        let t9Mode = settings.keyboardLayout == .nineKey
+        let shuangpin = settings.shuangpin.rawValue
         let json = """
         {"fuzzy":{"z_zh":\(f.zZh),"c_ch":\(f.cCh),"s_sh":\(f.sSh),"n_l":\(f.nL),"f_h":\(f.fH),\
         "in_ing":\(f.inIng),"en_eng":\(f.enEng),"an_ang":\(f.anAng),"typo_correction":\(f.typoCorrection)},\
-        "emoji":\(settings.emojiCandidates)}
+        "emoji":\(settings.emojiCandidates),"t9_mode":\(t9Mode),"shuangpin":"\(shuangpin)"}
         """
         let status = ime_engine_configure(handle, json)
         assert(status == 0, "引擎不接受设置：\(json)")
@@ -192,6 +319,24 @@ final class RustEngine: IMEEngine {
     func reloadUserDictionaryIfChanged() -> Bool {
         // 1 = 重新读入，0 = 没变或没启用持久化，-1 = 读取失败（引擎保留内存里的词库）
         ime_engine_reload_user_dict(handle) == 1
+    }
+
+    func voiceVocabulary(limit: Int) -> [String] {
+        guard limit > 0,
+              let data = take(ime_engine_voice_vocabulary(handle, UInt32(clamping: limit))),
+              let words = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        return words
+    }
+
+    func correctVoiceTranscript(_ text: String) -> String {
+        guard !text.isEmpty else { return text }
+        let data = text.withCString { take(ime_engine_correct_voice_text(handle, $0)) }
+        guard let data, let corrected = String(data: data, encoding: .utf8) else {
+            return text
+        }
+        return corrected
     }
 
     /// 这个构建是否带本地模型支持（Rust 库编译时是否启用了 llama）
@@ -215,6 +360,37 @@ final class RustEngine: IMEEngine {
 
     var isLocalModelLoaded: Bool { ime_engine_llm_loaded(handle) }
 
+    // MARK: - 星语式进程内 Nova 整句生成
+
+    /// 加载 Nova 整句模型（逐字 beam + 全词表精确 logprob + 读音先验）。
+    /// 与 `loadLocalModel` 互斥：加载 Nova 会先卸掉整句重排模型，反之亦然（iOS 内存限制）。
+    /// 在调用线程上完成，调用方放到后台队列。`beamWidth` 传 0 用默认 20，`treeCap` 传 0 用默认挡位。
+    func loadNovaModel(model modelURL: URL, charmap charmapURL: URL, beamWidth: Int32 = 0,
+                       treeCap: Int32 = 0) throws {
+        var errorMessage: UnsafeMutablePointer<CChar>?
+        let status = modelURL.path.withCString { modelPath in
+            charmapURL.path.withCString { charmapPath in
+                ime_engine_load_nova(handle, modelPath, charmapPath, beamWidth, treeCap,
+                                     &errorMessage)
+            }
+        }
+        guard status == 0 else {
+            let message = errorMessage.map { String(cString: $0) } ?? "未知错误"
+            ime_string_free(errorMessage)
+            throw Failure.localModelFailed(message)
+        }
+    }
+
+    func unloadNovaModel() {
+        ime_engine_unload_nova(handle)
+    }
+
+    var isNovaLoaded: Bool { ime_engine_nova_loaded(handle) }
+
+    func resetNovaTree() {
+        ime_engine_reset_nova_tree(handle)
+    }
+
     /// 最近一次按键是否还在等本地模型 / 宿主选词的结果。结果被采纳（随即 onAsyncUpdate）、本地模型打分失败、
     /// 宿主答复 nil 或答复不在候选里、请求作废（新的按键不需要结果、reset、上屏、加载 / 卸载模型；
     /// 等的是宿主选词时，装卸选词器也算）之后变回 false；宿主选词请求发出后超过 4 秒还没有答复也变回 false。
@@ -232,10 +408,91 @@ final class RustEngine: IMEEngine {
         ime_engine_configure(handle, json) == 0
     }
 
+    func prepareForAsyncDispose() {
+        onAsyncUpdate = nil
+        onChoiceCancel = nil
+        onChoiceRequest = nil
+        ime_engine_set_ai_notify(handle, nil, nil)
+        ime_engine_set_chooser(handle, nil, nil)
+    }
+
     // MARK: - 诊断
 
-    /// 键盘进程当前的内存占用（字节），也就是系统判定是否超限的那个数
+    /// 键盘进程当前的内存占用（字节），也就是系统判定键盘扩展是否超限的那个数
     static var memoryFootprint: UInt64 { ime_phys_footprint() }
+
+    /// 查询 Rust 层进程级缓存（`SHARED_LLM`）当前是否已常驻指定模型（传 `nil` 查询是否常驻任意本地模型）
+    static func isLocalModelCached(at url: URL? = nil) -> Bool {
+        guard let url else {
+            return ime_is_local_model_cached(nil)
+        }
+        return url.path.withCString { ime_is_local_model_cached($0) }
+    }
+
+    /// 清空 Rust 层进程级本地模型缓存并向系统归还空闲堆页（收到内存警告或键盘退入后台时调用）
+    static func releaseMemoryCaches() {
+        ime_release_memory_caches()
+    }
+
+    /// 只释放进程内常驻本地模型的推理上下文（KV 缓存与计算缓冲），保留模型本体；下次打分时自动重建。
+    /// 会等正在进行的打分取消退出，必须在后台队列调用
+    static func trimLocalModelContext() {
+        ime_trim_local_model_context()
+    }
+
+    /// 用本地 GGUF 模型执行单序列贪心文本生成（可选临时挂载 LoRA 适配器）。
+    /// 必须在后台线程调用；若进程已缓存同一模型权重则直接复用，结束后立刻释放临时生成上下文与 LoRA。
+    nonisolated static func generateWithLocalModel(
+        modelURL: URL,
+        loraURL: URL? = nil,
+        loraScale: Float = 1.0,
+        prompt: String,
+        contextSize: Int32 = 768,
+        maxTokens: Int32 = 160,
+        stop: String? = "<|im_end|>"
+    ) -> String? {
+        guard ime_llm_supported(), !prompt.isEmpty else { return nil }
+        var errorMessage: UnsafeMutablePointer<CChar>?
+        let raw: UnsafeMutablePointer<CChar>? = modelURL.path.withCString { modelC in
+            prompt.withCString { promptC in
+                let invoke: (UnsafePointer<CChar>?, UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? = { loraC, stopC in
+                    ime_local_llm_generate(
+                        modelC,
+                        loraC,
+                        loraScale,
+                        promptC,
+                        contextSize,
+                        maxTokens,
+                        stopC,
+                        &errorMessage
+                    )
+                }
+                if let loraPath = loraURL?.path, !loraPath.isEmpty {
+                    return loraPath.withCString { loraC in
+                        if let stop, !stop.isEmpty {
+                            return stop.withCString { stopC in invoke(loraC, stopC) }
+                        }
+                        return invoke(loraC, nil)
+                    }
+                } else if let stop, !stop.isEmpty {
+                    return stop.withCString { stopC in invoke(nil, stopC) }
+                } else {
+                    return invoke(nil, nil)
+                }
+            }
+        }
+        if let errorMessage {
+            ime_string_free(errorMessage)
+        }
+        guard let raw else { return nil }
+        defer { ime_string_free(raw) }
+        return String(cString: raw)
+    }
+
+    /// 立即取消正在进行的本地文本生成（可在任意线程调用，不阻塞）
+    nonisolated static func cancelLocalModelGeneration() {
+        ime_local_llm_cancel_generate()
+    }
 
     // MARK: - 内部
 

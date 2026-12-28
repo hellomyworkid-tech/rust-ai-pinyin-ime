@@ -35,7 +35,7 @@ pub(crate) use lex_classes::{
 pub(crate) use span::split_raw_pinyin_to_char_spans;
 pub(crate) use syntax::word_pair_collocation_bonus;
 
-use coherence::{effective_bigram_bonus_with_ranges, extract_context_tail_words};
+use coherence::{active_line_before_cursor, effective_bigram_bonus_with_ranges, extract_context_tail_words};
 use lex_classes::{
     context_ends_with_ba_preposition, is_chinese_numeral_word, is_clause_final_modal_particle,
     is_common_sentence_particle, is_generic_modal_or_particle, is_multi_char_unit_word,
@@ -53,6 +53,8 @@ pub(super) struct DecodeContext<'a> {
     pub(super) surrounding_context: &'a str,
     pub(super) config: &'a DecoderConfig,
     pub(super) pinned_segments: &'a std::collections::HashMap<usize, (usize, String)>,
+    pub(super) t9_soft_anchors: &'a std::collections::HashMap<usize, (usize, String)>,
+    pub(super) active_context: &'a str,
     pub(super) n: usize,
     pub(super) is_t9: bool,
     pub(super) context_tail: Vec<String>,
@@ -105,12 +107,69 @@ impl AppScene {
 }
 
 /// 句子中单个分词片段的起止字节范围与文本（用于支持鼠标点击任意分词块进行局部换词修改）
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SegmentSpan {
     pub start: usize,
     pub end: usize,
     pub text: String,
     pub code_key: String,
+    /// 该片段对应的全拼（双拼下 `code_key` 是按键、这里是全拼；全拼模式下两者相同）。
+    /// Nova 整句生成据此把拼音约束到音节上；旧构造点留空时等价于 `code_key`。
+    #[serde(default)]
+    pub pinyin: String,
+}
+
+impl SegmentSpan {
+    /// 只有按键、没有独立全拼信息（全拼模式下 `code_key` 本身就是拼音）。
+    pub fn plain(start: usize, end: usize, text: impl Into<String>, code_key: impl Into<String>) -> Self {
+        let code_key = code_key.into();
+        Self { start, end, text: text.into(), pinyin: code_key.clone(), code_key }
+    }
+
+    /// 按键与全拼不同的场景（双拼下 `code_key` 是按键、`pinyin` 是全拼）。
+    pub fn with_pinyin(
+        start: usize,
+        end: usize,
+        text: impl Into<String>,
+        code_key: impl Into<String>,
+        pinyin: impl Into<String>,
+    ) -> Self {
+        Self { start, end, text: text.into(), code_key: code_key.into(), pinyin: pinyin.into() }
+    }
+
+    /// 预编辑栏该显示哪种串：`show_pinyin` 为真时显示全拼，否则显示原始按键。
+    /// Windows 候选窗与 iOS 预编辑栏共用，避免两端各自判断。
+    pub fn display_text(&self, show_pinyin: bool) -> &str {
+        if show_pinyin && !self.pinyin.is_empty() {
+            &self.pinyin
+        } else {
+            &self.code_key
+        }
+    }
+
+    /// 带原始输入串的预编辑显示：`show_pinyin` 为真显示全拼 `pinyin`，否则从
+    /// `raw_input` 按 `[start, end)` 切出用户真正敲下的按键。双拼模式下本分支的
+    /// `code_key` 可能已被展开为全拼，直接用 `display_text(false)` 会和拼音编码一样，
+    /// 必须从原始输入串切片才能拿到 `xn`、`hd` 这样的按键。
+    pub fn display_text_in<'a>(&'a self, raw_input: &'a str, show_pinyin: bool) -> &'a str {
+        if show_pinyin {
+            if !self.pinyin.is_empty() {
+                return &self.pinyin;
+            }
+        } else if self.start < self.end {
+            if let Some(raw) = raw_input.get(self.start..self.end) {
+                let raw = raw.trim_matches('\'');
+                if !raw.is_empty() {
+                    return raw;
+                }
+            }
+        }
+        if !self.code_key.is_empty() {
+            &self.code_key
+        } else {
+            raw_input.get(self.start..self.end).unwrap_or("")
+        }
+    }
 }
 
 /// 解码输出的单个候选项
@@ -211,7 +270,6 @@ impl BilingualDecoder {
     }
 
     /// 支持用户在长句中手动锁定某几个位置的分词选择 (`pinned_segments: start_pos -> (end_pos, text)`)
-    /// 支持用户在长句中手动锁定某几个位置的分词选择 (`pinned_segments: start_pos -> (end_pos, text)`)
     pub fn decode_with_pins(
         lattice: &BilingualLattice,
         lexicon: &CompiledLexicon,
@@ -221,11 +279,37 @@ impl BilingualDecoder {
         config: &DecoderConfig,
         pinned_segments: &std::collections::HashMap<usize, (usize, String)>,
     ) -> Vec<Candidate> {
+        let empty_anchors = std::collections::HashMap::new();
+        Self::decode_with_pins_and_soft_anchors(
+            lattice,
+            lexicon,
+            user_dict,
+            scene,
+            surrounding_context,
+            config,
+            pinned_segments,
+            &empty_anchors,
+        )
+    }
+
+    /// 支持分词锁定与九宫格前缀软锚定读音偏好 (`t9_soft_anchors: start_pos -> (end_pos, canonical_syllable)`)
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_with_pins_and_soft_anchors(
+        lattice: &BilingualLattice,
+        lexicon: &CompiledLexicon,
+        user_dict: &UserDict,
+        scene: AppScene,
+        surrounding_context: &str,
+        config: &DecoderConfig,
+        pinned_segments: &std::collections::HashMap<usize, (usize, String)>,
+        t9_soft_anchors: &std::collections::HashMap<usize, (usize, String)>,
+    ) -> Vec<Candidate> {
         let n = lattice.input.len();
         if n == 0 {
             return Vec::new();
         }
         let is_t9 = crate::t9::is_t9_input(&lattice.input);
+        let active_context = active_line_before_cursor(surrounding_context).trim_end();
         let context_tail = extract_context_tail_words(surrounding_context);
         let has_exact_whole_word = pinned_segments.is_empty()
             && lattice.edges_from.first().is_some_and(|edges| {
@@ -250,6 +334,8 @@ impl BilingualDecoder {
             surrounding_context,
             config,
             pinned_segments,
+            t9_soft_anchors,
+            active_context,
             n,
             is_t9,
             context_tail,
@@ -290,9 +376,9 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
     let has_common_exact_whole_word = ctx.has_common_exact_whole_word;
     let eff_beam_size = if is_t9 {
         if n > 14 {
-            config.beam_size.max(32)
-        } else {
             config.beam_size.max(40)
+        } else {
+            config.beam_size.max(48)
         }
     } else {
         config.beam_size
@@ -343,13 +429,19 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                 std::collections::HashMap::with_capacity(eff_beam_size * 2);
             let mut kept: Vec<BeamState> = Vec::with_capacity(eff_beam_size);
             if is_t9 {
-                // T9 读音多样化剪枝：第一轮限制同一末尾读音 `(start, code_key)` 占席上限（单字词尾如「半/了/的」放宽至 6 席，多字词尾限 4 席），
-                // 防止单一热门重码读音（如 `you'ke` / `wo'bian` / `ma'fan`）挤死其余正确读音路径，不足再按代价补满
-                let mut per_reading: std::collections::HashMap<(usize, String), u8> =
-                    std::collections::HashMap::with_capacity(eff_beam_size);
+                // T9 两级读音多样化剪枝（零堆分配 FNV-1a 复合键）：
+                // - 第一级（每读音键前 2 席）优先入束，保证 20+ 种不同读音路径都能至少拿到 1~2 席
+                //   （如 `gai` 同时保留「该/改」，`za` 保留「咋」，不被前 10 个高频读音各占 4 席饿死）；
+                // - 第二级（第 3~cap 席）按代价补满 `eff_beam_size`，仍不足再用 `deferred` 补齐；
+                // - 单音节边把前驱非空边的 `(prev.start, prev.code_key)` 纳入复合键，防止句中/句末单字单桶坍缩。
+                let mut per_reading: std::collections::HashMap<(usize, usize, u64), u8> =
+                    std::collections::HashMap::with_capacity(eff_beam_size * 2);
+                let mut tier2: Vec<BeamState> = Vec::with_capacity(eff_beam_size);
                 let mut deferred: Vec<BeamState> = Vec::new();
                 for st in beams[i].drain(..) {
-                    let last_non_empty = st.edges.iter().rev().find(|e| !e.text.is_empty());
+                    let mut rev_ne = st.edges.iter().rev().filter(|e| !e.text.is_empty());
+                    let last_non_empty = rev_ne.next();
+                    let prev_non_empty = rev_ne.next();
                     let last_syls = last_non_empty.map_or(0, |e| e.syllable_count);
                     let joined: String = st.edges.iter().map(|e| e.text.as_str()).collect();
                     match surface_first_last_syls.get(&joined).copied() {
@@ -361,43 +453,48 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                                 && (first_syls >= 3
                                     || (first_syls == 2
                                         && joined.chars().count() >= 3
-                                        && st
-                                            .edges
-                                            .iter()
-                                            .rev()
-                                            .filter(|e| !e.text.is_empty())
-                                            .nth(1)
-                                            .is_some_and(|pe| pe.syllable_count >= 2))) =>
+                                        && prev_non_empty.is_some_and(|pe| pe.syllable_count >= 2))) =>
                         {
                             surface_first_last_syls.insert(joined, 0);
                         }
                         Some(_) => continue,
                     }
-                    let (key, cap) = last_non_empty
-                        .map(|e| {
-                            let c = if e.syllable_count <= 1 { 6u8 } else { 4u8 };
-                            ((e.start, e.code_key.clone()), c)
-                        })
-                        .unwrap_or(((0, String::new()), 4u8));
+                    let (key, tier1_cap, cap) = match last_non_empty {
+                        Some(e) if e.syllable_count <= 1 => {
+                            let (ps, pk) = prev_non_empty
+                                .map_or((0usize, ""), |pe| (pe.start, pe.code_key.as_str()));
+                            ((ps, e.start, fnv1a_pair(pk, &e.code_key)), 2u8, 3u8)
+                        }
+                        Some(e) => ((0usize, e.start, fnv1a_pair("", &e.code_key)), 3u8, 5u8),
+                        None => ((0usize, 0usize, 0u64), 2u8, 4u8),
+                    };
                     let cnt = per_reading.entry(key).or_insert(0);
-                    if *cnt < cap {
+                    if *cnt < tier1_cap {
                         *cnt += 1;
                         kept.push(st);
                         if kept.len() >= eff_beam_size {
                             break;
                         }
+                    } else if *cnt < cap {
+                        *cnt += 1;
+                        if tier2.len() < eff_beam_size {
+                            tier2.push(st);
+                        }
                     } else if deferred.len() < eff_beam_size {
                         deferred.push(st);
                     }
                 }
+                if kept.len() < eff_beam_size && !tier2.is_empty() {
+                    kept.extend(tier2.into_iter().take(eff_beam_size - kept.len()));
+                }
                 if kept.len() < eff_beam_size && !deferred.is_empty() {
                     kept.extend(deferred.into_iter().take(eff_beam_size - kept.len()));
-                    kept.sort_by(|a, b| {
-                        a.cost
-                            .partial_cmp(&b.cost)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    });
                 }
+                kept.sort_by(|a, b| {
+                    a.cost
+                        .partial_cmp(&b.cost)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                });
             } else {
                 for st in beams[i].drain(..) {
                     let last_syls = st
@@ -460,7 +557,17 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                         })?
                     })
                     .map(|e| e.code_key.clone())
-                    .unwrap_or_else(|| lattice.input[i..pin_end].to_string());
+                    .unwrap_or_else(|| {
+                        if lattice.shuangpin != crate::pinyin::ShuangpinScheme::None {
+                            crate::pinyin::decode_shuangpin_key(
+                                &lattice.input[i..pin_end],
+                                lattice.shuangpin,
+                            )
+                            .unwrap_or_else(|| lattice.input[i..pin_end].to_string())
+                        } else {
+                            lattice.input[i..pin_end].to_string()
+                        }
+                    });
 
                 let is_ascii = pin_text.is_ascii();
                 let pinned_edge = Rc::new(LatticeEdge {
@@ -510,22 +617,49 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
         if !is_t9 && !user_dict.records.is_empty() {
             for end_pos in (i + 1)..=n.min(i + 24) {
                 let raw_slice = &lattice.input[i..end_pos];
+                // 双拼按键串先解成全拼音节串再查个人记忆（词库里的 code_key 按全拼存）；
+                // 纯英文用户词按原始按键记（`nova` / `pc`），双拼下不能用解码后的全拼去查。
+                let shuangpin_active =
+                    lattice.shuangpin != crate::pinyin::ShuangpinScheme::None;
+                let lookup_owned: Option<String> = if shuangpin_active {
+                    crate::pinyin::decode_shuangpin_key(raw_slice, lattice.shuangpin)
+                } else {
+                    None
+                };
+                let lookup_key: &str = lookup_owned.as_deref().unwrap_or(raw_slice);
+                let decoded_ok = !shuangpin_active || lookup_owned.is_some();
                 // 单音节记忆（如曾在某句中把 `de` 选成「得」）只在用户单独输入该音节时生效，
                 // 绝不注入到长句中间，否则会把所有句子里的「的」都替换成「得」
                 let is_whole_input = i == 0 && end_pos == n;
-                if !is_whole_input && (crate::pinyin::is_valid_syllable(raw_slice) || raw_slice.len() <= 1) {
+                if !is_whole_input
+                    && decoded_ok
+                    && (crate::pinyin::is_valid_syllable(lookup_key) || raw_slice.len() <= 1)
+                {
                     continue;
                 }
-                let mut user_recs = user_dict.top_user_records(raw_slice);
-                if is_whole_input {
-                    let norm_slice = crate::user_dict::UserDict::normalize_key(raw_slice);
+                let mut user_recs = if decoded_ok {
+                    user_dict.top_user_records(lookup_key)
+                } else {
+                    Vec::new()
+                };
+                if shuangpin_active && lookup_key != raw_slice {
+                    for rec in user_dict.top_user_records(raw_slice) {
+                        if rec.text.is_ascii()
+                            && !user_recs.iter().any(|r| r.text == rec.text)
+                        {
+                            user_recs.push(rec);
+                        }
+                    }
+                }
+                if is_whole_input && lattice.shuangpin == crate::pinyin::ShuangpinScheme::None {
+                    let norm_slice = crate::user_dict::UserDict::normalize_key(lookup_key);
                     for jrec in user_dict
-                        .top_jianpin_records(raw_slice)
+                        .top_jianpin_records(lookup_key)
                         .into_iter()
                         // 晶格图仅注入与简拼长度一致的精确简拼词（如 `wzj -> 文摘集`）；
                         // 更长词组的简拼前缀联想（如 `ssm -> 是什么印章`、`wzj -> 文摘集合`）交由末尾以 `[记忆联想]` 温和补位，绝不抢占首位或破坏音节切分
                         .filter(|r| r.text.is_ascii() || r.text.chars().count() == norm_slice.len())
-                        .chain(user_dict.top_prefix_records(raw_slice))
+                        .chain(user_dict.top_prefix_records(lookup_key))
                     {
                         if !user_recs.iter().any(|r| r.text == jrec.text) {
                             user_recs.push(jrec);
@@ -537,19 +671,21 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                 }
                 for urec in user_recs.into_iter().take(4) {
                     let char_cnt = urec.text.chars().count();
-                    let matched_code_key = (!urec.text.is_ascii() && char_cnt >= 2)
-                        .then(|| {
-                            edges_at_i
-                                .iter()
-                                .find(|e| {
-                                    e.end == end_pos
-                                        && e.code_key.contains('\'')
-                                        && e.syllable_count == char_cnt
-                                })
-                                .map(|e| e.code_key.clone())
-                        })
-                        .flatten()
-                        .unwrap_or_else(|| raw_slice.to_string());
+                    let matched_code_key = if urec.text.is_ascii() {
+                        raw_slice.to_string()
+                    } else if char_cnt >= 2 {
+                        edges_at_i
+                            .iter()
+                            .find(|e| {
+                                e.end == end_pos
+                                    && e.code_key.contains('\'')
+                                    && e.syllable_count == char_cnt
+                            })
+                            .map(|e| e.code_key.clone())
+                            .unwrap_or_else(|| lookup_key.to_string())
+                    } else {
+                        lookup_key.to_string()
+                    };
                     // 晶格图内部仅注入 <= 4 字的词汇级用户记忆（如人名「武增吉」、专有名词「文摘集」），
                     // 5 字及以上的长短语/整句交由末尾 User Memory Top Promotion 处理，避免将多段整句坍缩成单段而丢失递进前缀候选
                     if char_cnt > 4 && !urec.text.is_ascii() {
@@ -561,44 +697,23 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                         continue;
                     }
                     if urec.dynamic_score >= 4.5
-                        || (urec.commit_count >= 2 && urec.dynamic_score >= 2.2)
-                        || (is_whole_input
-                            && urec.code_key != raw_slice
-                            && urec.commit_count >= 1
-                            && urec.dynamic_score >= 1.5)
+                        || urec.commit_count >= 2
+                        || (is_whole_input && urec.code_key != lookup_key && urec.commit_count >= 1)
                     {
-                        // 若晶格图中该区间已存在同名非纠错边（如常用词「怎么」「时候」「选词」「右下角」已在词库中），
-                        // 绝不重复塞入额外边（其词频记忆统一由下方 `user_boost` 扣减）。
+                        // 若晶格图中该区间已存在同名非纠错边（如常用词「怎么」「时候」「选词」已在词库中），
+                        // 绝不重复塞入 `base_cost = 0.15` 的幽灵边（否则再叠加下方 `user_boost` 会产生负数代价，
+                        // 导致两个被用过的 2 字词拼出负数代价而压垮 4 字成语/词组如「怎么回事」）。
                         if edges_at_i
                             .iter()
                             .any(|e| !e.is_fuzzy && e.end == end_pos && e.text == urec.text)
                         {
                             continue;
                         }
-                        // 对词库外的个人自造词（或超出词库截断的冷门同音词），以该跨度上词库最优精确词的 `base_cost + 0.55`
-                        // 作为统一起跑线（无词库词时按词库规模取标准基准），使其完全依靠真实衰减后的 `user_boost` 公平竞争，
-                        // 彻底杜绝陈旧误输词（如多天前误输 2 次的「右下叫」）凭固定低 `base_cost` 压过词库正词「右下角」！
-                        let best_exact_span_cost = lattice.edges_from[i]
-                            .iter()
-                            .filter(|e| {
-                                !e.is_fuzzy && e.end == end_pos && e.kind == EdgeKind::ChineseWord
-                            })
-                            .map(|e| e.base_cost)
-                            .fold(None, |acc: Option<f32>, c| {
-                                Some(acc.map_or(c, |a| a.min(c)))
-                            });
-                        let default_custom_cost = if is_whole_input {
-                            4.2
-                        } else if lexicon.entry_count() > 50_000 {
-                            9.2
-                        } else {
-                            5.2
-                        };
-                        let injected_base_cost = best_exact_span_cost
-                            .map(|c| c + 0.55)
-                            .unwrap_or(default_custom_cost);
                         let is_ascii = urec.text.is_ascii();
-                        let hint = crate::corrector::lookup_hint_flat(raw_slice, &urec.text);
+                        let hint = crate::corrector::lookup_hint_flat(
+                            if is_ascii { raw_slice } else { lookup_key },
+                            &urec.text,
+                        );
                         edges_at_i.push(LatticeEdge {
                             start: i,
                             end: end_pos,
@@ -611,7 +726,7 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                             } else {
                                 EdgeKind::ChineseChar
                             },
-                            base_cost: injected_base_cost,
+                            base_cost: if is_whole_input { 3.2 } else { 4.8 },
                             domain: DomainTag::General,
                             syllable_count: if is_ascii { 1 } else { char_cnt.max(1) },
                             is_fuzzy: false,
@@ -877,6 +992,9 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                 EdgeKind::EnglishRaw => 1.60,
             };
             edge_step_cost += step_transition_penalty;
+            if is_t9 && !ctx.t9_soft_anchors.is_empty() {
+                edge_step_cost += t9_soft_anchor_penalty(&lattice.input, edge, ctx.t9_soft_anchors);
+            }
 
             let t9_prune_limit = if is_t9
                 && edge.end < n
@@ -1151,6 +1269,7 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                     lexicon,
                     state,
                     prev_word,
+                    ctx.active_context,
                     edge,
                     n,
                     effective_has_common_whole,
@@ -1194,4 +1313,120 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
 
 
     std::mem::take(&mut beams[n])
+}
+
+#[inline]
+pub(super) fn fnv1a_pair(a: &str, b: &str) -> u64 {
+    let mut h = 0xcbf29ce484222325u64;
+    for &byte in a.as_bytes() {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= 0xff;
+    h = h.wrapping_mul(0x100000001b3);
+    for &byte in b.as_bytes() {
+        h ^= u64::from(byte);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// 九宫格前缀软锚定偏离罚分：当用户在长句中点选修正了中间某个错音节（`start > 0`），
+/// 此前展示的前缀各音节记为软锚定偏好；保留原读音的边（含跨锚点的同读音多字词如 `放柜子`）零罚分，
+/// 推翻前缀原读音的竞争词（如 `当归`、`刺激`、`老是`、`还`）按偏离锚点数施加温和软罚分，
+/// 既防止修正中间错音导致前缀汉字漂移，又绝不会在无锚定匹配路径时产生死路。
+fn t9_soft_anchor_penalty(
+    input: &str,
+    edge: &LatticeEdge,
+    anchors: &std::collections::HashMap<usize, (usize, String)>,
+) -> f32 {
+    if anchors.is_empty() || edge.text.is_empty() {
+        return 0.0;
+    }
+    let bytes = input.as_bytes();
+    let mut penalty = 0.0f32;
+    let mut edge_syls: Option<Vec<(usize, usize, &str)>> = None;
+    for (&as_start, &(as_end, ref as_syl)) in anchors {
+        if edge.start >= as_end || edge.end <= as_start {
+            continue;
+        }
+        if edge.start == as_start && edge.end == as_end {
+            if crate::pinyin::canonical_syllable(edge.code_key.trim_matches('\'')) != as_syl {
+                penalty += 6.5;
+            }
+        } else {
+            let syls = edge_syls.get_or_insert_with(|| {
+                let mut out = Vec::new();
+                let mut pos = edge.start;
+                for part in edge.code_key.trim_matches('\'').split('\'') {
+                    if part.is_empty() {
+                        continue;
+                    }
+                    while pos < edge.end && bytes.get(pos) == Some(&b'\'') {
+                        pos += 1;
+                    }
+                    let end = (pos + part.len()).min(edge.end);
+                    out.push((pos, end, crate::pinyin::canonical_syllable(part)));
+                    pos = end;
+                }
+                out
+            });
+            let matched = syls
+                .iter()
+                .any(|&(s, e, sy)| s == as_start && e == as_end && sy == as_syl);
+            if !matched {
+                penalty += 6.5;
+            }
+        }
+    }
+    penalty
+}
+
+/// 把双拼按键串的一段切成逐音节的 `(start, end, 全拼)`。
+/// 供个人词库按全拼记忆（与全拼输入共用同一份记忆），以及 Nova 整句按音节约束使用。
+pub fn decode_shuangpin_slice(
+    input: &str,
+    start: usize,
+    end: usize,
+    scheme: crate::pinyin::ShuangpinScheme,
+) -> Option<Vec<(usize, usize, String)>> {
+    let table = scheme.scheme()?;
+    let bytes = input.as_bytes();
+    let end = end.min(bytes.len());
+    if start >= end {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut i = start;
+    while i < end {
+        while i < end && bytes[i] == b'\'' {
+            i += 1;
+        }
+        if i >= end {
+            break;
+        }
+        let s = i;
+        let mut keys = [0u8; 2];
+        let mut picked = 0usize;
+        while i < end && picked < 2 {
+            let b = bytes[i];
+            if b == b'\'' {
+                i += 1;
+                continue;
+            }
+            if !(b.is_ascii_lowercase() || b == b';') {
+                return None;
+            }
+            keys[picked] = b;
+            picked += 1;
+            i += 1;
+        }
+        if picked != 2 {
+            return None;
+        }
+        let decoded = table.decode(keys[0], keys[1]);
+        let pinyin = decoded.first()?.to_string();
+        out.push((s, i, pinyin));
+    }
+    (!out.is_empty()).then_some(out)
 }

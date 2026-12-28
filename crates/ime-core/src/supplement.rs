@@ -6,7 +6,7 @@
 //! 在不改动远端发布词库镜像（保持 SHA-256 完全兼容）的前提下，补齐词组检索、简拼与末尾半音节联想。
 
 use crate::lattice::{EdgeKind, LatticeEdge};
-use crate::pinyin::{is_unapostrophed_single_syllable, SyllableSpan};
+use crate::pinyin::{is_unapostrophed_single_syllable, ShuangpinScheme, SyllableSpan};
 use ime_lexicon::{DomainTag, FlatTrie};
 use std::sync::LazyLock;
 
@@ -444,6 +444,7 @@ pub fn collect_supplement_edges(
     origin_start: usize,
     input: &str,
     spans_at: &[Vec<&SyllableSpan>],
+    shuangpin: ShuangpinScheme,
     out_edges: &mut Vec<LatticeEdge>,
 ) {
     collect_dfs(
@@ -454,6 +455,7 @@ pub fn collect_supplement_edges(
         0.0,
         input,
         spans_at,
+        shuangpin,
         out_edges,
     );
 }
@@ -467,6 +469,7 @@ fn collect_dfs(
     accum_fuzzy: f32,
     input: &str,
     spans_at: &[Vec<&SyllableSpan>],
+    shuangpin: ShuangpinScheme,
     out_edges: &mut Vec<LatticeEdge>,
 ) {
     let n = input.len();
@@ -544,13 +547,16 @@ fn collect_dfs(
             new_fuzzy,
             input,
             spans_at,
+            shuangpin,
             out_edges,
         );
     }
 
     // 末尾不完整音节补全（如 `gongh` -> `公户`、`jiew` -> `接娃`、`furenq` -> `富人区`）
+    // 双拼模式跳过：剩余按键是双拼键位，不是全拼音节前缀。
     let whole_slice_lower = input[origin_start..n].to_ascii_lowercase();
-    if depth >= 1
+    if shuangpin == ShuangpinScheme::None
+        && depth >= 1
         && accum_fuzzy == 0.0
         && effective_pos < n
         && !crate::pinyin::is_valid_or_alias_syllable(&whole_slice_lower)

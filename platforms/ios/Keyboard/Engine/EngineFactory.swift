@@ -40,25 +40,53 @@ enum EngineFactory {
         return nil
     }
 
-    /// 个人词频存在键盘自己的容器里：没有「允许完全访问」时键盘写不了 App Group，自己的容器始终可写
+    private static let appSupportDirectory: URL? = AppGroup.localSupportDirectory
+        .appendingPathComponent("AIPinyin", isDirectory: true)
+
+    /// 引擎仍只持有一个路径；无共享写权限时退回键盘沙盒。
     static var userDictionaryURL: URL? {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("AIPinyin/user_dict.json")
+        guard let local = appSupportDirectory?.appendingPathComponent(UserDictionary.fileName) else { return nil }
+        return UserDictionary.keyboardURL(privateURL: local,
+                                          sharedDirectory: AppGroup.hasSharedContainer ? AppGroup.sharedDirectory : nil)
     }
 
     /// 未上屏组合的暂存快照（切应用、截图或收起键盘后回到同一输入框时恢复），同样存在键盘自己的容器里
-    static var pendingCompositionsURL: URL? {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("AIPinyin/pending_compositions.json")
-    }
+    static var pendingCompositionsURL: URL? { appSupportDirectory?.appendingPathComponent("pending_compositions.json") }
 
     /// 未开启「允许完全访问」时，键盘快捷面板修改的设置保存在键盘自己的容器里
-    static var keyboardSettingsURL: URL? {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first?
-            .appendingPathComponent("AIPinyin/settings_override.json")
+    static var keyboardSettingsURL: URL? { appSupportDirectory?.appendingPathComponent("settings_override.json") }
+
+    /// 剪贴板历史：存在键盘自己的容器里，没开「允许完全访问」也能记
+    static var clipboardURL: URL? { appSupportDirectory?.appendingPathComponent("clipboard.json") }
+
+    /// 键盘里增删改过的常用语：没开「允许完全访问」时写不进 App Group，退回这里存
+    static var phrasesOverrideURL: URL? { appSupportDirectory?.appendingPathComponent("phrases_override.json") }
+
+    /// WebDAV 同步基线（上次成功同步的设置与集合），只存在键盘自己的容器里
+    static var syncStateURL: URL? { appSupportDirectory?.appendingPathComponent("sync_state.json") }
+
+    /// 键盘生命周期与耗时的滚动诊断记录（上限 64KB × 2，不含任何用户输入内容），可直接经 devicectl 从键盘容器拉回
+    static var traceLogURL: URL? { appSupportDirectory?.appendingPathComponent("trace.log") }
+
+    private static let disposeQueue = DispatchQueue(label: "com.zengji.aipinyin.engine-dispose", qos: .utility)
+
+    /// 控制器销毁或切换词库时，在主线程先摘除回调，再把引擎对象的最终析构（含个人词库写盘同步等待）移交后台队列
+    static func disposeAsync(_ engine: IMEEngine?) {
+        guard let engine else { return }
+        engine.prepareForAsyncDispose()
+        disposeQueue.async {
+            withExtendedLifetime(engine) {}
+        }
     }
 
     static func makeEngine(source: LexiconSource?) -> IMEEngine {
+        let start = KeyboardTrace.now
+        let engine = createEngine(source: source)
+        KeyboardTrace.event("engine.created", "type=\(type(of: engine)) \(KeyboardTrace.ms(since: start))ms")
+        return engine
+    }
+
+    private static func createEngine(source: LexiconSource?) -> IMEEngine {
         guard let source else {
             #if DEBUG
             // 调试构建里找不到词库（工程的构建检查本应拦住）：用假引擎，界面照样能调

@@ -77,7 +77,7 @@ pub fn is_classifier_phrase(w: &str) -> bool {
                 | '次' | '场' | '套' | '批' | '群' | '位' | '家' | '版' | '张' | '本' | '块'
                 | '台' | '部' | '首' | '座' | '层' | '间' | '只' | '头' | '匹' | '把' | '根'
                 | '棵' | '朵' | '颗' | '辆' | '栋' | '瓶' | '杯' | '碗' | '盒' | '箱' | '袋'
-                | '包' | '双' | '对' | '份' | '扇' | '艘' | '架' | '粒' | '滴'
+                | '包' | '双' | '对' | '份' | '扇' | '艘' | '架' | '粒' | '滴' | '趟' | '班'
         )
     {
         return true;
@@ -646,7 +646,7 @@ pub(crate) fn is_separable_vo_verb_char(c: char) -> bool {
             | '验' | '洗' | '泡' | '冲' | '睡' | '理' | '烫' | '染' | '剪' | '跑' | '跳'
             | '唱' | '游' | '吵' | '帮' | '吃' | '受' | '生' | '出' | '回' | '入' | '毕'
             | '创' | '停' | '超' | '租' | '住' | '搬' | '投' | '检' | '记' | '算' | '对'
-            | '转'
+            | '转' | '坐' | '乘' | '骑' | '赶'
     )
 }
 
@@ -682,6 +682,7 @@ pub(crate) fn is_vo_duration_unit_candidate(unit: &str) -> bool {
     matches!(
         unit,
         "小时" | "分钟" | "钟头" | "星期" | "礼拜" | "个月" | "月" | "天" | "年" | "周" | "秒"
+            | "趟" | "班" | "辆" | "次" | "架" | "艘" | "列"
     )
 }
 
@@ -692,6 +693,10 @@ pub(crate) fn is_vo_duration_pair(quant: &str, unit: &str) -> bool {
             .is_some_and(|stem| !stem.is_empty() && is_chinese_numeral_word(stem));
     if has_ge {
         return matches!(unit, "小时" | "钟头" | "星期" | "礼拜" | "月");
+    }
+    if matches!(unit, "趟" | "班" | "辆" | "次" | "架" | "艘" | "列") {
+        return matches!(quant, "这" | "那" | "哪" | "每" | "几" | "头" | "上" | "下")
+            || is_chinese_numeral_word(quant);
     }
     let is_bare_quant = matches!(quant, "半" | "几" | "好几" | "整整" | "大半")
         || is_chinese_numeral_word(quant);
@@ -1053,6 +1058,10 @@ pub(super) fn is_zai_progressive_activity(w: &str) -> bool {
 
 pub(super) fn is_reschedulable_subject(subject: &str) -> bool {
     let trimmed = subject.trim_end();
+    // 排除跨边界构成「应该/不该/早该/快该/活该/本该/理该」的结尾单字（如「按规定这批货应｜该明天」）
+    if trimmed.ends_with(['应', '不', '早', '快', '活', '本', '理']) {
+        return false;
+    }
     // 剥离末尾单字范围/时间副词（如「今天都/今天也/现在就/马上就」），防止绕过时间主语守卫
     let core = trimmed
         .strip_suffix(['都', '也', '就', '又', '还', '才', '却', '总', '只'])
@@ -1084,24 +1093,75 @@ pub(super) fn is_reschedulable_subject(subject: &str) -> bool {
 }
 
 pub(super) fn supports_interior(lexicon: &CompiledLexicon, noun: &str) -> bool {
-    // 长名词取中心语，覆盖“我的文件、工作内容”等合并词条以及尚未分词的上文。
+    // 长名词取中心语，覆盖“我的文件、工作内容、快递柜、草稿箱”等合并词条以及尚未分词的上文。
     let Some((i, _)) = noun.char_indices().rev().nth(1) else {
         return false;
     };
     let head = &noun[i..];
-    lexicon.bigram_bonus(noun, "里") > 0.0
+    if lexicon.bigram_bonus(noun, "里") > 0.0
         || (head != noun && lexicon.bigram_bonus(head, "里") > 0.0)
         || lexicon.bigram_bonus(head, "里面") > 0.0
-        // 无二元表或语料稀疏的常见数字/信息载体兜底
-        || matches!(
-            head,
-            "内容" | "文章" | "资料" | "文件" | "文档" | "视频" | "邮件" | "邮箱"
-                | "群聊" | "消息" | "相册" | "手机" | "电脑" | "书包" | "房间"
-        )
+    {
+        return true;
+    }
+    // 常见数字/信息载体词 + 现代汉语高产容器/空间尾语素泛化（如 快递柜/草稿箱/收件箱/塑料袋/文件夹/备注/备忘录/截图/附件/合同/表格/清单）
+    if matches!(
+        head,
+        "内容" | "文章" | "资料" | "文件" | "文档" | "视频" | "邮件" | "邮箱" | "群聊" | "消息"
+            | "相册" | "手机" | "电脑" | "书包" | "房间" | "备注" | "忘录" | "截图" | "附件"
+            | "合同" | "表格" | "清单" | "包裹" | "行李" | "笔记" | "相机" | "草稿" | "书桌"
+            | "抽屉" | "口袋"
+    ) {
+        return true;
+    }
+    !is_non_nominal_function_or_modal_word(head)
+        && !head.ends_with(['的', '了', '着', '过', '吗', '呢', '吧', '啊', '呀'])
+        && head.ends_with([
+            '柜', '箱', '袋', '盒', '册', '夹', '框', '栏', '桶', '包', '车', '屋', '房', '群',
+            '本', '单', '表', '图', '录', '库', '池', '仓', '馆', '室', '厅', '店', '院',
+        ])
 }
 
 pub(super) fn is_change_adverb(word: &str) -> bool {
     matches!(word, "又" | "再" | "刚" | "已" | "都" | "还" | "也" | "会" | "要" | "已经" | "刚刚")
+}
+
+pub(super) fn is_weekday_word(word: &str) -> bool {
+    let rest = word
+        .strip_prefix("下")
+        .or_else(|| word.strip_prefix("这"))
+        .or_else(|| word.strip_prefix("本"))
+        .or_else(|| word.strip_prefix("上"))
+        .unwrap_or(word);
+    rest.strip_prefix("星期")
+        .or_else(|| rest.strip_prefix("礼拜"))
+        .or_else(|| rest.strip_prefix('周'))
+        .is_some_and(|day| matches!(day, "一" | "二" | "三" | "四" | "五" | "六" | "日" | "天"))
+}
+
+pub(super) fn is_reschedulable_pair(subject: &str, target_time: &str) -> bool {
+    is_reschedulable_subject(subject)
+        || (is_weekday_word(subject) && is_weekday_word(target_time) && subject != target_time)
+}
+
+pub(super) fn is_reschedule_target(word: &str) -> bool {
+    is_schedule_time(word) || matches!(word, "时间" | "日期")
+}
+
+pub(super) fn is_future_schedule_time(word: &str) -> bool {
+    if matches!(
+        word,
+        "明天" | "后天" | "大后天" | "明早" | "明晚" | "明年" | "下周" | "下星期" | "下月"
+            | "下个月" | "下个星期" | "下个礼拜" | "月底" | "年底"
+    ) {
+        return true;
+    }
+    word.strip_prefix("下").is_some_and(|rest| {
+        rest.strip_prefix("星期")
+            .or_else(|| rest.strip_prefix("礼拜"))
+            .or_else(|| rest.strip_prefix('周'))
+            .is_some_and(|day| matches!(day, "一" | "二" | "三" | "四" | "五" | "六" | "日" | "天" | "末"))
+    })
 }
 
 pub(super) fn is_schedule_time(word: &str) -> bool {

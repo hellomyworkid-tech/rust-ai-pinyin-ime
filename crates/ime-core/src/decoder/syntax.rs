@@ -208,7 +208,7 @@ pub(crate) fn word_pair_collocation_bonus(prev_word: &str, edge: &LatticeEdge) -
             prev_word,
             "这一" | "那一" | "哪一" | "第一" | "第二" | "第三" | "第四" | "第五" | "上一"
                 | "下一" | "前一" | "后一" | "另一" | "每一" | "某一" | "同一" | "唯一" | "这"
-                | "那" | "哪" | "每" | "某" | "各" | "首" | "末"
+                | "那" | "哪" | "每" | "某" | "各" | "首" | "末" | "几" | "好几"
         )
     {
         let is_two_char_det = prev_word.chars().count() >= 2 && !is_chinese_numeral_word(prev_word);
@@ -318,7 +318,9 @@ pub(super) fn clause_end_support(
                     )
                 }));
         let inferred = if bare_ctx { 2.20 } else { 4.30 };
-        return (2.10, inferred);
+        // `咋 + 寄递动宾词` 的 `2.10` L1 步长补偿已前移至 Beam 转移期 `0c5`（杜绝重复计分），此处仅保留 L2 间接证据与非 `咋` 疑问词的补偿。
+        let relief = if prev == "咋" && !left.is_empty() { 0.0 } else { 2.10 };
+        return (relief, inferred);
     }
     // 人称宾语补足了方向短语中的动作，同时接受「咋去 + 见他」和「咋 + 去见 + 他」（防止词库中「砸去」4444 压过「咋去」3333）。
     if let Some(stem) = tail.strip_suffix(['你', '我', '他', '她']) {
@@ -337,45 +339,58 @@ pub(super) fn clause_end_support(
         }
     }
 
-    // 3) 改期构式「[具体事件/实体主语] + (副词) + 改/改到/改成/换到/推到/定在/挪到 + [日程时间词] + 了」：
-    //    - 严格要求存在非时间、非虚词的具体主语（>=2 字，如「快递/会议/开业/外卖/航班」），
-    //      杜绝无主语或时间主语的「今天该周末了」「也该明天了」「都该明天了」「马上该周末了」被误改为「改」；
-    //    - 兼容网格重括分成的「改下 + 周一/下个月」（表面文本同为「改下周一/改下个月」）；
-    //    - 仅在主语本身 >=2 字时补偿拆开的副词+单字「改」（避免把「开业/会议」拆成「开+也/会+已」）；
-    //    - 适度回退单字动词步长，不把正常竞争项剪出候选池。
+    // 3) 改期构式「[具体事件/实体主语] + (副词) + 改/改到/改成/换到/推到/定在/挪到 + [日程时间词/时间/日期] + (单字动词) + 了」：
+    //    - L1 步长补偿已前移至 Beam 转移期 `0c4`（确保 T9 中途不被「还/海峡/海狗/该州」剪出束，并覆盖「快递改明天送了」）；
+    //    - 此处严格去重（返回 `relief = 0.0`），仅补充句末完结时的 L2 间接证据 `inferred`（支持星期改星期如「周一改周二了」）。
     if tail == "了" && !left.is_empty() {
-        let mut preceding = left.iter().rev().skip(1);
+        let trailing_verb_skipped = left.len() >= 2
+            && prev.chars().count() == 1
+            && matches!(prev, "送" | "发" | "开" | "考" | "办" | "谈" | "面" | "去" | "来" | "播" | "交" | "走" | "飞");
+        let mut preceding = left.iter().rev();
+        let time_word = if trailing_verb_skipped {
+            let _ = preceding.next();
+            preceding.next().map_or("", |e| e.text.as_str())
+        } else {
+            let _ = preceding.next();
+            prev
+        };
+        let remaining_after_time = if trailing_verb_skipped {
+            left.len().saturating_sub(2)
+        } else {
+            left.len().saturating_sub(1)
+        };
         let verb = preceding.next().map_or(context, |e| e.text.as_str());
-        let verb_from_ctx = left.len() == 1;
+        let verb_from_ctx = remaining_after_time == 0;
         let is_rebracketed_change = verb
             .strip_prefix('改')
-            .is_some_and(|carry| is_split_schedule_time(carry, prev));
+            .is_some_and(|carry| is_split_schedule_time(carry, time_word));
         let is_fused_change = matches!(verb, "改到" | "改成" | "换到" | "推到" | "定在" | "挪到")
             || verb.strip_suffix('改').is_some_and(is_change_adverb);
-        let matches_time = is_schedule_time(prev) && (verb == "改" || is_fused_change);
+        let matches_time = is_reschedule_target(time_word) && (verb == "改" || is_fused_change);
         if matches_time || is_rebracketed_change {
             let before_verb = preceding.next().map(|e| e.text.as_str());
-            let (split_adv, subj) =
-                if (verb == "改" || is_rebracketed_change) && before_verb.is_some_and(is_change_adverb) {
-                    let s = preceding
-                        .next()
-                        .map(|e| e.text.as_str())
-                        .or_else(|| (!context.is_empty()).then_some(context));
-                    (true, s)
-                } else {
-                    let s = before_verb.or_else(|| {
-                        (!verb_from_ctx && !context.is_empty()).then_some(context)
-                    });
-                    (false, s)
-                };
+            let subj = if (verb == "改" || is_rebracketed_change) && before_verb.is_some_and(is_change_adverb) {
+                preceding
+                    .next()
+                    .map(|e| e.text.as_str())
+                    .or_else(|| (!context.is_empty()).then_some(context))
+            } else {
+                before_verb.or_else(|| (!verb_from_ctx && !context.is_empty()).then_some(context))
+            };
             if let Some(subject) = subj {
-                if is_reschedulable_subject(subject) {
-                    let relief = if is_rebracketed_change {
-                        if split_adv { 3.50 } else { 2.40 }
-                    } else if verb == "改" {
-                        if split_adv { 7.50 } else { 4.35 }
+                if is_reschedulable_pair(subject, time_word) {
+                    // 当 `verb` 来自上文（本串仅输入「明天了」）时，`0c4` 未在当前串运行，仍需补齐 L1 补偿；
+                    // 其余情况 `0c4` 已在 Beam 转移期精准给过补偿，此处严禁重复加分。
+                    let relief = if verb_from_ctx {
+                        if is_rebracketed_change {
+                            2.40
+                        } else if verb == "改" {
+                            4.35
+                        } else {
+                            2.85
+                        }
                     } else {
-                        2.85
+                        0.0
                     };
                     let inferred = if context.is_empty() { 2.05 } else { 4.30 };
                     return (relief, inferred);
@@ -478,6 +493,7 @@ pub(super) fn grammar_transition_bonus<'a>(
     lexicon: &CompiledLexicon,
     state: &'a BeamState,
     prev_word: &str,
+    active_context: &str,
     edge: &LatticeEdge,
     n: usize,
     has_common_exact_whole_word: bool,
@@ -696,13 +712,135 @@ pub(super) fn grammar_transition_bonus<'a>(
         let vo_b = state_vo_bonus(&state.edges, edge);
         if vo_b > 0.0 {
             bonus += vo_b;
-            // 词库实证动宾离合搭配（如 `游了+半小时+泳 ← 游泳`、`请+三天+假 ← 请假`、`交了+税 ← 交税`）同步汇入直接证据通道
+            // 词库实证动宾离合搭配（如 `游了+半小时+泳 ← 游泳`、`请+三天+假 ← 请假`、`交了+税 ← 交税`、`坐+哪趟+车 ← 坐车`）同步汇入直接证据通道
             direct_evidence += vo_b.min(2.20);
         } else if w == "了" && is_end && !edge.is_fuzzy {
             if let Some(o_pos) = state.edges.iter().rposition(|e| !e.text.is_empty()) {
                 let o_edge = &state.edges[o_pos];
                 if state_vo_bonus(&state.edges[..o_pos], o_edge) > 0.0 {
                     bonus += 2.65;
+                }
+            }
+        } else if !edge.is_fuzzy
+            && edge.kind == EdgeKind::ChineseWord
+            && !w.is_ascii()
+            && (2..=3).contains(&edge.syllable_count)
+            && !is_non_nominal_function_or_modal_word(w)
+            && !is_chinese_numeral_word(w)
+            && !is_strict_unit_word(w)
+            && edge.code_key.bytes().filter(|&b| b != b'\'').count()
+                == edge.end.saturating_sub(edge.start)
+        {
+            // 0a3. 词库实证口语动宾轻插量词构式「V + 个 + 多字名词宾语」（如「见+个+朋友」「起个+新名字」「拿个+快递」）：
+            //      仅对非数词/非指示词前缀的动词 `V` 核验词库 Bigram `(V, N)` / `(V, N尾2字)` 或高频动宾词 `V + N首字/尾字`，
+            //      退还拆段孤立单字税或补平对「七个/那个」数词量词加成的标尺差，零硬编码词表。
+            let mut rev_ne = state.edges.iter().rev().filter(|e| !e.text.is_empty());
+            if let Some(last_e) = rev_ne.next() {
+                let verb_ge: Option<(&str, &str, bool)> = if !last_e.is_fuzzy
+                    && last_e.text == "个"
+                {
+                    rev_ne.next().and_then(|v_e| {
+                        (!v_e.is_fuzzy
+                            && v_e.kind == EdgeKind::ChineseChar
+                            && v_e.syllable_count == 1
+                            && paid_isolated_char_tax(v_e)
+                            && !v_e.text.chars().next().is_some_and(|c| {
+                                crate::lattice::is_pure_numeral_char(c)
+                                    || matches!(
+                                        c,
+                                        '这' | '那' | '哪' | '每' | '各' | '某' | '几' | '上'
+                                            | '下' | '前' | '后' | '同' | '单' | '首' | '另' | '好'
+                                    )
+                            }))
+                        .then_some((v_e.text.as_str(), v_e.code_key.trim_matches('\''), true))
+                    })
+                } else if !last_e.is_fuzzy
+                    && last_e.kind == EdgeKind::ChineseWord
+                    && last_e.syllable_count == 2
+                    && last_e.text.chars().count() == 2
+                    && last_e.text.ends_with('个')
+                {
+                    let v_str = &last_e.text[..last_e.text.len() - '个'.len_utf8()];
+                    let v_ok = v_str.chars().next().is_some_and(|c| {
+                        !crate::lattice::is_pure_numeral_char(c)
+                            && !matches!(
+                                c,
+                                '这' | '那' | '哪' | '每' | '各' | '某' | '几' | '上' | '下'
+                                    | '前' | '后' | '同' | '单' | '首' | '另' | '好' | '大' | '小'
+                                    | '高' | '矮' | '挨' | '逐' | '真'
+                            )
+                    });
+                    v_ok.then(|| {
+                        let v_syl = last_e
+                            .code_key
+                            .trim_matches('\'')
+                            .split_once('\'')
+                            .map(|(s, _)| s)
+                            .unwrap_or("");
+                        (v_str, v_syl, false)
+                    })
+                } else {
+                    None
+                };
+                if let Some((v_str, v_syl, is_split_v_ge)) = verb_ge {
+                    let tail2 = w
+                        .char_indices()
+                        .rev()
+                        .nth(1)
+                        .map(|(idx, _)| &w[idx..])
+                        .unwrap_or(w);
+                    let direct_vo_bg = lexicon
+                        .bigram_bonus(v_str, w)
+                        .max(if tail2 != w {
+                            lexicon.bigram_bonus(v_str, tail2)
+                        } else {
+                            0.0
+                        });
+                    let lex_vo_attested = if direct_vo_bg >= 0.80 {
+                        true
+                    } else if !v_syl.is_empty() {
+                        // 核验 `V + 尾2字首字`（如 `起 + 名` ← `起名`、`见 + 面`）是否收录为词库高频双字词
+                        let target_ch = tail2.chars().next();
+                        let target_syl = if tail2 != w {
+                            edge.code_key
+                                .trim_matches('\'')
+                                .split('\'')
+                                .nth(1)
+                                .unwrap_or("")
+                        } else {
+                            edge.code_key
+                                .trim_matches('\'')
+                                .split('\'')
+                                .next()
+                                .unwrap_or("")
+                        };
+                        if let (Some(tc), false) = (target_ch, target_syl.is_empty()) {
+                            let syl_trie = lexicon.syllable_trie();
+                            let want_len = v_str.len() + tc.len_utf8();
+                            syl_trie
+                                .advance_node(0, v_syl)
+                                .and_then(|n1| syl_trie.advance_node(n1, "'"))
+                                .and_then(|n2| syl_trie.advance_node(n2, target_syl))
+                                .is_some_and(|n3| {
+                                    syl_trie.exact_entries(n3).iter().any(|id| {
+                                        let e = lexicon.entry(id);
+                                        let et = e.text();
+                                        et.len() == want_len
+                                            && et.starts_with(v_str)
+                                            && et.ends_with(tc)
+                                            && e.cost() < 12.2
+                                    })
+                                })
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    };
+                    if lex_vo_attested {
+                        bonus += if is_split_v_ge { 3.60 } else { 2.40 };
+                        direct_evidence += 1.45;
+                    }
                 }
             }
         }
@@ -1037,6 +1175,125 @@ pub(super) fn grammar_transition_bonus<'a>(
         }
     }
 
+    // 0c4. 句中改期构式前移至 Beam 转移期：
+    //      1) `[可改期主语] + (副词) + 改/改到/... + [日程时间词/时间/日期]`（以及重括切分 `改下/改这/改本 + 周/月/...`）：
+    //         在到达时间词时即刻退还单字「改」与拆段副词的结构税（与 `clause_end_support` 严格去重，零双重计分），
+    //         避免九宫格中途被「还(hai)/海峡/海狗/该州」挤死，并天然覆盖「快递改明天送了」「周一改周二了」「快递又改时间了」。
+    //      2) `怎么/咋/如何/怎样 + 改 + [词库实证修改/更改对象名词]`（如「快递怎么改地址」「咋改地址」）：
+    //         零硬编码名词表，直接以 `bg("修改", w)` / `bg("更改", w)` 校验合法修改对象。
+    if !has_common_exact_whole_word
+        && !edge.is_fuzzy
+        && !w.is_ascii()
+        && edge.kind != EdgeKind::AbbrevPinyin
+        && edge.pronunciation_hint.is_none()
+        && edge.code_key.bytes().filter(|&b| b != b'\'').count() == edge.end.saturating_sub(edge.start)
+    {
+        let mut rev_ne = state.edges.iter().rev().filter(|e| !e.text.is_empty());
+        if let Some(prev_e) = rev_ne.next() {
+            let prev_exact_full = !prev_e.is_fuzzy
+                && prev_e.kind != EdgeKind::AbbrevPinyin
+                && prev_e.pronunciation_hint.is_none()
+                && prev_e.code_key.bytes().filter(|&b| b != b'\'').count()
+                    == prev_e.end.saturating_sub(prev_e.start);
+            if prev_exact_full {
+                let verb = prev_e.text.as_str();
+                let is_rebracketed_change = verb
+                    .strip_prefix('改')
+                    .is_some_and(|carry| is_split_schedule_time(carry, w));
+                let is_fused_change = matches!(verb, "改到" | "改成" | "换到" | "推到" | "定在" | "挪到")
+                    || verb.strip_suffix('改').is_some_and(is_change_adverb);
+                let matches_time = is_reschedule_target(w) && (verb == "改" || is_fused_change);
+                if matches_time || is_rebracketed_change {
+                    let before_verb = rev_ne.next().map(|e| e.text.as_str());
+                    let (split_adv, subj) = if (verb == "改" || is_rebracketed_change)
+                        && before_verb.is_some_and(is_change_adverb)
+                    {
+                        let s = rev_ne
+                            .next()
+                            .map(|e| e.text.as_str())
+                            .or_else(|| (!active_context.is_empty()).then_some(active_context));
+                        (true, s)
+                    } else {
+                        let s = before_verb
+                            .or_else(|| (!active_context.is_empty()).then_some(active_context));
+                        (false, s)
+                    };
+                    if let Some(subject) = subj {
+                        if is_reschedulable_pair(subject, w) {
+                            let relief = if is_rebracketed_change {
+                                if split_adv {
+                                    5.80
+                                } else if w.chars().count() == 1 {
+                                    4.35
+                                } else {
+                                    2.40
+                                }
+                            } else if verb == "改" {
+                                if split_adv { 7.50 } else { 4.35 }
+                            } else {
+                                2.85
+                            };
+                            bonus += relief;
+                        }
+                    }
+                } else if verb == "改"
+                    && edge.kind == EdgeKind::ChineseWord
+                    && edge.syllable_count == 2
+                {
+                    let before_verb = rev_ne
+                        .next()
+                        .map(|e| e.text.as_str())
+                        .or_else(|| (!active_context.is_empty()).then_some(active_context));
+                    if before_verb.is_some_and(ends_with_how)
+                        && (lexicon.bigram_bonus("修改", w) >= 0.80
+                            || lexicon.bigram_bonus("更改", w) >= 0.80)
+                    {
+                        bonus += 2.60;
+                        direct_evidence += 1.45;
+                    }
+                }
+
+                // 0c5. 口语疑问词「咋」+ 动作动词（Beam 转移期退还单字孤立税并复用同义词「怎么」的百万级 Bigram 统计）：
+                //      彻底消除九宫格下同键 `92` 的「呀/压/鸭/哑/娃」凭 1.75 虚词步长与跨界词提前淘汰「咋+动词」；
+                //      严格要求「咋」位于句首或主语/指代/副词后，且后词经「怎么」Bigram 或动作动词统计实证，不误伤「杂技/杂志」。
+                if verb == "咋" && prev_e.code_key == "za" {
+                    let prev2_e = rev_ne.next();
+                    let valid_how_pos = prev_e.start == 0
+                        || prev2_e.is_some_and(|p2| {
+                            !p2.is_fuzzy
+                                && (p2.text.chars().count() >= 2
+                                    || matches!(
+                                        p2.text.as_str(),
+                                        "这" | "那" | "我" | "你" | "他" | "她" | "它" | "谁"
+                                            | "就" | "都" | "也" | "又" | "还"
+                                    ))
+                        });
+                    if valid_how_pos {
+                        let zenme_bg = lexicon.bigram_bonus("怎么", w);
+                        let is_pred_after_za = zenme_bg >= 0.65
+                            || is_attested_action_verb(lexicon, w)
+                            || lexicon.bigram_bonus(w, "了") >= 0.65;
+                        if edge.end == n && edge.syllable_count == 2 && is_parcel_question("咋", w) {
+                            bonus += 1.50 + 2.10;
+                        } else if edge.kind == EdgeKind::ChineseWord
+                            && edge.syllable_count == 2
+                            && is_pred_after_za
+                        {
+                            let transfer = (zenme_bg - direct_lex_bg).clamp(0.0, 1.50);
+                            bonus += 1.50 + transfer;
+                        } else if edge.kind == EdgeKind::ChineseChar
+                            && edge.syllable_count == 1
+                            && zenme_bg >= 0.85
+                        {
+                            let transfer = (zenme_bg - direct_lex_bg).clamp(0.0, 1.50);
+                            bonus += 1.50 + transfer;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     // 0d. 现代汉语「把字句」处置/致使构式句法约束与轻动词词库三元组校验（如「你把我整糊涂了」「你把我整无语了」「把事情整复杂了」）：
     //     1) 禁止跨语块破句粘连：`把 / 你把 / 他把` 之后紧接的代词必然充当 `把` 的受事宾语，绝不能越界与后方动词/副词粘连成主谓块
     //        （如 `*你把 + [我正]`、`*你把 + [我真(纠错)]`、`*你把 + [我告]`）；仅保留复数/领属/机构亲属定中块（`我们/我的/我家/我国`）；
@@ -1197,8 +1454,8 @@ pub(super) fn grammar_transition_bonus<'a>(
                 bonus += 3.35;
             }
         } else if n >= 7 && !edge.is_fuzzy {
-            if prev_is_numeral && edge_is_single_meas {
-                bonus += 1.65;
+            if (prev_is_numeral || prev_word == "几") && edge_is_single_meas {
+                bonus += if prev_word == "几" { 3.15 } else { 1.65 };
             } else if prev_is_single_meas
                 && state
                     .edges
@@ -1300,9 +1557,9 @@ pub(super) fn grammar_transition_bonus<'a>(
                 "一" | "两" | "三" | "四" | "五" | "几" | "这" | "那" | "每" | "大" | "小" | "火" | "刀" | "手"
             )
         {
-            // 处所方位词后句末孤立「把」（如 `*文件夹里把`、`*花园里把`）绝不成句，加大句末惩罚防止进池被模型误选
+            // 处所方位词后句末孤立「把」（如 `*文件夹里把`、`*花园里把`、`*合同里把`）绝不成句，加大句末惩罚防止进池被模型误选
             bonus -= if prev_word.ends_with(['里', '中', '内', '上', '下']) {
-                2.85
+                4.20
             } else {
                 1.65
             };
@@ -1352,10 +1609,11 @@ pub(super) fn grammar_transition_bonus<'a>(
             "现在" | "先" | "稍后" | "以后" | "回头" | "明天" | "下次" | "改天" | "等会"
                 | "一会儿" | "之后" | "后来" | "然后" | "接着" | "不妨" | "不如" | "还要"
                 | "还得" | "需要" | "可以" | "应该" | "决定" | "准备" | "重新" | "继续"
-        ) || state
-            .edges
-            .iter()
-            .any(|e| matches!(e.text.as_str(), "先" | "首先" | "稍后" | "回头" | "等会"))
+        ) || is_future_schedule_time(prev_word)
+            || state
+                .edges
+                .iter()
+                .any(|e| matches!(e.text.as_str(), "先" | "首先" | "稍后" | "回头" | "等会"))
         {
             bonus += 1.45;
         } else if matches!(prev_word, "你" | "我" | "他" | "她" | "我们" | "你们" | "咱们" | "大家")
@@ -1367,6 +1625,10 @@ pub(super) fn grammar_transition_bonus<'a>(
         if prev_word.ends_with('在') {
             // 抑制「现在 + 在」「现在 + 在研究」这类叠字进行体粘连（但豁免「在开会/在上班/在吃饭/在睡觉/在家里/在路上」）
             bonus -= if is_zai_verb_phrase { 2.65 } else { 0.95 };
+        } else if is_zai_verb_phrase && is_future_schedule_time(prev_word) {
+            // 明确将来时间词（下周/明天/后天/下个月/明年）后不能接进行体融合块「在+非处所动词」（如 `*下周在讨论`），
+            // 处所「在公司/在家里」与高频活动「在开会」已由 `is_zai_verb_phrase` 豁免。
+            bonus -= 2.20;
         }
     }
 

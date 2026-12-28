@@ -11,28 +11,77 @@ struct AIChoiceView: View {
     var body: some View {
         Form {
             Section {
-                ForEach(IMESettings.AIMode.allCases, id: \.self) { mode in
+                NavigationLink("语音输入") { VoiceSettingsView() }
+            }
+            Section("本地选词引擎") {
+                ForEach(IMESettings.AIMode.allCases.filter { $0 != .nova }, id: \.self) { mode in
                     modeRow(mode)
                 }
-            } header: {
-                Text("选词方式")
-            } footer: {
-                Text("AI 选词在你打字时，把最可能想打的词排到前面。改动立即保存，键盘下次出现时生效。")
+                ForEach(NovaModel.all, id: \.id) { novaModelRow($0) }
             }
-
             switch settings.settings.aiMode {
             case .off:
-                Section {
-                    Text("键盘只按词频和规则排序候选，不调用任何模型。")
-                        .font(.subheadline)
-                }
+                EmptyView()
             case .apple:
                 AppleModelSection()
             case .local:
                 LocalModelSection()
+            case .nova:
+                Section {
+                    DisclosureGroup("Nova 高级设置") {
+                        Picker("树容量", selection: settings.binding(\.novaTreeCap)) {
+                            ForEach(IMESettings.NovaTreeCap.allCases, id: \.self) { cap in
+                                Text(cap.quickTitle).tag(cap)
+                            }
+                        }
+                        Text("树容量越大，长句耗用内存越多。推荐 1024。")
+                        Button("重启 Nova 模型") { settings.update { $0.novaRestartID = UUID() } }
+                        Text("键盘未打开时下次加载生效。")
+                    }
+                }
+            }
+            Section {
+                Toggle("云端异步重排（可与本地模型叠加）", isOn: settings.binding(\.cloudRerankEnabled))
+            } header: {
+                Text("OpenAI 兼容 API")
+            } footer: {
+                Text("开启后，输入至少 4 个音节且停顿时，会向服务商发送拼音和前 10 个候选，不发送上文。需允许完全访问。")
+            }
+            if settings.settings.cloudRerankEnabled {
+                CloudSection(draft: settings.settings).id(settings.cloudRevision)
             }
         }
-        .navigationTitle("AI 选词")
+        .navigationTitle("AI 与语音")
+    }
+
+    private func novaModelRow(_ model: NovaModel) -> some View {
+        let selectedID = settings.settings.novaModelID ?? NovaModel.lite.id
+        let selected = settings.settings.aiMode == .nova && selectedID == model.id
+        let ready = model.isReady
+        return Button {
+            settings.update { $0.novaModelID = model.id; $0.aiMode = .nova }
+        } label: {
+            HStack(alignment: .top, spacing: 12) {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .font(.title3)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(model.title).font(.headline).foregroundStyle(.primary)
+                    Text(model.note).font(.footnote).foregroundStyle(.secondary)
+                    if !ready {
+                        Text("当前构建未内置 \(model.modelFileName)")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(!ready)
+        .accessibilityIdentifier("nova-model-\(model.id)")
+        .accessibilityAddTraits(selected ? .isSelected : [])
     }
 
     private func modeRow(_ mode: IMESettings.AIMode) -> some View {
@@ -62,14 +111,16 @@ struct AIChoiceView: View {
         case .off: return "关闭"
         case .apple: return "Apple 端侧模型"
         case .local: return "本地模型"
+        case .nova: return "星语 Nova（内置）"
         }
     }
 
     static func summary(_ mode: IMESettings.AIMode) -> String {
         switch mode {
-        case .off: return "只按规则选词，不使用任何模型。"
+        case .off: return "本地仅使用词库和规则，不影响云端重排。"
         case .apple: return "用系统自带的 Apple 智能模型。不用下载，几乎不占键盘内存；需要支持 Apple 智能的设备。实测选词不如本地模型准，每次约等半秒。"
         case .local: return "下载一个开源小模型，在键盘里运行。要下载约 400–500 MB，键盘运行时多占 50–80 MB 内存；实测选词更准，约 0.1 秒出结果。"
+        case .nova: return "星语 Nova Lite 直接内置在键盘里，无需下载和联网，自签也能用。逐字 beam 整句生成，准确率比本地 Qwen 更高。"
         }
     }
 }
@@ -290,5 +341,114 @@ private struct ModelRow: View {
         case .insufficientSpace(let needed, let available):
             spaceAlert = "下载「\(model.title)」需要约 \(ByteFormat.string(needed))（含余量），这台设备上只剩 \(ByteFormat.string(available))。清理一些空间后再试。"
         }
+    }
+}
+
+private struct CloudSection: View {
+    @EnvironmentObject private var store: SettingsStore
+    @State var draft: IMESettings
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var pending: Task<Void, Never>?
+    @State private var dirty = false
+
+    private func saveDraft() {
+        pending?.cancel()
+        guard dirty else { return }
+        dirty = false
+        store.update {
+            $0.cloudProvider = draft.cloudProvider
+            $0.cloudBaseURL = draft.cloudBaseURL
+            $0.cloudAPIKey = draft.cloudAPIKey
+            $0.cloudModel = draft.cloudModel
+            $0.cloudTimeoutMs = draft.cloudTimeoutMs
+        }
+    }
+
+    private func edited() {
+        dirty = true
+        result = ""
+        pending?.cancel()
+        pending = Task { @MainActor in
+            do { try await Task.sleep(for: .milliseconds(300)) } catch { return }
+            saveDraft()
+        }
+    }
+    @State private var testing = false
+    @State private var result = ""
+    @AppStorage("customCloudBaseURL") private var customURL = ""
+    @AppStorage("customCloudModel") private var customModel = ""
+
+    private func field(_ path: WritableKeyPath<IMESettings, String>) -> Binding<String> {
+        Binding(get: { draft[keyPath: path] }, set: { value in
+            if path == \.cloudBaseURL && value != draft.cloudBaseURL { draft.cloudAPIKey = "" }
+            if path != \.cloudAPIKey { draft.cloudProvider = "custom" }
+            draft[keyPath: path] = value
+            edited()
+        })
+    }
+
+    private func preset(_ id: String, _ title: String, _ url: String, _ model: String) -> some View {
+        Button {
+            let old = draft
+            if old.cloudProvider == "custom" {
+                if id == "custom" { return }
+                customURL = old.cloudBaseURL
+                customModel = old.cloudModel
+            }
+            if draft.cloudBaseURL != url { draft.cloudAPIKey = "" }
+            draft.cloudProvider = id
+            draft.cloudBaseURL = url
+            draft.cloudModel = model
+            edited()
+        } label: {
+            HStack {
+                Text(title)
+                Spacer()
+                if draft.cloudProvider == id { Image(systemName: "checkmark") }
+            }
+        }
+    }
+
+    var body: some View {
+        Section("服务商") {
+            preset("zhipu", "智谱免费", "https://open.bigmodel.cn/api/paas/v4", "glm-4-flash")
+            preset("siliconflow", "硅基流动 SiliconFlow", "https://api.siliconflow.cn/v1", "Qwen/Qwen2.5-7B-Instruct")
+            preset("gemini", "Gemini", "https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash-lite")
+            preset("custom", "自建中转", customURL, customModel)
+        }
+        .disabled(testing)
+        Section {
+            TextField("Base URL（HTTPS）", text: field(\.cloudBaseURL)).keyboardType(.URL)
+            SecureField("API Key", text: field(\.cloudAPIKey))
+            TextField("Model", text: field(\.cloudModel))
+            Picker("云端超时", selection: $draft.cloudTimeoutMs) {
+                ForEach(IMESettings.cloudTimeoutOptions, id: \.self) { ms in
+                    Text("\(String(ms)) ms").tag(ms)
+                }
+            }
+            .onChange(of: draft.cloudTimeoutMs) { edited() }
+            Button(testing ? "测试中…" : "测试连接") {
+                saveDraft()
+                testing = true
+                result = ""
+                Task {
+                    defer { testing = false }
+                    do {
+                        let ms = try await CloudReranker.testConnection(settings: draft)
+                        result = "连接成功 · \(ms) ms"
+                    } catch {
+                        result = "连接失败：\(error.localizedDescription)"
+                    }
+                }
+            }
+            if !result.isEmpty { Text(result).font(.footnote) }
+        } footer: {
+            Text("请在系统设置中为键盘开启「允许完全访问」才可联网。密钥保存在共享设置文件中，修改地址会清空密钥。仅使用可信服务。")
+        }
+        .textInputAutocapitalization(.never)
+        .autocorrectionDisabled()
+        .onChange(of: scenePhase) { _, phase in if phase != .active { saveDraft() } }
+        .onDisappear { saveDraft() }
+        .disabled(testing)
     }
 }

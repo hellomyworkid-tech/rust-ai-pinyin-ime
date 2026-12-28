@@ -1,0 +1,23 @@
+LIBRARY ime_llm_shim
+EXPORTS
+    ime_llm_abi_version
+    ime_llm_load
+    ime_llm_resolve_limits
+    ime_llm_free
+    ime_llm_release_context
+    ime_llm_restore_context
+    ime_llm_context_released
+    ime_llm_n_vocab
+    ime_llm_n_ctx
+    ime_llm_n_batch
+    ime_llm_n_seq_max
+    ime_llm_n_outputs_max
+    ime_llm_n_threads
+    ime_llm_set_abort_callback
+    ime_llm_tokenize
+    ime_llm_kv_clear
+    ime_llm_kv_seq_rm
+    ime_llm_kv_seq_cp
+    ime_llm_decode
+    ime_llm_logprobs
+    ime_llm_phys_footprint

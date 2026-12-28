@@ -1,6 +1,8 @@
 import SwiftUI
 
 struct AboutView: View {
+    @State private var diagnostics: DiagnosticsSnapshot?
+
     private var version: String {
         let info = Bundle.main.infoDictionary
         let short = info?["CFBundleShortVersionString"] as? String ?? "?"
@@ -15,16 +17,60 @@ struct AboutView: View {
             }
 
             Section {
-                Text("你打的字只在这台设备上处理。键盘不使用网络，不收集、不上传任何输入内容；就算你打开了「允许完全访问」，也一样。")
-                Text("AI 选词用的是 Apple 自带的端侧模型，或者你自己下载到手机里的本地模型，都在设备上运行。")
-                Text("这个 App 只在下载文件时联网：第一次打开时从 GitHub 下载完整词库；你主动点「下载」时，从模型发布方的服务器下载本地模型。下载时不会发送你打的任何内容。")
+                Text("默认在本机选词。仅在启用云端选词并允许完全访问后，键盘会把拼音和前 10 个候选发送到指定的服务商。请查看该服务商的隐私政策。")
+                Text("云端语音识别发送录音，云端润色发送转写文字。App 下载及测试连接时会联网；测试仅发送固定文字或静音。")
+                if let privacyURL = URL(string: "https://hellomyworkid-tech.github.io/rust-ai-pinyin-ime/privacy.html") {
+                    Link("查看完整隐私政策", destination: privacyURL)
+                }
+                if let supportURL = URL(string: "https://hellomyworkid-tech.github.io/rust-ai-pinyin-ime/support.html") {
+                    Link("使用指南与技术支持", destination: supportURL)
+                }
             } header: {
                 Text("隐私")
             }
 
             Section {
-                credit("雾凇拼音 rime-ice", role: "完整词库的来源（第一次打开时下载，不在安装包里）", license: "GPL-3.0",
+                if let snap = diagnostics {
+                    LabeledContent("当前词库", value: snap.lexiconKind)
+                    LabeledContent("选词路线", value: snap.aiRoute)
+                    if let p50 = snap.decodeP50Ms, let p95 = snap.decodeP95Ms {
+                        LabeledContent(
+                            "按键首帧解码",
+                            value: String(format: "P50 %.1f ms · P95 %.1f ms（%d 次）", p50, p95, snap.totalKeystrokes)
+                        )
+                    }
+                    if let p50 = snap.aiWaitP50Ms, let p95 = snap.aiWaitP95Ms {
+                        LabeledContent(
+                            "AI 异步重排",
+                            value: String(format: "P50 %.0f ms · P95 %.0f ms（%d 次）", p50, p95, snap.totalAIWaits)
+                        )
+                    }
+                    if let pct = snap.spaceHitRatePercent {
+                        LabeledContent(
+                            "空格命中重排",
+                            value: "\(snap.spaceHitRefreshed) / \(snap.spaceCommits)（\(pct)%）"
+                        )
+                    }
+                    Button("清除本地统计", role: .destructive) {
+                        DiagnosticsSnapshot.clear()
+                        diagnostics = nil
+                    }
+                } else {
+                    Text("使用键盘输入并收起后，这里会显示最近一次会话的匿名耗时与词库 / 模型状态。")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                }
+            } header: {
+                Text("本地性能诊断")
+            } footer: {
+                Text("仅在本机记录纯数字耗时与状态（需开启「允许完全访问」供 App 读取），绝不记录任何输入文字、拼音、候选词或上文。")
+            }
+
+            Section {
+                credit("雾凇拼音 rime-ice", role: "完整词库的词表来源（第一次打开时下载，不在安装包里）", license: "GPL-3.0",
                        url: "https://github.com/iDvel/rime-ice")
+                credit("Fcitx5 libime 中文语言模型", role: "完整词库的统计二元语法来源（随完整词库下载，不在安装包里）", license: "LGPL-2.1+",
+                       url: "https://github.com/fcitx/libime")
                 credit("Android 拼音输入法词库", role: "基础词库（完整词库下完之前用）", license: "Apache-2.0",
                        url: "https://android.googlesource.com/platform/packages/inputmethods/PinyinIME")
                 credit("Unicode CLDR", role: "候选里的表情和它们的中文名", license: "Unicode-3.0",
@@ -33,6 +79,10 @@ struct AboutView: View {
                        url: "https://github.com/ggml-org/llama.cpp")
                 credit("通义千问 Qwen", role: "本地模型（Qwen2.5、Qwen3）", license: "Apache-2.0",
                        url: "https://huggingface.co/Qwen")
+                credit("SenseVoice.cpp", role: "本地离线语音模型的推理引擎", license: "MIT",
+                       url: "https://github.com/lovemefan/SenseVoice.cpp")
+                credit("FunAudioLLM SenseVoiceSmall", role: "本地离线语音识别模型（按需下载）", license: "FunASR Model License v1.1",
+                       url: "https://huggingface.co/FunAudioLLM/SenseVoiceSmall")
             } header: {
                 Text("开源致谢")
             }
@@ -46,6 +96,9 @@ struct AboutView: View {
             }
         }
         .navigationTitle("关于")
+        .onAppear {
+            diagnostics = DiagnosticsSnapshot.load()
+        }
     }
 
     private func credit(_ name: String, role: String, license: String, url: String) -> some View {
@@ -77,6 +130,8 @@ struct LicenseText: Identifiable {
         LicenseText(title: "Android 拼音输入法词库（Apache-2.0）", resource: "AOSP-PinyinIME-NOTICE"),
         LicenseText(title: "Unicode CLDR（Unicode License v3）", resource: "Unicode-CLDR-LICENSE"),
         LicenseText(title: "llama.cpp（MIT）", resource: "llama.cpp-LICENSE"),
+        LicenseText(title: "Qwen2.5 语音整理适配器（Apache-2.0）", resource: "Qwen2.5-LICENSE"),
+        LicenseText(title: "SenseVoice 离线语音（MIT / FunASR v1.1）", resource: "SenseVoice-LICENSE"),
     ]
 
     var text: String {

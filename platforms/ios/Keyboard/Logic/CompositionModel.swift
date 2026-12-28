@@ -15,7 +15,7 @@ struct CompositionModel: Equatable {
     /// 滚动条应当露出的音节下标：有点选或正在改写的音节时跟随它；句中光标时跟随光标所在音节；在句尾正常输入时为 nil
     let scrollFocusIndex: Int?
 
-    init(view: IMEView) {
+    init(view: IMEView, display: IMESettings.SyllableDisplay = .keys) {
         let pinned = Self.pinnedSyllables(spans: view.syllableSpans, parts: view.fullSentenceParts)
         let activeFlags = view.syllableSpans.enumerated().map { i, span in
             if view.activeSyllableIndex == i { return true }
@@ -25,7 +25,10 @@ struct CompositionModel: Equatable {
             return false
         }
         syllables = view.syllableSpans.enumerated().map { i, span in
-            Syllable(code: span.codeKey, isActive: activeFlags[i], isPinned: pinned[i])
+            Syllable(
+                code: Self.code(for: span, display: display, rawInput: view.rawInput),
+                isActive: activeFlags[i],
+                isPinned: pinned[i])
         }
         sentence = Self.highlightedSentenceParts(
             spans: view.syllableSpans,
@@ -40,6 +43,37 @@ struct CompositionModel: Equatable {
         } else {
             scrollFocusIndex = nil
         }
+    }
+
+    /// 音节栏显示用户实际敲的按键还是对应全拼；双拼下两者不同，全拼下相同。
+    ///
+    /// 不能直接用 `span.codeKey` 当「输入按键」：双拼下它可能是候选解码后的全拼展开
+    /// （Rust 侧注释也明确写了这一点）。真正可靠的按键串是 `view.rawInput`，按 span
+    /// 在输入串里的字节区间切片；老引擎 / 老 fixture 没有 rawInput 时才退回 codeKey。
+    private static func code(
+        for span: IMESpan,
+        display: IMESettings.SyllableDisplay,
+        rawInput: String?
+    ) -> String {
+        let typedKeys = Self.typedKeys(for: span, rawInput: rawInput) ?? span.codeKey
+        switch display {
+        case .keys:
+            return typedKeys
+        case .pinyin:
+            guard let pinyin = span.pinyin, !pinyin.isEmpty else { return typedKeys }
+            return pinyin
+        }
+    }
+
+    /// 从原始按键串里按 `[start, end)` 字节区间切出这一段的真实按键。
+    /// 输入串是 ASCII 字母 / 隔音符，但仍按 UTF-8 偏移切，避免以后支持非 ASCII 时越界。
+    private static func typedKeys(for span: IMESpan, rawInput: String?) -> String? {
+        guard let raw = rawInput, span.start < span.end, span.end <= raw.utf8.count else { return nil }
+        guard let start = raw.utf8.index(raw.startIndex, offsetBy: span.start, limitedBy: raw.endIndex),
+              let end = raw.utf8.index(raw.startIndex, offsetBy: span.end, limitedBy: raw.endIndex) else {
+            return nil
+        }
+        return String(raw[start..<end])
     }
 
     /// 在整句原有的已选定分段之上，把当前点选或正在原处改写的音节（activeSyllables 为 true）

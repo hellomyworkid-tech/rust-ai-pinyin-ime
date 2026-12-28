@@ -48,6 +48,9 @@ struct IMESpan: Decodable, Equatable {
     let text: String
     /// 这一段的拼音 / 英文编码
     let codeKey: String
+    /// 这一段对应的全拼（双拼下 `codeKey` 是按键 `ua`，这里是 `sha`；全拼模式下两者相同）。
+    /// 老版本录的 fixture 里没有这个字段，所以是可选的
+    var pinyin: String? = nil
 }
 
 /// 一个候选，对应 Rust 侧的 Candidate（只解码界面用得到的字段）
@@ -98,6 +101,42 @@ struct IMEByteRange: Decodable, Equatable {
     }
 }
 
+/// 九宫格（T9）音节筛选栏中的一个候选音节，对应 Rust 侧 T9SyllableOption
+struct IMET9Syllable: Decodable, Equatable {
+    let syllable: String
+    let start: Int
+    let end: Int
+    let isLocked: Bool
+}
+
+/// 星语式词块的一个备选。`from` 是句内字符下标，交给引擎时要夹在所属词块的 start..end 内。
+struct IMECandidateAlternative: Decodable, Equatable {
+    let text: String
+    let confidence: Float
+    let from: Int?
+}
+
+/// 星语式词块。语义色由绑定决定，界面不要自己算置信度。
+/// 经典候选下引擎输出空数组，界面走原候选栏路径即可。
+struct IMECandidateBlock: Decodable, Equatable {
+    let text: String
+    let start: Int
+    let end: Int
+    let confidence: Float
+    let pinned: Bool
+    let focused: Bool
+    let corrected: Bool
+    let uncertain: Bool
+    var alternatives: [IMECandidateAlternative] = []
+}
+
+/// 个人词条（键盘「添加词条」管理界面用）：编码、词文本（保留大小写）、上屏次数
+struct IMEUserWord: Decodable, Equatable {
+    let code: String
+    let text: String
+    let count: Int
+}
+
 /// 界面渲染所需的全部状态，对应 Rust 侧 CandidateWindowViewModel 的 JSON。
 /// 用 JSONDecoder.keyDecodingStrategy = .convertFromSnakeCase 解码。
 struct IMEView: Decodable, Equatable {
@@ -105,11 +144,21 @@ struct IMEView: Decodable, Equatable {
     var visible = false
     /// 预编辑串（已按音节加分隔）
     var preeditText = ""
+    /// 用户真正敲进去的原始按键串。双拼下 `syllableSpans[].codeKey` 可能是展开后的全拼，
+    /// 要显示输入按键必须按 span 的字节区间从这里切；老 fixture 没有这个字段，所以是可选的。
+    var rawInput: String? = nil
     var pageIndex = 0
     var pageSize = 0
     var totalCandidates = 0
     /// 当前页的候选
     var visibleCandidates: [IMECandidate] = []
+    /// 与 visibleCandidates 一一对应的星语式词块；经典候选下每项为空数组
+    var candidateBlocks: [[IMECandidateBlock]] = []
+    /// 星语整句短词内联备选完整池（单块短词、句尾总览态，不按浮层 6 个/页切片）；
+    /// 旧引擎可能缺省该字段，此时回退到首选词块自带的 alternatives。
+    var novaInlineAlts: [IMECandidateAlternative]?
+    /// 星语焦点块完整备选池（未分页、去重），供竖条备选栏本地按 6 个/页翻页与前后页预览
+    var novaFocusAltPool: [IMECandidateAlternative]?
     /// 当前页内的高亮下标
     var selectedCandidateIndex = 0
     /// 实时整句预览
@@ -123,10 +172,14 @@ struct IMEView: Decodable, Equatable {
     var activeSyllableIndex: Int?
     /// 触屏模式下正在原处改写的拼音字节区间；非 nil 时落在该区间内的音节及其对应文字标蓝，但候选保持整句
     var editedByteRange: IMEByteRange?
+    /// 九宫格（T9）模式下当前聚焦位置的可选拼音音节筛选列表；全键盘下为 nil
+    var t9Syllables: [IMET9Syllable]?
     /// AI 语境提示（调试 / 状态展示用）
     var aiSemanticHint = ""
     /// 续写建议（目前引擎侧未启用）
     var ghostTextPreview: String?
+
+    var effectiveT9Syllables: [IMET9Syllable] { t9Syllables ?? [] }
 
     static let idle = IMEView()
 }
@@ -145,11 +198,42 @@ protocol IMEEngine: AnyObject {
     func handle(_ key: IMEKey) -> IMEResult
     /// 点选候选。index 是全部候选里的下标（pageIndex * pageSize + 页内下标，与 candidates(from:count:) 的下标一致）
     func selectCandidate(at globalIndex: Int) -> IMEResult
+    /// 选整句面板里某个词块的备选。start/end 是词块在整句里的字符区间，
+    /// from 是备选起始下标（引擎会夹到 start..end），覆盖整段时直接上屏。
+    func pickNovaChoice(visibleIndex: Int, start: Int, end: Int, from: Int, text: String) -> IMEResult
+    /// 按词块覆盖的音节区间现算完整备选池（对齐星语 all_alternatives）。点开任意词块都调用，
+    /// 改词后再次点开能刷新并包含被替换掉的原词。start/end 是音节下标（与 CandidateBlockView 一致）。
+    func novaBlockAltPool(start: Int, end: Int) -> [IMECandidateAlternative]
     /// 取全部候选里的 [offset, offset + count)，不改变引擎状态（不翻页）。候选栏「加载更多」用它，
     /// 引擎始终停在第 0 页，空格上屏的就是用户看到的第一个候选。超出范围的部分不返回，空闲时返回空数组
     func candidates(from offset: Int, count: Int) -> [IMECandidate]
     /// 点击预编辑栏里的第 index 个音节，把拼音光标移过去
     func tapSyllable(at index: Int) -> IMEResult
+    /// 九宫格音节筛选栏点选音节：锁定（或再次点选解锁）[start, end) 为指定音节
+    func selectT9Syllable(_ syllable: String, start: Int, end: Int) -> IMEResult
+    /// 空闲态结合当前上文（Bigram + 个人词库 + 高频起手词）预测下一词联想列表
+    func predictNextWords(limit: Int) -> [String]
+    /// 只读判断第 index 个**当前页内**候选能否删掉个人记忆（长按候选先问「能不能删」）。
+    /// 系统词库自带的词没有个人记忆，返回 false——UI 据此不弹删除按钮。
+    func canForgetCandidate(atVisibleIndex index: Int) -> Bool
+    /// 删掉第 index 个**当前页内**候选对应的个人记忆（长按候选删词），删后引擎自己重算候选。
+    /// 返回是否真的删到了：系统词库自带的词删不掉，deleted 为 false（候选也不会变）
+    func forgetCandidate(atVisibleIndex index: Int) -> (deleted: Bool, view: IMEView)
+    /// 星语整句：只读判断词块 / 备选 `[start, end)` + `text` 是否有个人记忆可删（长按候选先问「能不能删」）
+    func canForgetNovaBlock(start: Int, end: Int, text: String) -> Bool
+    /// 星语整句：删掉词块 / 备选 `[start, end)` + `text` 的个人记忆并重算候选，返回是否删到与新视图
+    func forgetNovaBlock(start: Int, end: Int, text: String) -> (deleted: Bool, view: IMEView)
+    /// 清空全部个人记忆（词频、自造词、搭配、上文改选），系统词库不受影响；返回重算后的视图
+    func clearUserMemory() -> IMEView
+    /// 手动添加一条个人词条（键盘「添加词条」入口）。`text` 保留原样大小写（如 GitHub）；
+    /// 按主动改选权重写入并立即落盘。返回是否成功
+    @discardableResult
+    func addUserWord(code: String, text: String) -> Bool
+    /// 删除一条个人词条，返回是否真的删到了
+    @discardableResult
+    func removeUserWord(code: String, text: String) -> Bool
+    /// 列出全部个人词条（按最近使用倒序）
+    func listUserWords() -> [IMEUserWord]
     /// 把当前整句预览直接上屏。
     /// 引擎不处理标点：输入中途按标点时，由键盘先调用它上屏整句，再自己插入对应的中文标点
     /// （见 Tests/Fixtures/commit_with_punctuation.json：把 "," 当字符送进引擎只会并入拼音串）。
@@ -188,13 +272,56 @@ protocol IMEEngine: AnyObject {
     /// 在调用线程上做文件 I/O（通常只是一次 stat）
     @discardableResult
     func reloadUserDictionaryIfChanged() -> Bool
+    /// 导出个人词库中用于端侧语音识别偏置的词表
+    func voiceVocabulary(limit: Int) -> [String]
+    /// 用个人词库与系统词库对端侧语音识别结果做保守同音词纠错
+    func correctVoiceTranscript(_ text: String) -> String
     /// 加载 / 卸载进程内的本地模型。加载可能耗时数百毫秒，调用方放到后台队列
     func loadLocalModel(at url: URL) throws
     func unloadLocalModel()
     var isLocalModelLoaded: Bool { get }
+    /// 加载 / 卸载星语 Nova Lite（进程内 GPT-2 逐字 beam 整句生成）。
+    /// 与本地重排模型互斥：Rust 层加载时会先卸掉另一个。默认实现给不需要本地模型的 mock。
+    func loadNovaModel(model modelURL: URL, charmap charmapURL: URL, beamWidth: Int32, treeCap: Int32) throws
+    func unloadNovaModel()
+    var isNovaLoaded: Bool { get }
+    /// 显式清掉 Nova 前缀树（切模型 / 手动重启时调用；普通上屏 / 取消 Rust 已自动异步清）
+    func resetNovaTree()
+    /// 引擎当前是否正在等待异步 AI 重排结果（仅用于匿名聚合耗时统计）
+    var aiPending: Bool { get }
 }
 
 extension IMEEngine {
+    /// 默认返回空池；仅 RustEngine 覆盖为引擎现算的完整备选。
+    func novaBlockAltPool(start: Int, end: Int) -> [IMECandidateAlternative] { [] }
+    var aiPending: Bool { false }
     func compositionSnapshot() -> String? { nil }
     func restoreComposition(_ snapshot: String) -> IMEResult { .passThrough }
+    func selectT9Syllable(_ syllable: String, start: Int, end: Int) -> IMEResult { .passThrough }
+    func predictNextWords(limit: Int) -> [String] { [] }
+    func pickNovaChoice(visibleIndex: Int, start: Int, end: Int, from: Int, text: String) -> IMEResult {
+        .update(currentView())
+    }
+    func canForgetCandidate(atVisibleIndex index: Int) -> Bool { false }
+    func forgetCandidate(atVisibleIndex index: Int) -> (deleted: Bool, view: IMEView) {
+        (false, currentView())
+    }
+    func canForgetNovaBlock(start: Int, end: Int, text: String) -> Bool { false }
+    func forgetNovaBlock(start: Int, end: Int, text: String) -> (deleted: Bool, view: IMEView) {
+        (false, currentView())
+    }
+    func clearUserMemory() -> IMEView { currentView() }
+    @discardableResult
+    func addUserWord(code: String, text: String) -> Bool { false }
+    @discardableResult
+    func removeUserWord(code: String, text: String) -> Bool { false }
+    func listUserWords() -> [IMEUserWord] { [] }
+    func voiceVocabulary(limit: Int) -> [String] { [] }
+    func correctVoiceTranscript(_ text: String) -> String { text }
+    func loadNovaModel(model modelURL: URL, charmap charmapURL: URL, beamWidth: Int32, treeCap: Int32) throws {}
+    func unloadNovaModel() {}
+    var isNovaLoaded: Bool { false }
+    func resetNovaTree() {}
+    /// 将引擎移交后台线程异步销毁前，在主线程提前摘除回调与引用
+    func prepareForAsyncDispose() {}
 }

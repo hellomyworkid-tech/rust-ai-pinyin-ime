@@ -119,13 +119,19 @@ pub mod backend;
 mod engine;
 #[doc(hidden)]
 pub mod fake;
-#[cfg(feature = "llama")]
+#[cfg(any(feature = "llama", feature = "llama-dlopen"))]
 mod llama;
+mod nova_scorer;
+#[cfg(feature = "nova-tree")]
+mod nova_tree_scorer;
 mod scorer;
 pub mod text;
 
-pub use backend::{BackendLimits, BatchItem, CancelFlag, DecodeOutcome, LmBackend};
+pub use backend::{BackendLimits, BatchItem, CancelFlag, DecodeOutcome, GenerateOptions, LmBackend};
 pub use engine::ScoreStats;
+pub use nova_scorer::NovaLlmScorer;
+#[cfg(feature = "nova-tree")]
+pub use nova_tree_scorer::NovaTreeScorer;
 pub use scorer::{LlmOptions, LlmScorer};
 pub use text::{
     lm_context_tail, lm_context_tail_anchored, lm_scoring_prefix, lm_scoring_prefix_inprocess, lm_scoring_text,
@@ -155,11 +161,11 @@ pub enum LlmError {
 /// 当前进程的 `phys_footprint`（字节），即 iOS 对键盘扩展计内存上限时使用的口径。
 /// 仅在启用 `llama` 特性的 Apple 平台上可用，其它情况返回 `None`。
 pub fn phys_footprint_bytes() -> Option<u64> {
-    #[cfg(feature = "llama")]
+    #[cfg(any(feature = "llama", feature = "llama-dlopen"))]
     {
         llama::phys_footprint_bytes()
     }
-    #[cfg(not(feature = "llama"))]
+    #[cfg(not(any(feature = "llama", feature = "llama-dlopen")))]
     {
         None
     }

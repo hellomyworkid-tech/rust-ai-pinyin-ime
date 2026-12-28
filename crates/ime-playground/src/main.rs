@@ -382,6 +382,7 @@ fn run_interactive_repl(
                 &core.lexicon,
                 &core.fuzzy_config,
                 core.shuangpin,
+                &core.user_dict,
             );
             for (pos, edges) in lat.edges_from.iter().enumerate() {
                 for e in edges {

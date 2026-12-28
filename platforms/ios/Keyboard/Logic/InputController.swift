@@ -26,20 +26,114 @@ final class InputController {
     private(set) var view = IMEView.idle
     private(set) var pager = CandidatePager()
     private(set) var context = ContextTracker()
+    /// 折叠屏展开态九宫格空闲时左侧多行候选面板展示的上下文联想 / 高频起手词
+    private(set) var idlePredictions: [String] = []
+    private var lastIdlePredictionKey: String?
 
     /// 状态变了（视图、模式），界面据此重画
     var onChange: (() -> Void)?
+
+    /// 原样输入模式（「添加词条」录入面板的**编码**栏用）：字母 / 数字 / 标点直接写进 `output`，
+    /// 不进中文解码，也不产生候选。编码是纯 ASCII（如 `github`、`shurufa`），走拼音解码只会
+    /// 变成汉字，没法当编码用。
+    var insertsRawText = false
     /// 引擎建好时通知外面（接 AI 选词）
     var onEngineCreated: ((IMEEngine) -> Void)?
     /// 旧引擎丢掉了（词库换了），外面据此把 AI 从它身上摘下来；新引擎建好时还会有 onEngineCreated
     var onEngineDropped: (() -> Void)?
 
     private var settings = IMESettings()
+    private var replacements: [String: [String]] = [:]
+
+    func setSystemReplacements(_ entries: [SystemReplacement]) {
+        let next = Dictionary(grouping: entries, by: \.shortcut).mapValues { $0.map(\.text) }
+        guard next != replacements else { return }
+        replacements = next
+        if isComposing { requestAIRefresh() }
+    }
+
+    private func updatePager(_ view: IMEView) {
+        let matches = settings.systemTextReplacementEnabled && !insertsRawText
+            ? replacements[view.rawInput ?? ""] ?? [] : []
+        pager.apply(view, replacements: matches)
+        scheduleCloud(view)
+    }
+
+    var allowsCloud: () -> Bool = { false }
+    private var cloudConfigured = false
+    private var cloudTask: Task<Void, Never>?
+    private struct CloudInput: Equatable {
+        let raw: String
+        let pinyin: String
+    }
+    private var cloudInput: CloudInput?
+    private var cloudResult: String?
+
+    func cancelCloud() {
+        cloudTask?.cancel()
+        cloudTask = nil
+        cloudInput = nil
+        cloudResult = nil
+    }
+
+    private func scheduleCloud(_ snapshot: IMEView) {
+        guard cloudConfigured, snapshot.visible, snapshot.activeSyllableIndex == nil,
+              snapshot.syllableSpans.count >= 4, !pager.hasReplacement,
+              !pager.candidates.isEmpty, !insertsRawText, allowsCloud() else {
+            cancelCloud()
+            return
+        }
+        let key = CloudInput(raw: snapshot.rawInput ?? snapshot.preeditText,
+                             pinyin: snapshot.syllableSpans.map { $0.pinyin ?? $0.codeKey }.joined(separator: " "))
+        // 本地异步刷新只改变候选时，保留在途请求或把已返回的云端结果重新置顶。
+        if cloudInput == key {
+            if let cloudResult { pager.promoteCloud(cloudResult, raw: key.raw) }
+            return
+        }
+        cancelCloud()
+        guard !key.raw.isEmpty else { return }
+        cloudInput = key
+        cloudTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .milliseconds(150)) } catch { return }
+            guard !Task.isCancelled, let settings = self?.settings, settings.cloudRerankEnabled,
+                  self?.allowsCloud() == true, self?.cloudInput == key,
+                  let candidates = self?.pager.candidates.prefix(10).map(\.text) else { return }
+            guard let text = await CloudReranker.rerank(pinyin: key.pinyin, candidates: candidates, settings: settings),
+                  !Task.isCancelled, let self, self.allowsCloud(), self.settings.cloudRerankEnabled,
+                  self.cloudInput == key else { return }
+            self.cloudResult = text
+            if self.holdsAIRefresh {
+                self.pendingAIRefresh = true
+            } else if self.pager.candidates.first?.text != text {
+                self.pager.promoteCloud(text, raw: key.raw)
+                self.notifyChange()
+            }
+        }
+    }
     /// 用户在普通输入框里选定的中 / 英文
     private var prefersChinese = true
     /// 网址、邮箱、数字等输入框强制从英文开始
     private var forcedEnglish = false
     private var pendingAIRefresh = false
+    /// 刚刚在中文句内英文词/时间后先输出了 `。`：若紧接着提交纯小写域名/后缀/小数位（如 `com`、`rs`、`500`），后置升级为半角 `.`
+    private var pendingRetroactiveDot = false
+    /// 单调时钟（秒），默认取 `KeyboardTrace.now`；单测可替换以验证耗时统计
+    var now: () -> TimeInterval = { KeyboardTrace.now }
+    private var latencyStats = KeyboardTrace.KeystrokeLatencyStats()
+    /// 最近一次触发异步 AI 重排的按键完成时刻；AI 结果返回或输入结束时清空
+    private var aiRequestedAt: TimeInterval?
+    /// 删除撤销日志：删除键右滑逐步还原、下滑整批撤销都靠它
+    private var journal = DeletionJournal()
+    /// 成对符号：记录键盘自动补出的右半，用于按闭合键时跨过而非重复插入
+    private var pairedStack = PairedPunctuation.Stack()
+    /// 批量删除 / 还原期间先压着界面重画，结束后统一刷一次
+    private var isBatchingChanges = false
+    /// 还原写回文字时不让 insert 把撤销日志清掉
+    private var isRestoring = false
+    /// 一批删除开头是否已跟宿主对账（读一次代理，之后信本地副本）
+    private var deleteSessionSynced = false
+    /// 上滑清空时最多从光标处往前删多少字（防止长文本下逐字读代理卡主线程）
+    private static let clearLimit = 200
 
     /// 手指正按在某个候选上。这时到达的 AI 结果先压着，松手后再刷新，免得候选在手指下面换掉
     var isTouchingCandidate = false {
@@ -61,11 +155,23 @@ final class InputController {
         self.init(makeEngine: { _ in makeEngine() }, currentLexicon: { nil })
     }
 
+    /// 状态变了，通知界面重画；批量删除期间先压着，结束后统一刷一次
+    private func notifyChange() {
+        guard !isBatchingChanges else { return }
+        onChange?()
+    }
+
     // MARK: - 状态
 
     var isChineseMode: Bool {
         if let engine { return !engine.isEnglishMode }
         return wantsChinese
+    }
+
+    /// 当前按键区是否应当展示九宫格（T9 拼音）：
+    /// 仅当用户选择了九宫格布局且处于中文模式时启用；切到英文或进入网址/邮箱/密码框时自动回退 26 键全键盘。
+    var isT9ModeActive: Bool {
+        settings.keyboardLayout == .nineKey && isChineseMode
     }
 
     var isComposing: Bool { engine?.isComposing ?? false }
@@ -90,7 +196,21 @@ final class InputController {
     }
 
     func apply(_ newSettings: IMESettings) {
+        let layoutChanged = settings.keyboardLayout != newSettings.keyboardLayout
+        let cloudChanged = settings.cloudRerankEnabled != newSettings.cloudRerankEnabled
+            || settings.cloudBaseURL != newSettings.cloudBaseURL
+            || settings.cloudAPIKey != newSettings.cloudAPIKey || settings.cloudModel != newSettings.cloudModel
+            || settings.cloudTimeoutMs != newSettings.cloudTimeoutMs
         settings = newSettings
+        if cloudChanged {
+            cancelCloud()
+            cloudConfigured = settings.cloudRerankEnabled && CloudChat(settings) != nil
+            if view.visible { updatePager(view) }
+        }
+        if !newSettings.pairedSymbols { pairedStack.clear() }
+        if layoutChanged, isComposing {
+            resetComposition()
+        }
         engine?.apply(newSettings)
     }
 
@@ -102,6 +222,13 @@ final class InputController {
     /// 引擎还没建时不用管（新建的引擎本来就用最新的词库和个人词库）
     func keyboardWillAppear() {
         guard let engine else { return }
+        // 完全访问权限变化后，热启动的 Rust 引擎不能继续持有旧沙盒路径。
+        if let rust = engine as? RustEngine, AppGroup.hasSharedContainer,
+           let shared = UserDictionary.sharedURL,
+           (rust.dictionaryURL == shared) != FileManager.default.isWritableFile(atPath: shared.deletingLastPathComponent().path) {
+            dropEngine()
+            return
+        }
         if currentLexicon() != engineLexicon {
             dropEngine()
             return
@@ -111,12 +238,22 @@ final class InputController {
 
     private func dropEngine() {
         resetComposition()
-        // 通知外面时旧引擎还活着：AI 那边要先把本地模型从它身上卸掉
-        withExtendedLifetime(engine) {
-            engine = nil
-            engineLexicon = nil
-            onEngineDropped?()
-        }
+        guard let old = engine else { return }
+        engine = nil
+        engineLexicon = nil
+        onEngineDropped?()
+        EngineFactory.disposeAsync(old)
+    }
+
+    /// 供控制器 `deinit` 取出底层引擎交由后台队列析构，避免主线程等待个人词库落盘或工作线程退出
+    func takeEngineForAsyncDispose() -> IMEEngine? {
+        guard let old = engine else { return nil }
+        onChange = nil
+        onEngineCreated = nil
+        onEngineDropped = nil
+        engine = nil
+        engineLexicon = nil
+        return old
     }
 
     // MARK: - 输入框变化
@@ -132,6 +269,9 @@ final class InputController {
     func beginField(_ traits: FieldTraits, restoring snapshot: String? = nil) {
         resetComposition()
         context.invalidate()
+        idlePredictions = []
+        lastIdlePredictionKey = nil
+        pendingRetroactiveDot = false
         forcedEnglish = traits.startsInEnglish
         if let snapshot, !snapshot.isEmpty, !forcedEnglish {
             prefersChinese = true
@@ -145,75 +285,511 @@ final class InputController {
             }
         }
         guard let engine else {
-            onChange?()
+            notifyChange()
             return
         }
         if engine.isEnglishMode == wantsChinese {
             apply(engine.handle(.toggleChineseEnglish))
         } else {
-            onChange?()
+            notifyChange()
         }
     }
 
     /// 宿主那边的文字或光标变了：本地上文作废，下次开始输入时重读
     func hostTextDidChange() {
         context.invalidate()
+        lastIdlePredictionKey = nil
+        pendingRetroactiveDot = false
+        // 宿主文字变了，旧的删除记录已对不上，撤销链作废
+        journal.removeAll()
+        deleteSessionSynced = false
+    }
+
+    /// 清空个人记忆词库（系统词库不受影响）
+    func clearUserMemory() {
+        guard let engine else { return }
+        aiRequestedAt = nil
+        setView(engine.clearUserMemory())
     }
 
     /// 放弃当前输入（键盘收起、换输入框）
     func resetComposition() {
         pendingAIRefresh = false
+        aiRequestedAt = nil
+        journal.removeAll()
+        deleteSessionSynced = false
         if let engine, engine.isComposing { engine.reset() }
         setView(.idle)
     }
 
+    /// 取出并清空本次键盘显示周期的匿名聚合按键与 AI 耗时报告（供 `viewWillDisappear` 写日志与诊断快照）
+    func takeLatencyReport() -> (summary: String?, stats: KeyboardTrace.KeystrokeLatencyStats) {
+        aiRequestedAt = nil
+        let snapshot = latencyStats
+        let summary = snapshot.summary()
+        latencyStats.reset()
+        return (summary, snapshot)
+    }
+
+    /// 取出并清空本次键盘显示周期的匿名聚合按键与 AI 耗时摘要（供 `viewWillDisappear` 写入 `KeyboardTrace`）
+    func takeLatencySummary() -> String? {
+        takeLatencyReport().summary
+    }
+
     // MARK: - 按键
+
+    /// 九宫格数字键（`'2'...'9'`）或输入中分词键（`'\''`）
+    func typeT9Key(_ char: Character) {
+        cancelCloud()
+        guard isChineseMode else {
+            insert(String(char))
+            return
+        }
+        let engine = ensureEngine()
+        if !engine.isComposing { prepareContext(for: engine) }
+        let start = now()
+        let result = engine.handle(.character(char))
+        let end = now()
+        if case .passThrough = result {
+            // 未进入解码
+        } else {
+            latencyStats.recordDecode(ms: (end - start) * 1000.0)
+            aiRequestedAt = engine.aiPending ? end : nil
+        }
+        apply(result) {
+            if char != "'" { insert(String(char)) }
+        }
+    }
+
+    /// 九宫格音节筛选栏点选音节（锁定 / 再次点选解锁）
+    func selectT9Syllable(_ option: IMET9Syllable) {
+        guard let engine, engine.isComposing else { return }
+        let result = engine.selectT9Syllable(option.syllable, start: option.start, end: option.end)
+        aiRequestedAt = engine.aiPending ? now() : nil
+        apply(result)
+    }
+
+    /// 九宫格「重输」键：一键清空当前未上屏组合。
+    /// 返回是否真的清了（没在组字时返回 false，供调用方决定是否给反馈）。
+    @discardableResult
+    func clearComposition() -> Bool {
+        guard isComposing else { return false }
+        resetComposition()
+        return true
+    }
+
+    /// 空闲态点选折叠屏左侧面板的联想词或高频起手词：直接上屏并继续联动下一词联想
+    func commitIdlePrediction(_ word: String) {
+        guard !word.isEmpty else { return }
+        pendingRetroactiveDot = false
+        insert(word)
+        refreshIdlePredictions()
+        notifyChange()
+    }
+
+    /// 结合当前光标前上文刷新空闲态下一词联想列表（仅在展开态九宫格空闲展示时按需调用，不增加普通直板机开销）
+    func refreshIdlePredictions(limit: Int = 24, force: Bool = false) {
+        guard let engine else {
+            if idlePredictions.isEmpty {
+                idlePredictions = Self.defaultStarterWords(limit: limit)
+            }
+            return
+        }
+        if !context.isFresh {
+            context.refresh(from: output?.documentContextBeforeInput)
+        }
+        let ctxText = context.text ?? ""
+        let key = "\(ctxText)|\(limit)"
+        if !force, key == lastIdlePredictionKey, !idlePredictions.isEmpty {
+            return
+        }
+        lastIdlePredictionKey = key
+        engine.setContext(ctxText)
+        let predicted = engine.predictNextWords(limit: limit)
+        idlePredictions = predicted.isEmpty ? Self.defaultStarterWords(limit: limit) : predicted
+    }
+
+    private static func defaultStarterWords(limit: Int) -> [String] {
+        let words = [
+            "我", "你", "是", "好", "有",
+            "可以", "在", "哈哈", "不", "没",
+            "现在", "今天", "明天", "我们", "这个",
+            "怎么", "什么", "觉得", "好的", "谢谢",
+            "已经", "就是", "一下", "还是",
+        ]
+        return Array(words.prefix(max(0, limit)))
+    }
 
     /// 字母。大小写已由界面按上档键处理好
     func typeLetter(_ letter: Character) {
+        cancelCloud()
+        if insertsRawText {
+            insert(String(letter))
+            notifyChange()
+            return
+        }
         guard isChineseMode else {
             insert(String(letter))
             return
         }
         let engine = ensureEngine()
         if !engine.isComposing { prepareContext(for: engine) }
-        apply(engine.handle(.character(letter))) { insert(String(letter)) }
+        let start = now()
+        let result = engine.handle(.character(letter))
+        let end = now()
+        if case .passThrough = result {
+            // 未进入中文解码，不计入解码耗时
+        } else {
+            latencyStats.recordDecode(ms: (end - start) * 1000.0)
+            aiRequestedAt = engine.aiPending ? end : nil
+        }
+        apply(result) { insert(String(letter)) }
     }
 
-    /// 数字或标点（ASCII）。中文模式输出中文标点
+    /// 数字或标点（ASCII）。中文模式按光标前上文智能判定全/半角标点
     func typeSymbol(_ ascii: String) {
-        let chinese = isChineseMode
-        if let engine, engine.isComposing {
-            apply(engine.commitFullSentence())
+        if insertsRawText {
+            insert(ascii)
+            notifyChange()
+            return
         }
-        if chinese, ascii == "\"" || ascii == "'", !context.isFresh {
-            // 引号要看上文配对；本地副本不可信时才去读宿主
+        let chinese = isChineseMode
+        if chinese, PunctuationMap.usesContext(for: ascii), !context.isFresh {
+            // 在提交当前组合前先同步宿主上文，避免 insertText 后同帧读 documentContextBeforeInput 出现宿主延迟
             context.refresh(from: output?.documentContextBeforeInput)
         }
-        insert(PunctuationMap.output(for: ascii, chineseMode: chinese, contextBefore: context.text))
-    }
-
-    /// 原样上屏的字符（中英文模式都不经全角转换，如 x 上划输入半角小数点 `.`）
-    func typeLiteral(_ text: String) {
         if let engine, engine.isComposing {
             apply(engine.commitFullSentence())
+        }
+        let contextBefore = context.text
+        let out = PunctuationMap.output(for: ascii, chineseMode: chinese, contextBefore: contextBefore)
+        let armRetroactiveDot = chinese
+            && ascii == "."
+            && out == "。"
+            && PunctuationMap.canRetroactivelyConvertDot(contextBefore: contextBefore)
+
+        pendingRetroactiveDot = armRetroactiveDot
+        if chinese, canUsePairedPunctuation, ascii.count == 1, let key = ascii.first {
+            commitPairedPunctuation(key: key, resolved: out)
+            return
+        }
+        insert(out)
+    }
+
+    /// 原样上屏的字符（中英文模式都不经全角转换，如 x 上划输入半角小数点 `.`）；
+    /// 单个字面成对标点（符号面板 / T9 标点）在中文成对模式下同样补出右半、包裹选区或跨过
+    func typeLiteral(_ text: String) {
+        if insertsRawText {
+            insert(text)
+            notifyChange()
+            return
+        }
+        if let engine, engine.isComposing {
+            apply(engine.commitFullSentence())
+        }
+        if isChineseMode, canUsePairedPunctuation, text.count == 1, let key = text.first {
+            commitPairedPunctuation(key: key, resolved: text)
+            return
         }
         insert(text)
     }
 
+    private var canUsePairedPunctuation: Bool {
+        settings.pairedSymbols && (output?.supportsCaretMovement ?? false)
+    }
+
+    /// 成对符号统一落点：补齐右半并居中光标 / 一次替换选区 / 跨过已补出的右半 / 原样上屏
+    private func commitPairedPunctuation(key: Character, resolved: String) {
+        let selected = output?.selectedText ?? ""
+        let after = selected.isEmpty ? output?.documentContextAfterInput : nil
+        let action = PairedPunctuation.resolve(
+            key: key,
+            resolved: resolved,
+            selectedText: selected,
+            after: after,
+            editor: 1,
+            enabled: true,
+            stack: pairedStack
+        )
+        switch action {
+        case .plain(let text), .wrapSelection(let text):
+            // insertText 一次替换选区，光标自然落在右半之后；本地上文同步为「原上文 + 包裹结果」
+            insert(text)
+        case .autoPair(let text):
+            insert(text)
+            output?.adjustTextPosition(byCharacterOffset: -1)
+            context.didDeleteBackward()
+        case .stepOver:
+            output?.adjustTextPosition(byCharacterOffset: 1)
+            context.didInsert(resolved)
+        }
+    }
+
+    /// 语音识别结果上屏（不触发上一句句号 `。` 的半角回溯升级）
+    func commitVoiceTranscript(_ text: String) {
+        if let engine, engine.isComposing {
+            apply(engine.commitFullSentence())
+        }
+        pendingRetroactiveDot = false
+        insert(text)
+    }
+
     func space() {
+        // 原样输入模式（编码栏）里空格没有意义：编码会去掉分隔符，别让用户以为空格算进去了
+        if insertsRawText {
+            notifyChange()
+            return
+        }
+        if pager.hasReplacement || pager.hasCloudTop { selectCandidate(at: 0); return }
+        let wasComposing = engine?.isComposing ?? false
+        let aiReady = wasComposing ? (!(engine?.aiPending ?? false) && !pendingAIRefresh) : false
         send(.space) { insert(" ") }
+        if wasComposing, engine?.isComposing != true {
+            latencyStats.recordSpaceCommit(aiReady: aiReady)
+        }
     }
 
     func returnKey() {
         send(.enter) { insert("\n") }
     }
 
+    /// 外部来源的文字上屏：剪贴板、常用语。原样插入，不做标点全半角转换。
+    func commitExternalText(_ text: String) {
+        guard !text.isEmpty else { return }
+        if let engine, engine.isComposing {
+            apply(engine.commitFullSentence())
+        }
+        pendingRetroactiveDot = false
+        insert(text)
+    }
+
+    /// 软换行：先把正在组合的拼音落地，再写 `\n`。不走引擎的 `.enter`，
+    /// 避免宿主把回车当「发送」时误发消息。
+    func insertNewline() {
+        if let engine, engine.isComposing {
+            apply(engine.commitFullSentence())
+        }
+        pendingRetroactiveDot = false
+        insert("\n")
+    }
+
+    /// 把正在组的拼音原样上屏（全选 / 剪切前落地）。当前预编辑是自绘的、不进宿主正文，
+    /// 全选要选宿主里的正文，先落地才不会把这段字漏掉。没在组字时返回 false。
+    @discardableResult
+    func commitCompositionIfNeeded() -> Bool {
+        guard let engine, engine.isComposing else { return false }
+        apply(engine.commitFullSentence())
+        pendingRetroactiveDot = false
+        return true
+    }
+
+    /// 输入框里当前选中的文字（只读宿主选区）。没选中时为 nil。
+    var selectedText: String? { output?.selectedText }
+
     func backspace() {
-        send(.backspace) { deleteBackward() }
+        cancelCloud()
+        if insertsRawText {
+            deleteBackward()
+            notifyChange()
+            return
+        }
+        // 读组合快照 / 上文前先对齐状态。当前引擎同步解码，没有在途字母，无需排空队列。
+        let before = view.preeditText
+        let wasComposing = engine?.isComposing == true
+        // 双拼下 `preeditText` 是全拼显示串（一个按键对应好几个字符），从字符差集反推按键必然多算。
+        // 删之前拍一份组合快照，右滑恢复时整串交回引擎。
+        let snapshot = wasComposing ? engine?.compositionSnapshot() : nil
+        send(.backspace) { deleteBackwardRecording() }
+        guard wasComposing else { return }
+        // 引擎没吃这次退格（走了 passThrough，删的是输入框里的字，已经记过 `.text`）：
+        // 再补一条组合快照就会凭空多出一步可还原的量
+        guard view.preeditText != before else { return }
+        if let snapshot {
+            journal.record(.compositionStep(snapshot))
+        } else {
+            // 引擎没给快照：退回按字符差集记按键，全拼下这条路是对的
+            recordRemovedKeys(from: before, to: view.preeditText)
+        }
+    }
+
+    // MARK: - 删除键滑动（按住不放左右滑 / 上滑 / 下滑）
+
+    /// 删除键按住横向滑动：`steps` 为负是继续删（左滑），为正是还原（右滑）。
+    /// 返回是否真的产生了变化（触感只在有变化时给）
+    @discardableResult
+    func slideDelete(_ steps: Int) -> Bool {
+        guard steps != 0 else { return false }
+        // 一次滑动可能删好几个字：逐字重画界面会明显卡顿，攒到最后统一画一次
+        isBatchingChanges = true
+        defer {
+            isBatchingChanges = false
+            notifyChange()
+        }
+        if steps < 0 {
+            var changed = false
+            for _ in 0..<(-steps) {
+                if !backspaceOneStep() { break }
+                changed = true
+            }
+            return changed
+        }
+        return restore(journal.undoCharacters(steps))
+    }
+
+    /// 删除键上滑：清空正在输入的拼音组合；输入框里还有内容时从光标处往前一并清空
+    @discardableResult
+    func clearAll() -> Bool {
+        isBatchingChanges = true
+        var changed = false
+        defer {
+            isBatchingChanges = false
+            if changed { notifyChange() }
+        }
+        if let engine, engine.isComposing {
+            if let snapshot = engine.compositionSnapshot() {
+                journal.record(.composition(snapshot))
+            }
+            engine.reset()
+            setView(engine.currentView())
+            changed = true
+        }
+        // 代理只能从光标处往前删，没有「全选删除」：逐字删到没有为止。
+        // 上文只读一次：每删一个字都去问代理是跨进程调用，长文本下 200 次能把主线程拖住。
+        let before = output?.documentContextBeforeInput ?? ""
+        for ch in before.suffix(Self.clearLimit).reversed() {
+            journal.record(.text(ch))
+            deleteBackward()
+            changed = true
+        }
+        pendingRetroactiveDot = false
+        return changed
+    }
+
+    /// 删除键下滑：撤销上一个删除批次（一整段滑动删除，或一次上滑清空）
+    @discardableResult
+    func undoLastDeletion() -> Bool {
+        restore(journal.undoLastBurst())
+    }
+
+    /// 删除手势结束（抬手）：之后的下滑只撤销新手势里删掉的东西
+    func sealDeleteBurst() {
+        journal.sealBurst()
+        // 下一批删除开头重新跟宿主对账
+        deleteSessionSynced = false
+    }
+
+    /// 退格一次，返回是否真的删掉了什么
+    private func backspaceOneStep() -> Bool {
+        if engine?.isComposing != true {
+            let available = context.isFresh
+                ? (context.text ?? "")
+                : (output?.documentContextBeforeInput ?? "")
+            guard !available.isEmpty else { return false }
+        }
+        backspace()
+        return true
+    }
+
+    /// 退格一次，并把删掉的字符记进撤销日志。
+    /// 每批删除的第一个字以宿主为准（读一次代理），之后整批信本地副本：一批删除里只有键盘自己在改文字，
+    /// 副本一定跟得上；而逐字读代理是跨进程调用，连删几十个字会明显卡。
+    private func deleteBackwardRecording() {
+        if !deleteSessionSynced {
+            context.refresh(from: output?.documentContextBeforeInput)
+            deleteSessionSynced = true
+        }
+        let cached = context.isFresh ? context.text?.last : nil
+        if let deleted = cached ?? output?.documentContextBeforeInput?.last {
+            journal.record(.text(deleted))
+        }
+        deleteBackward()
+    }
+
+    /// 引擎吃掉了一次退格：拼音串少了几个按键，逐个记下来供还原。
+    /// `preeditText` 是显示串（双拼下两键一个音节，分隔符 `'` 不是按键，要滤掉）
+    private func recordRemovedKeys(from before: String, to after: String) {
+        guard before != after, before.hasPrefix(after) else { return }
+        for ch in before.dropFirst(after.count) where ch != "'" {
+            journal.record(.key(ch))
+        }
+    }
+
+    /// 执行一次还原：写回文字 → 重新键入按键 → 恢复拼音组合，顺序与删除时相反
+    private func restore(_ plan: DeletionJournal.Restore) -> Bool {
+        guard !plan.isEmpty else { return false }
+        // 还原过程中写回的文字不能反过来把日志清掉，要在写回前置位
+        isRestoring = true
+        defer { isRestoring = false }
+        if !plan.text.isEmpty {
+            insert(plan.text)
+        }
+        if !plan.keys.isEmpty, let engine {
+            var result = IMEResult.update(view)
+            for ch in plan.keys {
+                result = engine.handle(.character(ch))
+            }
+            apply(result)
+        }
+        if let snapshot = plan.composition, let engine {
+            switch engine.restoreComposition(snapshot) {
+            case .update(let restored):
+                setView(restored)
+            case .commit(let text, let restored):
+                insert(text)
+                setView(restored)
+            case .passThrough:
+                // 快照没恢复（引擎换了 / 过期）：把视图对齐引擎现状
+                setView(engine.currentView())
+            }
+        }
+        notifyChange()
+        return true
+    }
+
+    /// 空格触控板左右移动光标：
+    /// - 正在拼音组合时按音节左右移动拼音光标（方便滑动定位要改写的音节），到达首尾边界后立即停止，避免无意义的重复解码与触感抖动；
+    /// - 空闲时直接移动宿主输入框光标，并作废本地上文缓存以便下次输入重新读取新光标处的上文。
+    /// 返回本次调用是否实际产生了光标移动。
+    @discardableResult
+    func moveCursor(byCharacterOffset offset: Int) -> Bool {
+        guard offset != 0 else { return false }
+        if let engine, engine.isComposing {
+            let key: IMEKey = offset < 0 ? .cursorLeft : .cursorRight
+            var moved = false
+            for _ in 0..<abs(offset) {
+                if offset < 0,
+                   view.cursorBytePos == 0,
+                   view.editedByteRange == nil,
+                   view.activeSyllableIndex == 0 || view.syllableSpans.isEmpty {
+                    break
+                }
+                let rightEnd = view.syllableSpans.last?.end ?? view.preeditText.utf8.count
+                if offset > 0,
+                   view.activeSyllableIndex == nil,
+                   view.editedByteRange == nil,
+                   view.cursorBytePos >= rightEnd {
+                    break
+                }
+                let before = (view.activeSyllableIndex, view.cursorBytePos, view.editedByteRange)
+                apply(engine.handle(key))
+                let after = (view.activeSyllableIndex, view.cursorBytePos, view.editedByteRange)
+                if after == before {
+                    break
+                }
+                moved = true
+            }
+            return moved
+        }
+        output?.adjustTextPosition(byCharacterOffset: offset)
+        context.invalidate()
+        pendingRetroactiveDot = false
+        return true
     }
 
     func toggleLanguage() {
+        // 原样输入模式（编码栏）里中英切换没有意义，别让它把引擎的语言偏好改掉
+        guard !insertsRawText else { return }
+        pendingRetroactiveDot = false
         let engine = ensureEngine()
         let wasEnglish = engine.isEnglishMode
         apply(engine.handle(.toggleChineseEnglish))
@@ -224,13 +800,90 @@ final class InputController {
 
     /// 点选候选，index 是 pager.candidates 里的下标（不一定等于引擎的全局下标，见 CandidatePager）
     func selectCandidate(at index: Int) {
-        guard let engine, engine.isComposing, let globalIndex = pager.engineIndex(at: index) else { return }
+        guard let engine, engine.isComposing else { return }
+        if index == 0, pager.hasCloudTop, let text = pager.candidates.first?.text {
+            resetComposition()
+            pendingRetroactiveDot = false
+            insert(text)
+            notifyChange()
+            return
+        }
+        if let text = pager.replacement(at: index) {
+            guard settings.systemTextReplacementEnabled else { return }
+            resetComposition()
+            pendingRetroactiveDot = false
+            insert(text)
+            notifyChange()
+            return
+        }
+        guard let globalIndex = pager.engineIndex(at: index) else { return }
         apply(engine.selectCandidate(at: globalIndex))
+    }
+
+    /// 长按候选先问「能不能删」：系统词库自带的词没有个人记忆，UI 据此不弹删除按钮。
+    /// index 是 pager.candidates 的下标，换算成引擎下标后只读查询。
+    func canForgetCandidate(at index: Int) -> Bool {
+        guard let engine, engine.isComposing, let global = pager.engineIndex(at: index) else { return false }
+        return engine.canForgetCandidate(atVisibleIndex: global)
+    }
+
+    /// 长按候选「删除这个词」：删掉这条个人记忆（词频、自造词、上文改选、搭配）并刷新候选。
+    /// index 是 pager.candidates 的下标；列表会过滤掉显示不出来的候选，先换算成引擎下标。
+    /// 返回是否真的删到了——系统词库自带的词删不掉，这时候候选不会变
+    @discardableResult
+    func forgetCandidate(at index: Int) -> Bool {
+        guard let engine, engine.isComposing, let global = pager.engineIndex(at: index) else { return false }
+        let (deleted, newView) = engine.forgetCandidate(atVisibleIndex: global)
+        guard deleted else { return false }
+        aiRequestedAt = nil
+        setView(newView)
+        return true
+    }
+
+    /// 星语整句长按词块 / 备选先问「能不能删」：`start..end` 是词块覆盖的音节下标。
+    func canForgetNovaBlock(start: Int, end: Int, text: String) -> Bool {
+        guard let engine, engine.isComposing else { return false }
+        return engine.canForgetNovaBlock(start: start, end: end, text: text)
+    }
+
+    /// 星语整句长按「删除这个词」：删掉该词块 / 备选的个人记忆并刷新候选。
+    @discardableResult
+    func forgetNovaBlock(start: Int, end: Int, text: String) -> Bool {
+        guard let engine, engine.isComposing else { return false }
+        let (deleted, newView) = engine.forgetNovaBlock(start: start, end: end, text: text)
+        guard deleted else { return false }
+        aiRequestedAt = nil
+        setView(newView)
+        return true
+    }
+
+    /// 选整句面板里某个词块的备选：start/end 是词块在整句里的字符区间，from 是备选起始下标
+    func pickNovaChoice(visibleIndex: Int, start: Int, end: Int, from: Int, text: String) {
+        guard let engine, engine.isComposing, end > start else { return }
+        let clampedFrom = max(start, min(from, end - 1))
+        apply(engine.pickNovaChoice(visibleIndex: visibleIndex,
+                                    start: start, end: end, from: clampedFrom, text: text))
+    }
+
+    /// 候选栏常显备选：点一次就直接上屏。
+    /// 引擎对「覆盖整段输入」的备选已经返回 commit；只覆盖句中一段时仍留在组字态，
+    /// 这里补一次 commitFullSentence，保证触屏点备选的手感是一击上屏。
+    func pickNovaChoiceAndCommit(visibleIndex: Int, start: Int, end: Int, from: Int, text: String) {
+        guard let engine, engine.isComposing, end > start else { return }
+        let clampedFrom = max(start, min(from, end - 1))
+        let result = engine.pickNovaChoice(visibleIndex: visibleIndex,
+                                           start: start, end: end, from: clampedFrom, text: text)
+        apply(result)
+        if case .update = result, engine.isComposing {
+            apply(engine.commitFullSentence())
+        }
     }
 
     func tapSyllable(at index: Int) {
         guard let engine, engine.isComposing else { return }
-        apply(engine.tapSyllable(at: index))
+        let result = engine.tapSyllable(at: index)
+        aiRequestedAt = engine.aiPending ? now() : nil
+        apply(result)
     }
 
     /// 往后再取一批候选（一页的量），接在列表后面。不翻引擎的页。取到能显示的新候选返回 true
@@ -248,7 +901,7 @@ final class InputController {
             guard pager.fetchedCount > offset else { break }
         }
         guard pager.candidates.count > shownBefore else { return false }
-        onChange?()
+        notifyChange()
         return true
     }
 
@@ -264,7 +917,7 @@ final class InputController {
     /// 宿主那边（如本地模型刚加载好）要求按 AI 重排：用户正在看候选列表时先压着，松手或收起后再刷新，
     /// 不在手指底下换掉候选
     func requestAIRefresh() {
-        asyncUpdateArrived()
+        scheduleAIRefresh()
     }
 
     /// 用户正在看候选列表：手指按着候选、往后加载过候选，或者展开了网格
@@ -273,6 +926,16 @@ final class InputController {
     }
 
     private func asyncUpdateArrived() {
+        if let requestedAt = aiRequestedAt {
+            aiRequestedAt = nil
+            if engine?.isComposing == true {
+                latencyStats.recordAIWait(ms: (now() - requestedAt) * 1000.0)
+            }
+        }
+        scheduleAIRefresh()
+    }
+
+    private func scheduleAIRefresh() {
         guard engine?.isComposing == true else { return }
         if holdsAIRefresh {
             pendingAIRefresh = true
@@ -291,10 +954,25 @@ final class InputController {
     private func send(_ key: IMEKey, passThrough: () -> Void) {
         guard let engine, isChineseMode || engine.isComposing else {
             passThrough()
-            onChange?()
+            notifyChange()
             return
         }
-        apply(engine.handle(key), passThrough: passThrough)
+        let measureDecode = (key == .backspace && engine.isComposing)
+        let start = measureDecode ? now() : 0
+        cancelCloud()
+        let result = engine.handle(key)
+        if measureDecode {
+            let end = now()
+            if case .passThrough = result {
+                // 未走引擎解码，不计入解码耗时
+            } else {
+                latencyStats.recordDecode(ms: (end - start) * 1000.0)
+                aiRequestedAt = engine.aiPending ? end : nil
+            }
+        } else if !engine.isComposing {
+            aiRequestedAt = nil
+        }
+        apply(result, passThrough: passThrough)
     }
 
     private func prepareContext(for engine: IMEEngine) {
@@ -314,13 +992,16 @@ final class InputController {
             setView(newView)
         case .passThrough:
             passThrough()
-            onChange?()
+            notifyChange()
         }
     }
 
     private func setView(_ newView: IMEView) {
         view = newView
-        pager.apply(newView)
+        updatePager(newView)
+        if engine?.isComposing != true {
+            aiRequestedAt = nil
+        }
         if pendingAIRefresh {
             if engine?.isComposing != true {
                 // 输入已经结束，压着的结果没用了
@@ -330,19 +1011,34 @@ final class InputController {
                 pendingAIRefresh = false
                 let refreshed = engine.refreshAfterAI()
                 view = refreshed
-                pager.apply(refreshed)
+                updatePager(refreshed)
             }
         }
-        onChange?()
+        notifyChange()
     }
 
     private func insert(_ text: String) {
         guard !text.isEmpty else { return }
+        // 有新内容上屏，撤销链就断了：之前删掉的字符再「还原」只会插到新内容后面，位置和上下文都不对。
+        // 右滑 / 下滑自己写回文字时走 isRestoring，不清日志。
+        if !isRestoring {
+            journal.removeAll()
+        }
+        if pendingRetroactiveDot {
+            pendingRetroactiveDot = false
+            if context.text?.last == "。", PunctuationMap.shouldRetroactivelyUpgradeDot(followedBy: text) {
+                output?.deleteBackward()
+                context.didDeleteBackward()
+                output?.insertText(".")
+                context.didInsert(".")
+            }
+        }
         output?.insertText(text)
         context.didInsert(text)
     }
 
     private func deleteBackward() {
+        pendingRetroactiveDot = false
         output?.deleteBackward()
         context.didDeleteBackward()
     }

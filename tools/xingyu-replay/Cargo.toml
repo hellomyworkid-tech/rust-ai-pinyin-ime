@@ -1,0 +1,15 @@
+# 星语输入法同题回放：动态加载 rime.dll，把 nova-eval.tsv 的编码逐键送进星语方案，
+# 取最后一键的候选首选，输出可直接交给 nova_eval.score 打分的 id<TAB>文字。
+# 位于 <仓库>/tools/xingyu-replay，不是工作区成员（与 tools/eval、tools/golden 相同）。
+[package]
+name = "xingyu-replay"
+version = "0.1.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+libloading = "0.8"
+
+[profile.release]
+opt-level = 3

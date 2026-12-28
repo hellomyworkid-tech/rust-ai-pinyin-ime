@@ -1,5 +1,5 @@
 # iOS 工程由 XcodeGen 生成：cd platforms/ios && xcodegen generate
-# Bundle ID、App Group、团队 ID 只在这里定义，改名时改这一处（以及 Shared/AppGroup.swift 里的 group 标识）。
+# Bundle ID、App Group、团队 ID 只在这里定义，改名时改这一处（自定义组可在两端 Info.plist 设置 APP_GROUP_ID）。
 name: AIPinyin
 options:
   bundleIdPrefix: com.zengji
@@ -12,18 +12,25 @@ settings:
     CODE_SIGN_STYLE: Automatic
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
-    MARKETING_VERSION: "0.1.0"
-    CURRENT_PROJECT_VERSION: "1"
+    MARKETING_VERSION: "1.4.0"
+    CURRENT_PROJECT_VERSION: &build_version "1"
     ENABLE_USER_SCRIPT_SANDBOXING: NO
     # ImeFFI.xcframework 只有 arm64（真机、Apple 芯片模拟器）。不排除 x86_64 的话，
     # 不指定具体模拟器的 Release 构建（generic/platform=iOS Simulator）会因为缺 x86_64 的库而链接失败
     EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
+packages:
+  speech-swift:
+    url: https://github.com/soniqo/speech-swift.git
+    revision: 31e053406a3f3bd8a0ee17f75a6120f8d3895eba
 targets:
   AIPinyin:
     type: application
     platform: iOS
     # App/ 里包含 Assets.xcassets（AppIcon 浅色 / 深色 / 着色三套图标）和 PrivacyInfo.xcprivacy（隐私清单）
-    sources: [App, Shared]
+    sources:
+      - App
+      - Shared
+      - path: Aux/OnDeviceTranscriber.swift
     scheme:
       testTargets: [AIPinyinTests, AIPinyinUITests]
     info:
@@ -33,24 +40,95 @@ targets:
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
         ITSAppUsesNonExemptEncryption: false
+        NSLocalNetworkUsageDescription: 开启 Wi-Fi 传输时，允许同一局域网的浏览器管理输入法文件。
+        NSMicrophoneUsageDescription: 语音输入时用麦克风收音，默认本地识别；选择云端识别时会向指定服务商上传录音。
         UILaunchScreen: {}
-        # 宿主界面暂时允许横屏，键盘的横屏布局要靠它来测（正式 App 可改回只竖屏）
-        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
+        # 支持竖屏、横屏及折叠屏（iPhone Duo 展开内屏 Regular×Regular）四向自适应旋转
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait, UIInterfaceOrientationPortraitUpsideDown, UIInterfaceOrientationLandscapeLeft, UIInterfaceOrientationLandscapeRight]
         CFBundleURLTypes:
           - CFBundleURLName: com.zengji.aipinyin
             CFBundleURLSchemes: [aipinyin]
     entitlements:
       path: Generated/App.entitlements
       properties:
-        com.apple.security.application-groups: [group.com.zengji.aipinyin]
+        com.apple.developer.ubiquity-kvstore-identifier: $(TeamIdentifierPrefix)$(CFBundleIdentifier)
+        com.apple.security.application-groups: &app_groups [group.com.zengji.aipinyin]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zengji.aipinyin
+        CFBundleIdentifier: $(PRODUCT_BUNDLE_IDENTIFIER)
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         # 只上 iPhone。XcodeGen 给每个 iOS target 预设了 "1,2"，会盖掉上面工程级的 "1"，所以 target 里再写一遍
         TARGETED_DEVICE_FAMILY: "1"
+        DEAD_CODE_STRIPPING: YES
+      configs:
+        Release:
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: non-global
     dependencies:
+      - package: speech-swift
+        product: Qwen3ASR
+      - target: AIPinyinAux
+        embed: true
+        codeSign: true
       - target: AIPinyinKeyboard
+  # 按需延迟加载的辅助动态库（嵌入 AIPinyin.app/Frameworks/）：
+  # 承载 llama.cpp C++ 垫片、FoundationModels 与 SwiftUI Link 覆盖层，
+  # 让 AIPinyinKeyboard 主二进制在冷启动 execve / dyld 阶段保持约 1MB 纯 UIKit + Rust 解码器，零 C++ 静态构造。
+  AIPinyinAux:
+    type: framework
+    platform: iOS
+    sources:
+      - Aux
+      - Shared/AuxBridgeProtocol.swift
+      - Shared/VoiceAudioChunker.swift
+      - Shared/VoiceTransport.swift
+      - path: ../../crates/ime-llm/shim/ime_llm_shim.cpp
+      # 星语 tree_lm 前缀树后端（完整 156 张量 GGUF）。与 llama.cpp 一起按需加载，
+      # 导出 nova_tree_* 供 Rust 侧从 RTLD_DEFAULT 解析；tree_lm.h 是 header-only，
+      # 由 shim/vendor/tree_lm.h 提供（自包含，仅依赖 ggml 头 + Accelerate）。
+      - path: ../../crates/ime-llm/shim/nova_tree_shim.cpp
+    dependencies:
+      - framework: ../../third_party/llama/ImeLlama.xcframework
+        embed: false
+    info:
+      path: Generated/Aux-Info.plist
+      properties:
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.zengji.aipinyin.aux
+        PRODUCT_NAME: AIPinyinAux
+        TARGETED_DEVICE_FAMILY: "1"
+        # XcodeGen 给 framework target 预设了 CURRENT_PROJECT_VERSION=1，会盖掉工程级设置，这里与上面锚点同步
+        CURRENT_PROJECT_VERSION: *build_version
+        APPLICATION_EXTENSION_API_ONLY: YES
+        DEFINES_MODULE: YES
+        INSTALL_PATH: "@rpath"
+        SKIP_INSTALL: YES
+        CLANG_CXX_LANGUAGE_STANDARD: "gnu++17"
+        GCC_SYMBOLS_PRIVATE_EXTERN: YES
+        DEAD_CODE_STRIPPING: YES
+        HEADER_SEARCH_PATHS:
+          - "$(SRCROOT)/../../crates/ime-llm/shim"
+          - "$(SRCROOT)/../../crates/ime-llm/shim/vendor"
+          - "$(SRCROOT)/../../third_party/llama/include"
+          - "$(SRCROOT)/Aux/SenseVoice"
+        OTHER_LDFLAGS:
+          - "-lc++"
+          - "-framework"
+          - "Accelerate"
+          # 强制保留两组 C ABI 符号：DEAD_CODE_STRIPPING 会剥掉未被 ObjC/Swift 直接引用的
+          # 导出函数，Rust 侧 dlopen 后按符号名解析会找不到（voice 的 ime_sv_* 一并保留）。
+          - "-Wl,-u,_ime_llm_abi_version,-u,_ime_llm_load,-u,_ime_llm_resolve_limits,-u,_ime_llm_free,-u,_ime_llm_release_context,-u,_ime_llm_restore_context,-u,_ime_llm_context_released,-u,_ime_llm_n_vocab,-u,_ime_llm_n_ctx,-u,_ime_llm_n_batch,-u,_ime_llm_n_seq_max,-u,_ime_llm_n_outputs_max,-u,_ime_llm_n_threads,-u,_ime_llm_set_abort_callback,-u,_ime_llm_tokenize,-u,_ime_llm_kv_clear,-u,_ime_llm_kv_seq_rm,-u,_ime_llm_kv_seq_cp,-u,_ime_llm_decode,-u,_ime_llm_logprobs,-u,_ime_llm_generate,-u,_ime_llm_phys_footprint,-u,_ime_sv_load,-u,_ime_sv_free,-u,_ime_sv_transcribe_pcm16,-u,_ime_sv_free_string"
+          - "-Wl,-u,_nova_tree_abi_version,-u,_nova_tree_load,-u,_nova_tree_free,-u,_nova_tree_reset,-u,_nova_tree_epoch,-u,_nova_tree_vocab_size,-u,_nova_tree_has_ent,-u,_nova_tree_has_seg,-u,_nova_tree_token,-u,_nova_tree_token_id,-u,_nova_tree_begin,-u,_nova_tree_root,-u,_nova_tree_free_session,-u,_nova_tree_append,-u,_nova_tree_logprob,-u,_nova_tree_set_cancel"
+      configs:
+        Release:
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: non-global
   AIPinyinKeyboard:
     type: app-extension
     platform: iOS
@@ -68,6 +146,24 @@ targets:
       # 基础词库：AOSP 拼音输入法的词库（Apache-2.0，6.5 万词）编译成的小词库，完整词库下完之前先能打中文。
       # 由 scripts/build-fallback-lexicon.sh 生成（scripts/build-rust.sh 也会生成），不进版本库
       - path: Resources/fallback_lexicon.bin
+        optional: true  # 允许先生成工程，构建脚本仍强制检查词库
+        buildPhase: resources
+      # 语音整理 LoRA 适配器（Qwen2.5-0.5B，Apache-2.0，r=8 Q8_0，约 6.7 MB），下载 Qwen2.5 选词模型后自动启用
+      - path: Resources/qwen2.5-0.5b-voice-polish-lora.gguf
+        optional: true
+        buildPhase: resources
+      # 星语 Nova Lite 进程内整句生成：charmap 由 build-rust.sh 拷入（必需，24KB）。
+      # 模型 gguf 由 CI 下载校验后经 NOVA_LITE_MODEL 拷入；optional 保证未内置时也能出工程。
+      - path: Resources/nova-gpt2-v1-charmap.tsv
+        optional: true
+        buildPhase: resources
+      - path: Resources/nova-1-lite.gguf
+        optional: true
+        buildPhase: resources
+      # 星语 v1 原始 gpt2.gguf 的完整 156 张量版（12 层，约 110MiB）：默认走 tree_lm 前缀树，
+      # CI 经 NOVA_GPT2_MODEL 拷入；不内置时 App 里该模型置灰，键盘回退 Lite。
+      - path: Resources/nova-1-gpt2.gguf
+        optional: true
         buildPhase: resources
     preBuildScripts:
       # 两样都由 scripts/build-rust.sh 生成。缺了给一句看得懂的错误，而不是链接或拷贝资源时的报错
@@ -76,6 +172,7 @@ targets:
         script: |
           missing=""
           [ -f "$SRCROOT/Frameworks/ImeFFI.xcframework/Info.plist" ] || missing="$missing Frameworks/ImeFFI.xcframework"
+          [ -f "$SRCROOT/../../third_party/llama/ImeLlama.xcframework/Info.plist" ] || missing="$missing ../../third_party/llama/ImeLlama.xcframework"
           # Release 不打完整词库（App 下载），只有调试构建要它；基础词库都要
           if [ "$CONFIGURATION" != "Release" ]; then
             [ -s "$SRCROOT/Resources/merged_lexicon.bin" ] || missing="$missing Resources/merged_lexicon.bin"
@@ -101,9 +198,13 @@ targets:
               echo "error: 键盘扩展里没有基础词库 fallback_lexicon.bin：完整词库下完之前只能打英文"
               exit 1
             fi
+            if [ ! -s "$resources/qwen2.5-0.5b-voice-polish-lora.gguf" ]; then
+              echo "error: 键盘扩展里没有语音整理 LoRA 适配器 qwen2.5-0.5b-voice-polish-lora.gguf"
+              exit 1
+            fi
           fi
     dependencies:
-      # Rust 引擎的静态库和 C 头文件，同样由 scripts/build-rust.sh 生成
+      # Rust 引擎的静态库和 C 头文件（纯 Rust，本地模型由 AIPinyinAux.framework 按需 dlopen）
       - framework: Frameworks/ImeFFI.xcframework
         embed: false
     info:
@@ -112,6 +213,7 @@ targets:
         CFBundleDisplayName: AI 拼音
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSMicrophoneUsageDescription: 语音输入时用麦克风收音，默认本地识别；选择云端识别时会向指定服务商上传录音。
         NSExtension:
           NSExtensionPointIdentifier: com.apple.keyboard-service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).KeyboardViewController
@@ -123,17 +225,21 @@ targets:
     entitlements:
       path: Generated/Keyboard.entitlements
       properties:
-        com.apple.security.application-groups: [group.com.zengji.aipinyin]
+        com.apple.security.application-groups: *app_groups
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zengji.aipinyin.keyboard
         TARGETED_DEVICE_FAMILY: "1"
-        # Rust 标准库需要 libiconv；库里的 llama.cpp 是 C++，打分时的 log-softmax 用 Accelerate
-        OTHER_LDFLAGS: ["-liconv", "-lc++", "-framework", "Accelerate"]
+        DEAD_CODE_STRIPPING: YES
+        # Rust 标准库需要 libiconv；C++ 与 Accelerate 已随 llama.cpp 拆进按需加载的 AIPinyinAux.framework
+        OTHER_LDFLAGS: ["-liconv"]
       configs:
         # 完整词库只打进调试构建（见上面 sources 的说明）
         Release:
           EXCLUDED_SOURCE_FILE_NAMES: merged_lexicon.bin
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: non-global
   # 单元测试不挂宿主 App：键盘里的纯逻辑（引擎边界、按键规则、AI 调度）直接编进测试包。
   # 界面代码（Keyboard/UI、KeyboardViewController）不编进来，靠 UI 测试覆盖。
   AIPinyinTests:
@@ -148,10 +254,18 @@ targets:
       - Keyboard/Engine
       - Keyboard/Logic
       - Keyboard/AI
+      - Keyboard/Sync
       - Shared
-      # 宿主 App 里不依赖界面的部分（设置存取、下载状态机）
+      - Aux/OnDeviceTranscriber.swift
+      # 宿主 App 里不依赖界面的部分（设置存取、下载状态机、自动下载策略）
       - App/Core
+      - App/AppModel.swift
+      # 键位、候选、快捷设置与语音面板等纯 UIKit 视图（用于直接验证排布与锚点）
+      - Keyboard/UI
     dependencies:
+      - target: AIPinyinAux
+        embed: true
+        codeSign: true
       # RustEngineTests 直接对真引擎测；词库从源码目录读
       - framework: Frameworks/ImeFFI.xcframework
         embed: false
@@ -159,7 +273,8 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.zengji.aipinyin.tests
         GENERATE_INFOPLIST_FILE: YES
-        OTHER_LDFLAGS: ["-liconv", "-lc++", "-framework", "Accelerate"]
+        LD_RUNPATH_SEARCH_PATHS: ["$(inherited)", "@loader_path/Frameworks"]
+        OTHER_LDFLAGS: ["-liconv"]
   # 真机评测：挂在宿主 App 里跑（能读 App Group 里下载好的模型，词库取自 App 包里的键盘扩展），
   # 用真引擎和真模型量准确率、等待时间和内存。只在单独的 AIPinyinDeviceEval scheme 里，平时的测试不跑它
   AIPinyinDeviceEval:
@@ -178,6 +293,8 @@ targets:
       - Shared
     dependencies:
       - target: AIPinyin
+      - target: AIPinyinAux
+        embed: false
       - framework: Frameworks/ImeFFI.xcframework
         embed: false
     settings:
@@ -185,7 +302,7 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.zengji.aipinyin.deviceeval
         GENERATE_INFOPLIST_FILE: YES
         TEST_HOST: "$(BUILT_PRODUCTS_DIR)/AIPinyin.app/AIPinyin"
-        OTHER_LDFLAGS: ["-liconv", "-lc++", "-framework", "Accelerate"]
+        OTHER_LDFLAGS: ["-liconv"]
   # 冒烟测试：在宿主 App 的输入框里用 AI 拼音键盘打字（需要先在模拟器里启用键盘，见 README）
   AIPinyinUITests:
     type: bundle.ui-testing

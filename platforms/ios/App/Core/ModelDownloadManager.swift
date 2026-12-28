@@ -7,6 +7,8 @@ import CryptoKit
 typealias ModelDownloadManager = DownloadManager<LocalModel>
 /// 完整词库用的下载管理器（另一条后台下载会话、另一个目录）
 typealias LexiconDownloadManager = DownloadManager<LexiconRelease>
+/// 本地离线语音模型（SenseVoice）用的下载管理器
+typealias VoiceASRDownloadManager = DownloadManager<VoiceASRModel>
 
 /// 可下载文件（本地模型、完整词库）的下载状态机。下面说的「模型」「Models 目录」对词库同样适用，
 /// 词库的目录是 App Group 里的 Lexicon。

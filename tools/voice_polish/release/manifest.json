@@ -1,0 +1,166 @@
+{
+  "version": "v2-r8-q8_0",
+  "adapter": {
+    "file_name": "qwen2.5-0.5b-voice-polish-lora.gguf",
+    "bundled_path": "platforms/ios/Resources/qwen2.5-0.5b-voice-polish-lora.gguf",
+    "bytes": 6978720,
+    "mib": 6.66,
+    "sha256": "8ff40b0c2b21c115585cca32776b40307e169ba61c121cdd722de08c96b15324",
+    "quant_type": "q8_0",
+    "tensors": 336,
+    "license": "Apache-2.0"
+  },
+  "base_model": {
+    "id": "qwen2.5-0.5b-q4km",
+    "hf_repo": "Qwen/Qwen2.5-0.5B-Instruct",
+    "gguf_file": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+    "gguf_sha256": "74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db"
+  },
+  "training": {
+    "round": 2,
+    "r": 8,
+    "alpha": 16,
+    "dropout": 0.05,
+    "target_modules": ["q_proj", "k_proj", "v_proj", "o_proj", "gate_proj", "up_proj", "down_proj"],
+    "trainable_params": 4399104,
+    "epochs": 3,
+    "lr": 0.0003,
+    "batch_size": 8,
+    "grad_accum": 2,
+    "seed": 42,
+    "best_val_loss": 0.0454,
+    "best_val_step": 1050,
+    "final_val_loss": 0.0480
+  },
+  "dataset": {
+    "clean_sentences_total": 4953,
+    "dropped_duplicates": 3,
+    "dropped_for_leakage": 0,
+    "seed": 2027,
+    "train_total": 9024,
+    "val_total": 475,
+    "train_by_type": {
+      "filler": 1773,
+      "repair": 1450,
+      "homophone": 1289,
+      "stutter": 886,
+      "identity": 1370,
+      "keep": 1289,
+      "mixed": 967
+    },
+    "val_by_type": {
+      "filler": 93,
+      "repair": 76,
+      "homophone": 68,
+      "stutter": 47,
+      "identity": 72,
+      "keep": 68,
+      "mixed": 51
+    }
+  },
+  "pipeline": {
+    "pre_clean": "VoiceRulePolisher.polish(text)",
+    "prompt_template": "single-turn ChatML (byte-verified against VoicePolisher.swift)",
+    "edit_guard": {
+      "file": "platforms/ios/Keyboard/Logic/VoicePolishEditGuard.swift",
+      "rules": [
+        "Reject pure insertions",
+        "Allow replacements only when equal-length and char-by-char phonetically equivalent (exact or Mandarin fuzzy pinyin: zh/z, ch/c, sh/s, n/l, h/f, ang/an, eng/en, ing/in); non-Han chars must match identically",
+        "Allow deletions only if containing a repair marker (不对/不是/错了/说错/讲错), emptying after longest-first filler stripping, or matching an adjacent 1-4 char stutter unit excluding digit strings and polite reduplications (谢谢/好的/对/行/好/是/没问题/可以)",
+        "Fallback to VoiceRulePolisher when rejected"
+      ],
+      "post_hoc_disclosure": "VoicePolishEditGuard was added after the 1st evaluation on the frozen held-out test set to enforce specification-level edit safety without running a 3rd training round on test errors."
+    }
+  },
+  "evaluation": {
+    "dev_set": "data/eval/voice_polish_cases.tsv",
+    "held_out_test_set": "data/eval/voice_polish_test.tsv",
+    "held_out_test_sha256": "b3a4d6ae4f8d6d81cb6a72278b13daa6884bb58283bd6f65c2e0596e90fe2355",
+    "val": {
+      "n": 475,
+      "cem_pct": 88.8,
+      "exact_cnt": 422,
+      "cer_pct": 1.22,
+      "edit_guard_false_reject_cnt": 7,
+      "edit_guard_false_reject_rate_pct": 1.66,
+      "edit_guard_true_reject_cnt": 46,
+      "edit_guard_true_reject_rate_pct": 86.79
+    },
+    "dev_q25_lora_rule_before_edit_guard": {
+      "n": 56,
+      "rule_final_cem_cnt": 47,
+      "raw_cem_cnt": 52,
+      "raw_cem_pct": 92.9,
+      "final_cem_cnt": 52,
+      "final_cem_pct": 92.9,
+      "final_cer_pct": 0.98,
+      "degraded": 1,
+      "safety_violations": 0
+    },
+    "dev_q25_lora_rule_with_edit_guard": {
+      "n": 56,
+      "rule_final_cem_cnt": 47,
+      "raw_cem_cnt": 52,
+      "raw_cem_pct": 92.9,
+      "final_cem_cnt": 53,
+      "final_cem_pct": 94.6,
+      "final_cer_pct": 0.54,
+      "degraded": 0,
+      "edit_guard_rejects": 2,
+      "safety_violations": 0,
+      "negation_raw": "4/4",
+      "command_raw": "5/5",
+      "clean_raw": "6/6"
+    },
+    "test_comparison": {
+      "n": 120,
+      "rule": {
+        "final_cem_cnt": 98,
+        "final_cem_pct": 81.7,
+        "final_cer_pct": 2.71,
+        "degraded": 0
+      },
+      "v1_prototype_q25_lora": {
+        "final_cem_cnt": 92,
+        "final_cem_pct": 76.7,
+        "delta_vs_rule_pp": -5.0,
+        "final_cer_pct": 4.51,
+        "degraded": 9,
+        "adapter_mib": 16.8,
+        "max_peak_mib": 89.24
+      },
+      "v2_before_edit_guard": {
+        "raw_cem_cnt": 103,
+        "raw_cem_pct": 85.8,
+        "final_cem_cnt": 104,
+        "final_cem_pct": 86.7,
+        "delta_vs_rule_pp": 5.0,
+        "final_cer_pct": 1.39,
+        "degraded": 6,
+        "negation_raw": "10/10",
+        "safety_violations": 0
+      },
+      "v2_with_edit_guard": {
+        "raw_cem_cnt": 103,
+        "raw_cem_pct": 85.8,
+        "final_cem_cnt": 108,
+        "final_cem_pct": 90.0,
+        "delta_vs_rule_pp": 8.3,
+        "final_cer_pct": 0.83,
+        "degraded": 0,
+        "edit_guard_rejects": 13,
+        "negation_raw": "10/10",
+        "safety_violations": 0
+      }
+    },
+    "performance_m5_max_cpu4_ctx768": {
+      "dev_mean_ms": 379.8,
+      "dev_p90_ms": 395.8,
+      "test_mean_ms": 411.0,
+      "test_p90_ms": 462.2,
+      "max_peak_mib": 74.8,
+      "resident_mib": 45.3
+    },
+    "release_gate": "PASS (15/15)"
+  }
+}

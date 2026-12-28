@@ -1,6 +1,6 @@
 //! 对外的打分器类型：在引擎外面加一把锁，使其 `Send + Sync`，并提供不经过锁的取消入口。
 
-use crate::backend::{BackendLimits, CancelFlag, LmBackend};
+use crate::backend::{BackendLimits, CancelFlag, GenerateOptions, LmBackend};
 use crate::engine::{ScoreStats, ScoringEngine};
 use crate::LlmError;
 use ime_ai::{CandidateScorer, ScoreError};
@@ -60,14 +60,14 @@ pub struct LlmScorer {
 }
 
 impl LlmScorer {
-    /// 当前构建是否包含进程内 LLM 支持（即是否启用了 `llama` 特性）
+    /// 当前构建是否包含进程内 LLM 支持（即是否启用了 `llama` 或 `llama-dlopen` 特性）
     pub fn is_supported() -> bool {
-        cfg!(feature = "llama")
+        cfg!(any(feature = "llama", feature = "llama-dlopen"))
     }
 
-    /// 加载 GGUF 模型。未启用 `llama` 特性的构建始终返回 [`LlmError::Unsupported`]。
+    /// 加载 GGUF 模型。未启用 `llama` / `llama-dlopen` 特性的构建始终返回 [`LlmError::Unsupported`]。
     pub fn load(model_path: impl AsRef<Path>, options: LlmOptions) -> Result<Self, LlmError> {
-        #[cfg(feature = "llama")]
+        #[cfg(any(feature = "llama", feature = "llama-dlopen"))]
         {
             let backend = crate::llama::LlamaBackend::load(model_path.as_ref(), &options)?;
             let model_id = model_path
@@ -77,7 +77,7 @@ impl LlmScorer {
                 .unwrap_or_default();
             Ok(Self::with_backend(Box::new(backend)).with_model_id(model_id))
         }
-        #[cfg(not(feature = "llama"))]
+        #[cfg(not(any(feature = "llama", feature = "llama-dlopen")))]
         {
             let _ = (model_path.as_ref(), options);
             Err(LlmError::Unsupported)
@@ -142,6 +142,29 @@ impl LlmScorer {
     /// 丢弃跨调用保留的 KV 缓存（例如切换输入框之后）
     pub fn clear_cache(&self) {
         self.lock().invalidate();
+    }
+
+    /// 释放推理上下文（KV 缓存、计算缓冲、logits 输出缓冲），保留已加载的模型（mmap 权重与词表）。
+    /// 键盘收起、进程即将被系统挂起时调用：常驻内存降到只剩模型本体，下次打分时自动重建上下文，
+    /// 不必重新解析 GGUF。正在执行的打分先被取消，等它退出后才释放（最多晚一块前缀，≤16 个 token）。
+    pub fn release_context(&self) {
+        self.cancel();
+        self.lock().release_context();
+    }
+
+    /// 提前重建被 [`Self::release_context`] 释放的上下文（键盘再次出现时在后台调用，第一次击键不必等它）
+    pub fn restore_context(&self) -> Result<(), LlmError> {
+        self.lock().restore_context()
+    }
+
+    /// 用当前模型执行单序列贪心文本生成（可选临时挂载 LoRA 适配器）。
+    /// 生成期间与 `score` 互斥并响应 [`Self::cancel`]；结束后立即释放生成上下文与 LoRA，
+    /// 打分 KV 缓存自动失效并在下次打分时按需重建。
+    pub fn generate(&self, prompt: &str, options: &GenerateOptions) -> Result<String, LlmError> {
+        let ticket = self.cancel.ticket();
+        let mut engine = self.lock();
+        self.cancel.begin(ticket);
+        engine.generate(prompt, options)
     }
 
     /// 最近一次打分调用的统计信息
@@ -211,7 +234,7 @@ mod tests {
         assert!(o.max_outputs >= o.max_parallel);
     }
 
-    #[cfg(not(feature = "llama"))]
+    #[cfg(not(any(feature = "llama", feature = "llama-dlopen")))]
     #[test]
     fn load_reports_missing_llm_support() {
         assert!(!LlmScorer::is_supported());
@@ -221,7 +244,7 @@ mod tests {
         assert_eq!(crate::phys_footprint_bytes(), None);
     }
 
-    #[cfg(feature = "llama")]
+    #[cfg(any(feature = "llama", feature = "llama-dlopen"))]
     #[test]
     fn load_reports_missing_model_file() {
         assert!(LlmScorer::is_supported());
@@ -304,5 +327,30 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn generate_invalidates_kv_cache_trims_stop_and_reports_missing_lora() {
+        let mut fake = FakeBackend::with_default_limits();
+        fake.generate_reply = Some("我后天下午三点到。<|im_end|>多余尾巴".to_string());
+        let scorer = LlmScorer::with_backend(Box::new(fake));
+
+        let cands = ["誓言", "食盐", "试验"];
+        let before = scorer.score("他在婚礼上许下了", &cands).unwrap();
+        // 生成后会自动裁剪 stop 串，并使原打分 KV 缓存失效
+        let generated = scorer.generate("原文：嗯那个我明天不对后天下午三点到", &GenerateOptions::default()).unwrap();
+        assert_eq!(generated, "我后天下午三点到。");
+
+        // 再次打分结果与生成前完全一致，且因 KV 已失效重新解码（reused_tokens == 0）
+        let after = scorer.score("他在婚礼上许下了", &cands).unwrap();
+        assert_eq!(after, before);
+        assert_eq!(scorer.last_stats().reused_tokens, 0);
+
+        // 指向不存在的 LoRA 路径应返回明确错误
+        let bad_lora = GenerateOptions {
+            lora_path: Some("/nonexistent/voice_polish.lora.gguf".into()),
+            ..GenerateOptions::default()
+        };
+        assert!(matches!(scorer.generate("测试", &bad_lora), Err(LlmError::Backend(_))));
     }
 }

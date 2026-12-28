@@ -17,12 +17,15 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
     private var hasMore = false
     private var landscape = false
     private var requestedMore = false
+    /// 候选词字号设置（竖屏 pt，基准 20）
+    private var fontSize = IMESettings.defaultCandidateFontSize
     /// 每个候选的宽度，按 GridPacking 排好，每行正好排满
     private var cellWidths: [CGFloat] = []
     private var packedWidth: CGFloat = 0
 
-    /// 每行最多几格
+    /// 默认列数；展开内屏等宽幅画面（≥600pt）自动扩至 8 列
     static let columns: CGFloat = 6
+    static let wideColumns: CGFloat = 8
 
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
@@ -48,6 +51,15 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
         fatalError("init(coder:) has not been implemented")
     }
 
+    /// 候选词字号变化：重新打包列宽并按新行高刷新
+    func setFontSize(_ size: Int) {
+        guard size != fontSize else { return }
+        fontSize = size
+        pack()
+        collectionView.reloadData()
+        layout.invalidateLayout()
+    }
+
     func show(_ newCandidates: [IMECandidate], hasMore newHasMore: Bool, landscape newLandscape: Bool) {
         hasMore = newHasMore
         requestedMore = false
@@ -70,6 +82,10 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
         }
     }
 
+    private var columnCount: CGFloat {
+        collectionView.bounds.width >= 600 ? Self.wideColumns : Self.columns
+    }
+
     private func pack() {
         let available = collectionView.bounds.width
         packedWidth = available
@@ -77,14 +93,21 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
             cellWidths = []
             return
         }
-        let unit = available / Self.columns
-        let needed = candidates.map { CandidateCell.width(for: $0, isFirst: true, landscape: landscape) }
-        let spans = GridPacking.spans(neededWidths: needed, unit: unit, columns: Int(Self.columns))
+        let cols = columnCount
+        let unit = available / cols
+        let needed = candidates.map {
+            CandidateCell.width(for: $0, isFirst: true, landscape: landscape, fontSize: fontSize)
+        }
+        let spans = GridPacking.spans(neededWidths: needed, unit: unit, columns: Int(cols))
         // 向下取整，免得一行的总宽因为小数超出而折行
         cellWidths = spans.map { floor(CGFloat($0) * unit) }
     }
 
-    private var rowHeight: CGFloat { landscape ? 40 : 48 }
+    /// 行高随候选词字号等比增高（基准 20pt 时竖屏 48 / 横屏 40）
+    private var rowHeight: CGFloat {
+        let base: CGFloat = landscape ? 40 : 48
+        return max(base, ceil(base * CGFloat(fontSize) / 20))
+    }
 
     // MARK: - UICollectionView
 
@@ -95,7 +118,8 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
     func collectionView(_ collectionView: UICollectionView, cellForItemAt indexPath: IndexPath) -> UICollectionViewCell {
         let cell = collectionView.dequeueReusableCell(withReuseIdentifier: CandidateGridCell.reuseIdentifier, for: indexPath)
         if let gridCell = cell as? CandidateGridCell {
-            gridCell.configure(candidates[indexPath.item], isFirst: indexPath.item == 0, landscape: landscape)
+            gridCell.configure(candidates[indexPath.item], isFirst: indexPath.item == 0,
+                               landscape: landscape, fontSize: fontSize)
         }
         return cell
     }
@@ -125,7 +149,7 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
 
     func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell,
                         forItemAt indexPath: IndexPath) {
-        guard hasMore, !requestedMore, indexPath.item >= candidates.count - 6 else { return }
+        guard hasMore, !requestedMore, indexPath.item >= candidates.count - Int(columnCount) else { return }
         requestedMore = true
         // 不在 willDisplay 里直接改数据源
         DispatchQueue.main.async { [weak self] in

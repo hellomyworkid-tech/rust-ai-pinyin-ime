@@ -1,0 +1,143 @@
+# macOS InputMethodKit 工程由 XcodeGen 生成：cd platforms/macos && xcodegen generate
+name: AIPinyin
+options:
+  bundleIdPrefix: com.zengji
+  deploymentTarget:
+    macOS: "14.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    DEVELOPMENT_TEAM: 83KV7ZY77L
+    CODE_SIGN_STYLE: Automatic
+    SWIFT_VERSION: "5.0"
+    ARCHS: arm64
+    ONLY_ACTIVE_ARCH: NO
+    MARKETING_VERSION: "1.3.0"
+    CURRENT_PROJECT_VERSION: "1"
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+    ENABLE_HARDENED_RUNTIME: YES
+targets:
+  AIPinyin:
+    type: application
+    platform: macOS
+    sources:
+      - Sources
+      # 直接复用 iOS 经过充分测试的智能中英文标点映射（无 UIKit 依赖）
+      - path: ../ios/Keyboard/Logic/PunctuationMap.swift
+      - path: Resources/InputMethodIcon.tiff
+        buildPhase: resources
+      - path: Resources/zh-Hans.lproj
+        buildPhase: resources
+      - path: Resources/en.lproj
+        buildPhase: resources
+      - path: Resources/fallback_lexicon.bin
+        buildPhase: resources
+    dependencies:
+      - framework: Frameworks/ImeFFI.xcframework
+        embed: false
+    preBuildScripts:
+      - name: 检查 macOS Rust 引擎与兜底词库
+        basedOnDependencyAnalysis: false
+        script: |
+          missing=""
+          [ -f "$SRCROOT/Frameworks/ImeFFI.xcframework/Info.plist" ] || missing="$missing Frameworks/ImeFFI.xcframework"
+          [ -s "$SRCROOT/Resources/fallback_lexicon.bin" ] || missing="$missing Resources/fallback_lexicon.bin"
+          if [ -n "$missing" ]; then
+            echo "error: 缺少$missing。请先运行 platforms/macos/scripts/build-rust.sh"
+            exit 1
+          fi
+    info:
+      path: Generated/Info.plist
+      properties:
+        CFBundleDisplayName: AI 拼音
+        CFBundleName: AIPinyin
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        LSMinimumSystemVersion: $(MACOSX_DEPLOYMENT_TARGET)
+        LSUIElement: true
+        NSPrincipalClass: NSApplication
+        NSHumanReadableCopyright: "Copyright © 2026 AI Pinyin IME Contributors (GPL-3.0-or-later)"
+        InputMethodConnectionName: com.zengji.inputmethod.AIPinyin_Connection
+        InputMethodServerControllerClass: AIPinyinInputController
+        InputMethodServerDelegateClass: AIPinyinInputController
+        TISInputSourceID: com.zengji.inputmethod.AIPinyin
+        TISIntendedLanguage: zh-Hans
+        TISIconIsTemplate: true
+        TICapsLockLanguageSwitchCapable: true
+        tsInputMethodCharacterRepertoireKey:
+          - Hans
+        tsInputMethodIconFileKey: InputMethodIcon.tiff
+        ComponentInputModeDict:
+          tsInputModeListKey:
+            com.zengji.inputmethod.AIPinyin.Pinyin:
+              TISInputSourceID: com.zengji.inputmethod.AIPinyin.Pinyin
+              TISIntendedLanguage: zh-Hans
+              TISIconLabels:
+                Primary: 拼
+              tsInputModeCharacterRepertoireKey:
+                - Hans
+              tsInputModeDefaultStateKey: true
+              tsInputModeIsVisibleKey: true
+              tsInputModeKeyEquivalentModifiersKey: 4608
+              tsInputModeMenuIconFileKey: InputMethodIcon.tiff
+              tsInputModePaletteIconFileKey: InputMethodIcon.tiff
+              tsInputModePrimaryInScriptKey: true
+              tsInputModeScriptKey: smSimpChinese
+          tsVisibleInputModeOrderedArrayKey:
+            - com.zengji.inputmethod.AIPinyin.Pinyin
+    entitlements:
+      path: Generated/AIPinyin.entitlements
+      properties:
+        com.apple.security.app-sandbox: false
+        com.apple.security.network.client: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.zengji.inputmethod.AIPinyin
+        PRODUCT_NAME: AIPinyin
+        DEAD_CODE_STRIPPING: YES
+        OTHER_LDFLAGS:
+          - "-lc++"
+          - "-liconv"
+          - "-framework"
+          - "Accelerate"
+          - "-framework"
+          - "InputMethodKit"
+          - "-framework"
+          - "Carbon"
+      configs:
+        Release:
+          DEPLOYMENT_POSTPROCESSING: YES
+          STRIP_INSTALLED_PRODUCT: YES
+          STRIP_STYLE: non-global
+    scheme:
+      testTargets:
+        - AIPinyinTests
+
+  AIPinyinTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - Tests
+      - Sources/Core
+      - Sources/Engine
+      - Sources/AI
+      - Sources/UI/CandidatePanelController.swift
+      - Sources/InputMethod/ShiftTapDetector.swift
+      - Sources/InputMethod/WakeInputSourceGuard.swift
+      - path: ../ios/Keyboard/Logic/PunctuationMap.swift
+    dependencies:
+      - framework: Frameworks/ImeFFI.xcframework
+        embed: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.zengji.inputmethod.AIPinyin.tests
+        GENERATE_INFOPLIST_FILE: YES
+        OTHER_LDFLAGS:
+          - "-lc++"
+          - "-liconv"
+          - "-framework"
+          - "Accelerate"
+          - "-framework"
+          - "InputMethodKit"
+          - "-framework"
+          - "Carbon"

@@ -14,6 +14,11 @@ default = []
 # 把进程内 llama.cpp 打分器编进来（需要 scripts/build_llama.sh 先产出静态库）。
 # 不启用时接口不变，ime_engine_load_llm 返回「不支持」
 llama = ["ime-llm/llama"]
+# 运行时按需 dlopen 加载本地模型动态库（供 iOS 键盘扩展消除冷启动 dyld 与 C++ 静态构造开销）
+llama-dlopen = ["ime-llm/llama-dlopen"]
+# 星语 tree_lm 前缀树后端：支持完整 156 张量 GGUF；需要运行时 nova_tree_shim 动态库。
+# 未设置 IME_NOVA_BACKEND=llama 时优先使用；垫片不存在则自动回退 llama.cpp。
+nova-tree = ["ime-llm/nova-tree"]
 
 [dependencies]
 ime-lexicon = { path = "../ime-lexicon" }

@@ -90,7 +90,7 @@ final class AppWalkthroughTests: XCTestCase {
         shot("01-home-scrolled")
 
         // AI 选词：三种方式
-        tab("AI 选词")
+        tab("AI 与语音")
         tapMode("off")
         shot("02-ai-off")
         tapMode("apple")
@@ -100,15 +100,36 @@ final class AppWalkthroughTests: XCTestCase {
         XCTAssertTrue(button("mode-local").isSelected)
         shot("04-ai-local")
 
-        // 输入设置
-        tab("输入设置")
+        // 语音输入
+        button("语音输入").tap()
+        XCTAssertTrue(button("voiceASRMode-apple").waitForExistence(timeout: 5))
+        XCTAssertTrue(button("voiceASRMode-senseVoice").exists)
+        shot("05-voice-apple")
+        button("voiceASRMode-senseVoice").tap()
+        XCTAssertTrue(button("voiceASRMode-senseVoice").isSelected)
+        shot("05-voice-sensevoice")
+        button("voiceASRMode-apple").tap()
+
+        // 输入设置（键盘布局置顶 + 模糊音二级页）
+        tab("设置")
+        button("键盘与输入").tap()
+        let fuzzyLink = app.buttons["nav-fuzzyPinyin"].firstMatch
+        scrollTo(fuzzyLink)
+        XCTAssertTrue(fuzzyLink.waitForExistence(timeout: 5))
+        shot("06-input-settings")
+        fuzzyLink.tap()
         let zh = app.switches["toggle-z / zh"].firstMatch
         XCTAssertTrue(zh.waitForExistence(timeout: 5))
         flip(zh)
-        flip(app.switches["toggle-in / ing"].firstMatch)
-        shot("05-input-settings")
-        app.swipeUp()
+        let inIng = app.switches["toggle-in / ing"].firstMatch
+        scrollTo(inIng)
+        flip(inIng)
+        shot("06-fuzzy-pinyin")
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        button("外观与反馈").tap()
         let haptics = app.switches["toggle-haptics"].firstMatch
+        scrollTo(haptics)
         if haptics.waitForExistence(timeout: 2) { flip(haptics) }
         shot("06-input-settings-bottom")
 
@@ -121,7 +142,7 @@ final class AppWalkthroughTests: XCTestCase {
 
     func testDownloadPauseResumeFinishDelete() {
         launch(["SIM_DOWNLOAD_SECONDS": "5"])
-        tab("AI 选词")
+        tab("AI 与语音")
         tapMode("local")
         cleanModels()
         let id = "qwen2.5-0.5b-q4km"
@@ -142,7 +163,7 @@ final class AppWalkthroughTests: XCTestCase {
 
     func testFailureThenAbandon() {
         launch(["SIM_DOWNLOAD_SECONDS": "5", "SIM_DOWNLOAD_FAIL": "qwen3-0.6b-q4km"])
-        tab("AI 选词")
+        tab("AI 与语音")
         tapMode("local")
         cleanModels()
         let id = "qwen3-0.6b-q4km"
@@ -156,7 +177,7 @@ final class AppWalkthroughTests: XCTestCase {
 
     func testSizeMismatchIsRejected() {
         launch(["SIM_DOWNLOAD_SECONDS": "3", "SIM_DOWNLOAD_SHORT": "qwen3-0.6b-q4km"])
-        tab("AI 选词")
+        tab("AI 与语音")
         tapMode("local")
         cleanModels()
         let id = "qwen3-0.6b-q4km"
@@ -170,7 +191,7 @@ final class AppWalkthroughTests: XCTestCase {
 
     func testCellularWarning() {
         launch(["SIM_EXPENSIVE": "1"])
-        tab("AI 选词")
+        tab("AI 与语音")
         tapMode("local")
         cleanModels()
         let id = "qwen2.5-0.5b-q4km"
@@ -188,7 +209,7 @@ final class AppWalkthroughTests: XCTestCase {
 
     func testNotEnoughSpace() {
         launch(["SIM_FREE_BYTES": "150000000"])
-        tab("AI 选词")
+        tab("AI 与语音")
         tapMode("local")
         cleanModels()
         let id = "qwen2.5-0.5b-q4km"
@@ -252,6 +273,6 @@ final class AppWalkthroughTests: XCTestCase {
         Thread.sleep(forTimeInterval: 0.5)
         openApp.tap()
 
-        XCTAssertTrue(app.navigationBars["输入设置"].waitForExistence(timeout: 5), "点击原生 SwiftUI Link 后应经 aipinyin://settings 跳转到输入设置页")
+        XCTAssertTrue(app.navigationBars["设置"].waitForExistence(timeout: 5), "点击原生 SwiftUI Link 后应经 aipinyin://settings 跳转到输入设置页")
     }
 }

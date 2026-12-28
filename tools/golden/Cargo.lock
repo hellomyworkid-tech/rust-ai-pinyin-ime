@@ -18,6 +18,7 @@ version = "0.2.0"
 dependencies = [
  "ime-core",
  "ime-lexicon",
+ "memmap2",
  "serde",
  "serde_json",
  "thiserror",

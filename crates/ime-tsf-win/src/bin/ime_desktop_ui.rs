@@ -9,7 +9,7 @@
 //!    - 光标 `|` 停留在哪个拼音音节上，下方候选词列表 `1~5` 就自动展示从该音节出发的候选词/单字/英文词；
 //!    - 按数字键 `1~5` 或鼠标点击候选词，即可替换该音节对应的词并自动将光标移回句尾。
 
-use ime_ai::DualModeAiOrchestrator;
+use ime_ai::{AiPolicy, DualModeAiOrchestrator};
 use ime_core::{AppScene, ImeCoreEngine, SegmentSpan};
 use ime_lexicon::CompiledLexicon;
 use ime_tsf_win::{TsfKeySession, VirtualKey};
@@ -133,6 +133,26 @@ unsafe fn disable_window_system_ime(hwnd: isize) {
     }
 }
 
+#[link(name = "advapi32")]
+extern "system" {
+    fn RegOpenKeyExW(
+        h_key: isize,
+        lp_sub_key: *const u16,
+        ul_options: u32,
+        sam_desired: u32,
+        phk_result: *mut isize,
+    ) -> i32;
+    fn RegQueryValueExW(
+        h_key: isize,
+        lp_value_name: *const u16,
+        lp_reserved: *mut u32,
+        lp_type: *mut u32,
+        lp_data: *mut u8,
+        lpcb_data: *mut u32,
+    ) -> i32;
+    fn RegCloseKey(h_key: isize) -> i32;
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> u16;
@@ -208,6 +228,8 @@ extern "system" {
 }
 
 const WM_DESTROY: u32 = 0x0002;
+const WM_SETTINGCHANGE: u32 = 0x001A;
+const WM_THEMECHANGED: u32 = 0x031A;
 const WM_PAINT: u32 = 0x000F;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_KEYDOWN: u32 = 0x0100;
@@ -283,6 +305,118 @@ const PRESETS: &[PresetItem] = &[
 #[inline]
 const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+/// 跟随 Windows「选择应用模式」（AppsUseLightTheme）：暗色沿用原深色体验台配色，
+/// 浅色则把每个深色 token 映射到对应的浅色值，保持同样层次与可读性。
+static SYS_DARK_MODE: std::sync::atomic::AtomicI8 = std::sync::atomic::AtomicI8::new(-1);
+
+unsafe fn read_apps_use_light_theme() -> Option<bool> {
+    const HKEY_CURRENT_USER: isize = -2147483647isize;
+    const KEY_READ: u32 = 0x20019;
+    let sub = to_wide("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+    let mut hk: isize = 0;
+    if RegOpenKeyExW(HKEY_CURRENT_USER, sub.as_ptr(), 0, KEY_READ, &mut hk) != 0 || hk == 0 {
+        return None;
+    }
+    let name = to_wide("AppsUseLightTheme");
+    let mut data: u32 = 0;
+    let mut cb = std::mem::size_of::<u32>() as u32;
+    let mut ty: u32 = 0;
+    let rc = RegQueryValueExW(
+        hk,
+        name.as_ptr(),
+        std::ptr::null_mut(),
+        &mut ty,
+        &mut data as *mut u32 as *mut u8,
+        &mut cb,
+    );
+    RegCloseKey(hk);
+    if rc != 0 || ty != 4 {
+        return None;
+    }
+    Some(data != 0)
+}
+
+fn system_dark_mode() -> bool {
+    use std::sync::atomic::Ordering;
+    let cached = SYS_DARK_MODE.load(Ordering::Relaxed);
+    if cached >= 0 {
+        return cached == 1;
+    }
+    let dark = unsafe { read_apps_use_light_theme() }
+        .map(|light| !light)
+        .unwrap_or(false);
+    SYS_DARK_MODE.store(if dark { 1 } else { 0 }, Ordering::Relaxed);
+    dark
+}
+
+/// 深色 token → 浅色 token（COLORREF）
+const LIGHT_COLORS: &[(u32, u32)] = &[
+    (rgb(18, 20, 27), rgb(245, 246, 248)),
+    (rgb(24, 30, 42), rgb(248, 250, 253)),
+    (rgb(26, 30, 40), rgb(255, 255, 255)),
+    (rgb(28, 33, 46), rgb(236, 240, 247)),
+    (rgb(28, 62, 48), rgb(230, 247, 237)),
+    (rgb(30, 36, 50), rgb(238, 241, 247)),
+    (rgb(32, 37, 50), rgb(255, 255, 255)),
+    (rgb(35, 42, 58), rgb(240, 244, 250)),
+    (rgb(35, 85, 65), rgb(215, 240, 225)),
+    (rgb(35, 95, 70), rgb(22, 120, 75)),
+    (rgb(38, 105, 78), rgb(38, 140, 95)),
+    (rgb(40, 48, 66), rgb(255, 255, 255)),
+    (rgb(42, 52, 72), rgb(240, 244, 250)),
+    (rgb(42, 52, 74), rgb(235, 240, 248)),
+    (rgb(42, 115, 85), rgb(38, 140, 95)),
+    (rgb(45, 105, 175), rgb(37, 99, 235)),
+    (rgb(45, 130, 95), rgb(30, 130, 85)),
+    (rgb(48, 72, 112), rgb(59, 130, 246)),
+    (rgb(50, 58, 78), rgb(224, 232, 244)),
+    (rgb(58, 45, 70), rgb(248, 240, 252)),
+    (rgb(60, 75, 105), rgb(205, 220, 240)),
+    (rgb(62, 80, 118), rgb(205, 220, 240)),
+    (rgb(65, 40, 48), rgb(253, 235, 235)),
+    (rgb(65, 85, 120), rgb(205, 220, 240)),
+    (rgb(65, 95, 145), rgb(190, 215, 245)),
+    (rgb(95, 60, 90), rgb(240, 225, 245)),
+    (rgb(110, 55, 65), rgb(255, 225, 225)),
+    (rgb(115, 210, 255), rgb(0, 103, 192)),
+    (rgb(130, 245, 180), rgb(22, 130, 70)),
+    (rgb(140, 155, 185), rgb(92, 100, 112)),
+    (rgb(140, 235, 195), rgb(22, 130, 70)),
+    (rgb(145, 175, 215), rgb(96, 110, 135)),
+    (rgb(148, 175, 205), rgb(92, 100, 112)),
+    (rgb(155, 175, 210), rgb(96, 110, 135)),
+    (rgb(160, 175, 200), rgb(92, 100, 112)),
+    (rgb(160, 175, 205), rgb(92, 100, 112)),
+    (rgb(180, 200, 235), rgb(80, 95, 120)),
+    (rgb(200, 210, 230), rgb(28, 32, 38)),
+    (rgb(210, 220, 238), rgb(28, 32, 38)),
+    (rgb(210, 225, 250), rgb(28, 32, 38)),
+    (rgb(210, 230, 255), rgb(28, 32, 38)),
+    (rgb(215, 120, 20), rgb(225, 115, 15)),
+    (rgb(220, 230, 250), rgb(28, 32, 38)),
+    (rgb(235, 242, 255), rgb(28, 32, 38)),
+    (rgb(235, 255, 245), rgb(255, 255, 255)),
+    (rgb(245, 220, 255), rgb(110, 55, 130)),
+    (rgb(245, 248, 255), rgb(28, 32, 38)),
+    (rgb(255, 200, 110), rgb(180, 95, 0)),
+    (rgb(255, 210, 90), rgb(230, 150, 0)),
+    (rgb(255, 210, 210), rgb(196, 43, 28)),
+    (rgb(255, 238, 135), rgb(28, 60, 40)),
+    (rgb(255, 245, 150), rgb(80, 40, 0)),
+    (rgb(255, 255, 255), rgb(255, 255, 255)),
+];
+fn c(r: u8, g: u8, b: u8) -> u32 {
+    let col = rgb(r, g, b);
+    if system_dark_mode() {
+        return col;
+    }
+    LIGHT_COLORS
+        .iter()
+        .find(|&&(dark, _)| dark == col)
+        .map(|&(_, light)| light)
+        .unwrap_or(col)
 }
 
 /// 估算单个拼音音节块在预编辑栏中的像素宽度（紧凑排布确保 22+ 音节超长句单行完整显示）
@@ -709,7 +843,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
             let old_bm = SelectObject(hdc, hbm);
 
             SetBkMode(hdc, TRANSPARENT);
-            fill_rect_color(hdc, 0, 0, WIN_W, WIN_H, rgb(18, 20, 27));
+            fill_rect_color(hdc, 0, 0, WIN_W, WIN_H, c(18, 20, 27));
 
             let font_face = to_wide("Microsoft YaHei UI");
             let h_font_title = CreateFontW(20, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_face.as_ptr());
@@ -718,13 +852,13 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
             let old_font = SelectObject(hdc, h_font_title);
 
             // 顶部导航栏
-            fill_rect_color(hdc, 0, 0, WIN_W, 46, rgb(28, 33, 46));
+            fill_rect_color(hdc, 0, 0, WIN_W, 46, c(28, 33, 46));
             draw_text(
                 hdc,
                 20,
                 12,
                 "Rust AI 拼音输入法桌面体验台 (光标在拼音音节上左右移动 · 原地改错拼音 · 音节候选自动联动)",
-                rgb(115, 210, 255),
+                c(115, 210, 255),
             );
 
             SelectObject(hdc, h_font_body);
@@ -737,16 +871,16 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                     let hotspots = build_hotspots(&vm.syllable_spans, vm.active_syllable_index);
 
                     // 1. 绘制场景切换标签栏
-                    draw_text(hdc, 20, 62, "焦点应用场景:", rgb(160, 175, 200));
+                    draw_text(hdc, 20, 62, "焦点应用场景:", c(160, 175, 200));
                     for (i, &(sc, label)) in SCENES.iter().enumerate() {
                         let sp = hotspots.iter().find(|h| h.zone == HitZone::SceneTab(i)).unwrap();
                         let active = session.active_scene == sc;
                         let bg = if active {
-                            rgb(45, 105, 175)
+                            c(45, 105, 175)
                         } else if hover == HitZone::SceneTab(i) {
-                            rgb(50, 58, 78)
+                            c(50, 58, 78)
                         } else {
-                            rgb(32, 37, 50)
+                            c(32, 37, 50)
                         };
                         fill_rect_struct(hdc, &sp.rect, bg);
                         draw_text(
@@ -754,31 +888,31 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                             sp.rect.left + 12,
                             sp.rect.top + 6,
                             label,
-                            if active { rgb(255, 255, 255) } else { rgb(200, 210, 230) },
+                            if active { c(255, 255, 255) } else { c(200, 210, 230) },
                         );
                     }
 
                     // 2. 绘制 6 个一键测试预设按钮
-                    draw_text(hdc, 20, 100, "鼠标一键测试:", rgb(160, 175, 200));
+                    draw_text(hdc, 20, 100, "鼠标一键测试:", c(160, 175, 200));
                     for (i, preset) in PRESETS.iter().enumerate() {
                         let sp = hotspots.iter().find(|h| h.zone == HitZone::PresetBtn(i)).unwrap();
                         let bg = if hover == HitZone::PresetBtn(i) {
-                            rgb(60, 75, 105)
+                            c(60, 75, 105)
                         } else {
-                            rgb(35, 42, 58)
+                            c(35, 42, 58)
                         };
                         fill_rect_struct(hdc, &sp.rect, bg);
-                        draw_text(hdc, sp.rect.left + 10, sp.rect.top + 5, preset.label, rgb(220, 230, 250));
+                        draw_text(hdc, sp.rect.left + 10, sp.rect.top + 5, preset.label, c(220, 230, 250));
                     }
 
                     // 3. 模拟文档编辑框区域
-                    fill_rect_color(hdc, 20, 168, 1020, 282, rgb(26, 30, 40));
+                    fill_rect_color(hdc, 20, 168, 1020, 282, c(26, 30, 40));
                     draw_text(
                         hdc,
                         32,
                         180,
                         "【当前编辑器上屏文本 (Surrounding Context)】：",
-                        rgb(140, 155, 185),
+                        c(140, 155, 185),
                     );
 
                     // 清空上文按钮
@@ -787,12 +921,12 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                         hdc,
                         &clear_ctx_sp.rect,
                         if hover == HitZone::ClearContextBtn {
-                            rgb(110, 55, 65)
+                            c(110, 55, 65)
                         } else {
-                            rgb(65, 40, 48)
+                            c(65, 40, 48)
                         },
                     );
-                    draw_text(hdc, clear_ctx_sp.rect.left + 20, clear_ctx_sp.rect.top + 6, "清空上文", rgb(255, 210, 210));
+                    draw_text(hdc, clear_ctx_sp.rect.left + 20, clear_ctx_sp.rect.top + 6, "清空上文", c(255, 210, 210));
 
                     SelectObject(hdc, h_font_bold);
                     let history_display = if session.committed_history.is_empty() {
@@ -800,7 +934,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                     } else {
                         truncate_left_chars(&session.committed_history, 48)
                     };
-                    draw_text(hdc, 36, 212, &history_display, rgb(245, 248, 255));
+                    draw_text(hdc, 36, 212, &history_display, c(245, 248, 255));
                     SelectObject(hdc, h_font_body);
 
                     if let Some(ghost) = &session.pending_ghost_text {
@@ -809,24 +943,24 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                             hdc,
                             &ghost_sp.rect,
                             if hover == HitZone::AcceptGhostBtn {
-                                rgb(35, 85, 65)
+                                c(35, 85, 65)
                             } else {
-                                rgb(28, 62, 48)
+                                c(28, 62, 48)
                             },
                         );
                         let ghost_str = format!(
                             "✨ AI 灰字续写预测: \"{}{}\"   [点击此处 或 按 Tab 键一键补全]",
                             session.committed_history, ghost
                         );
-                        draw_text(hdc, 42, 252, &ghost_str, rgb(130, 245, 180));
+                        draw_text(hdc, 42, 252, &ghost_str, c(130, 245, 180));
                     }
 
                     // 4. 悬浮候选词窗口区域
-                    fill_rect_color(hdc, 20, 290, 1020, 628, rgb(30, 36, 50));
+                    fill_rect_color(hdc, 20, 290, 1020, 628, c(30, 36, 50));
                     if vm.visible {
                         // 4.1 预编辑拼音音节栏（整行全宽 112..1008，带实时光标 `|`，支持 ←/→ 移动、点击任意拼音音节、原地退格改拼音）
                         SelectObject(hdc, h_font_bold);
-                        draw_text(hdc, 32, 303, "拼音音节:", rgb(180, 200, 235));
+                        draw_text(hdc, 32, 303, "拼音音节:", c(180, 200, 235));
                         SelectObject(hdc, h_font_body);
 
                         let total_syls = vm.syllable_spans.len();
@@ -843,13 +977,13 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                                     .any(|(&s, &(e, _))| syl.start >= s && syl.end <= e);
 
                                 let bg = if is_active {
-                                    rgb(215, 120, 20) // 当前光标所在的活跃拼音音节（亮橙色高亮）
+                                    c(215, 120, 20) // 当前光标所在的活跃拼音音节（亮橙色高亮）
                                 } else if is_pinned {
-                                    rgb(42, 115, 85) // 已手动选词锁定的音节
+                                    c(42, 115, 85) // 已手动选词锁定的音节
                                 } else if is_hover {
-                                    rgb(62, 80, 118)
+                                    c(62, 80, 118)
                                 } else {
-                                    rgb(40, 48, 66)
+                                    c(40, 48, 66)
                                 };
                                 fill_rect_struct(hdc, &syl_sp.rect, bg);
 
@@ -859,9 +993,9 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                                     is_active || is_tail_caret,
                                 );
                                 let text_col = if is_active || is_tail_caret {
-                                    rgb(255, 245, 150)
+                                    c(255, 245, 150)
                                 } else {
-                                    rgb(235, 242, 255)
+                                    c(235, 242, 255)
                                 };
                                 draw_text(
                                     hdc,
@@ -874,9 +1008,9 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                         }
 
                         // 4.2 第二行：左侧【实时整句预览】，右侧【◀音节 | 音节▶ | 上页(-) | 下页(=) | 整句上屏 | 清空(Esc)】
-                        fill_rect_color(hdc, 32, 336, 636, 366, rgb(24, 30, 42));
+                        fill_rect_color(hdc, 32, 336, 636, 366, c(24, 30, 42));
                         let prefix_label = "整句: ";
-                        draw_text(hdc, 40, 342, prefix_label, rgb(148, 175, 205));
+                        draw_text(hdc, 40, 342, prefix_label, c(148, 175, 205));
                         let mut cur_x = 40 + measure_text_width(hdc, prefix_label);
                         let max_x = 630;
                         for (part_text, is_pinned) in &vm.full_sentence_parts {
@@ -886,14 +1020,14 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                             let w = measure_text_width(hdc, part_text);
                             if *is_pinned {
                                 let right_x = (cur_x + w + 6).min(max_x);
-                                fill_rect_color(hdc, cur_x, 339, right_x, 363, rgb(38, 105, 78));
-                                fill_rect_color(hdc, cur_x, 361, right_x, 363, rgb(255, 210, 90));
+                                fill_rect_color(hdc, cur_x, 339, right_x, 363, c(38, 105, 78));
+                                fill_rect_color(hdc, cur_x, 361, right_x, 363, c(255, 210, 90));
                                 SelectObject(hdc, h_font_bold);
-                                draw_text(hdc, cur_x + 3, 342, part_text, rgb(255, 238, 135));
+                                draw_text(hdc, cur_x + 3, 342, part_text, c(255, 238, 135));
                                 SelectObject(hdc, h_font_body);
                                 cur_x = right_x + 3;
                             } else {
-                                draw_text(hdc, cur_x, 342, part_text, rgb(140, 235, 195));
+                                draw_text(hdc, cur_x, 342, part_text, c(140, 235, 195));
                                 cur_x += w;
                             }
                         }
@@ -902,7 +1036,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                                 let hint_str = format!("  (当前音节 '{}'->「{}」)", syl.code_key, syl.text);
                                 let hw = measure_text_width(hdc, &hint_str);
                                 if cur_x + hw <= max_x {
-                                    draw_text(hdc, cur_x, 342, &hint_str, rgb(145, 175, 215));
+                                    draw_text(hdc, cur_x, 342, &hint_str, c(145, 175, 215));
                                 }
                             }
                         }
@@ -912,48 +1046,48 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                             hdc,
                             &prev_syl_sp.rect,
                             if hover == HitZone::PrevSyllableBtn {
-                                rgb(65, 85, 120)
+                                c(65, 85, 120)
                             } else {
-                                rgb(42, 52, 72)
+                                c(42, 52, 72)
                             },
                         );
-                        draw_text(hdc, prev_syl_sp.rect.left + 5, prev_syl_sp.rect.top + 6, "◀音节", rgb(210, 230, 255));
+                        draw_text(hdc, prev_syl_sp.rect.left + 5, prev_syl_sp.rect.top + 6, "◀音节", c(210, 230, 255));
 
                         let next_syl_sp = hotspots.iter().find(|h| h.zone == HitZone::NextSyllableBtn).unwrap();
                         fill_rect_struct(
                             hdc,
                             &next_syl_sp.rect,
                             if hover == HitZone::NextSyllableBtn {
-                                rgb(65, 85, 120)
+                                c(65, 85, 120)
                             } else {
-                                rgb(42, 52, 72)
+                                c(42, 52, 72)
                             },
                         );
-                        draw_text(hdc, next_syl_sp.rect.left + 5, next_syl_sp.rect.top + 6, "音节▶", rgb(210, 230, 255));
+                        draw_text(hdc, next_syl_sp.rect.left + 5, next_syl_sp.rect.top + 6, "音节▶", c(210, 230, 255));
 
                         let prev_sp = hotspots.iter().find(|h| h.zone == HitZone::PrevPageBtn).unwrap();
                         fill_rect_struct(
                             hdc,
                             &prev_sp.rect,
                             if hover == HitZone::PrevPageBtn {
-                                rgb(60, 75, 105)
+                                c(60, 75, 105)
                             } else {
-                                rgb(40, 48, 66)
+                                c(40, 48, 66)
                             },
                         );
-                        draw_text(hdc, prev_sp.rect.left + 6, prev_sp.rect.top + 6, "上页(-)", rgb(210, 225, 250));
+                        draw_text(hdc, prev_sp.rect.left + 6, prev_sp.rect.top + 6, "上页(-)", c(210, 225, 250));
 
                         let next_sp = hotspots.iter().find(|h| h.zone == HitZone::NextPageBtn).unwrap();
                         fill_rect_struct(
                             hdc,
                             &next_sp.rect,
                             if hover == HitZone::NextPageBtn {
-                                rgb(60, 75, 105)
+                                c(60, 75, 105)
                             } else {
-                                rgb(40, 48, 66)
+                                c(40, 48, 66)
                             },
                         );
-                        draw_text(hdc, next_sp.rect.left + 6, next_sp.rect.top + 6, "下页(=)", rgb(210, 225, 250));
+                        draw_text(hdc, next_sp.rect.left + 6, next_sp.rect.top + 6, "下页(=)", c(210, 225, 250));
 
                         let commit_full_sp = hotspots
                             .iter()
@@ -963,9 +1097,9 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                             hdc,
                             &commit_full_sp.rect,
                             if hover == HitZone::CommitFullSentenceBtn {
-                                rgb(45, 130, 95)
+                                c(45, 130, 95)
                             } else {
-                                rgb(35, 95, 70)
+                                c(35, 95, 70)
                             },
                         );
                         draw_text(
@@ -973,7 +1107,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                             commit_full_sp.rect.left + 5,
                             commit_full_sp.rect.top + 6,
                             "整句上屏",
-                            rgb(235, 255, 245),
+                            c(235, 255, 245),
                         );
 
                         let clear_py_sp = hotspots.iter().find(|h| h.zone == HitZone::ClearPinyinBtn).unwrap();
@@ -981,9 +1115,9 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                             hdc,
                             &clear_py_sp.rect,
                             if hover == HitZone::ClearPinyinBtn {
-                                rgb(95, 60, 90)
+                                c(95, 60, 90)
                             } else {
-                                rgb(58, 45, 70)
+                                c(58, 45, 70)
                             },
                         );
                         let clear_label = if vm.active_syllable_index.is_some() {
@@ -991,13 +1125,13 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                         } else {
                             "清空"
                         };
-                        draw_text(hdc, clear_py_sp.rect.left + 10, clear_py_sp.rect.top + 6, clear_label, rgb(245, 220, 255));
+                        draw_text(hdc, clear_py_sp.rect.left + 10, clear_py_sp.rect.top + 6, clear_label, c(245, 220, 255));
 
                         // 4.3 状态提示行
                         let hint_color = if vm.active_syllable_index.is_some() {
-                            rgb(255, 200, 110)
+                            c(255, 200, 110)
                         } else {
-                            rgb(155, 175, 210)
+                            c(155, 175, 210)
                         };
                         let hint_line = format!(
                             "💡 {}   (按 ← → 移动拼音光标可直接退格改错拼音，第 {}/{} 页)",
@@ -1016,15 +1150,15 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                                 fill_rect_struct(
                                     hdc,
                                     &row_sp.rect,
-                                    if is_hover { rgb(65, 95, 145) } else { rgb(48, 72, 112) },
+                                    if is_hover { c(65, 95, 145) } else { c(48, 72, 112) },
                                 );
                             } else if is_hover {
-                                fill_rect_struct(hdc, &row_sp.rect, rgb(42, 52, 74));
+                                fill_rect_struct(hdc, &row_sp.rect, c(42, 52, 74));
                             }
                             let color = if is_selected {
-                                rgb(255, 255, 255)
+                                c(255, 255, 255)
                             } else {
-                                rgb(210, 220, 238)
+                                c(210, 220, 238)
                             };
                             let action_tip = if vm.active_syllable_index.is_some() {
                                 "选定该音节词并自动合成整句"
@@ -1047,7 +1181,7 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
                             36,
                             335,
                             "候选框待命：请直接敲击键盘字母 A-Z 输入拼音，或用鼠标点击上方 6 个「鼠标一键测试」按钮体验！",
-                            rgb(160, 175, 205),
+                            c(160, 175, 205),
                         );
                     }
                 }
@@ -1069,6 +1203,11 @@ unsafe extern "system" fn wnd_proc(hwnd: isize, msg: u32, w_param: usize, l_para
             PostQuitMessage(0);
             0
         }
+        WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            SYS_DARK_MODE.store(-1, std::sync::atomic::Ordering::Relaxed);
+            InvalidateRect(hwnd, null(), 1);
+            DefWindowProcW(hwnd, msg, w_param, l_param)
+        }
         _ => DefWindowProcW(hwnd, msg, w_param, l_param),
     }
 }
@@ -1085,7 +1224,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut core = ImeCoreEngine::new(lexicon);
     let persistent_cfg = ime_tsf_win::ImePersistentConfig::load_or_default();
     core.fuzzy_config = persistent_cfg.fuzzy_config.clone();
-    let ai = DualModeAiOrchestrator::new(persistent_cfg.ai_config.clone());
+    core.set_shuangpin(persistent_cfg.shuangpin);
+    let ai = DualModeAiOrchestrator::new(persistent_cfg.ai_config.clone(), AiPolicy::desktop());
     if !args.iter().any(|a| a == "--self-test") {
         core.enable_persistence(ime_core::UserDict::default_storage_path());
     }

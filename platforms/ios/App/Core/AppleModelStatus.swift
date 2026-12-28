@@ -49,7 +49,7 @@ enum AppleModelStatus: Equatable {
         case .available:
             return "模型已经就绪，选词在这台 iPhone 上完成，不需要下载，也不联网。"
         case .deviceNotEligible:
-            return "这台设备（或所在的国家和地区）用不了 Apple 智能，所以没有端侧模型。已经下载并选中了本地模型的话，键盘会自动改用它；否则按词频和规则选词。"
+            return "这台设备（或所在的国家和地区）暂未向第三方应用开放 Apple 端侧模型。已经下载并选中了本地模型的话，键盘会自动改用它；否则按词频和规则选词。"
         case .appleIntelligenceNotEnabled:
             return "这台设备支持，但 Apple 智能还没有打开。到「设置」→「Apple 智能与 Siri」里打开，回到这里会自动更新。在此之前键盘改用已下载的本地模型；没有本地模型就按词频和规则选词。"
         case .modelNotReady:
@@ -58,21 +58,79 @@ enum AppleModelStatus: Equatable {
             return "系统没有给出明确的状态。键盘每次出现时会再检查一次；不可用时改用已下载并选中的本地模型，没有就按词频和规则选词。"
         }
     }
+
+    /// 语音输入页「AI 整理语音结果」开关下的状态说明（结合本地模型与离线规则回退链）。
+    func voicePolishSubtitle(hasLocalModel: Bool) -> String {
+        switch self {
+        case .available:
+            return "优先用 Apple 端侧模型去掉口头禅、按改口保留最终说法，约多等 1 秒；改动过大时自动保底"
+        case .appleIntelligenceNotEnabled:
+            if hasLocalModel {
+                return "当前使用已下载的本地模型与离线规则整理（去口头禅、口吃、改口与补标点）；也可在「设置 › Apple 智能与 Siri」开启 Apple 智能"
+            }
+            return "当前使用内置离线规则整理（去口头禅、口吃和常见改口）；下载本地模型或在系统设置开启 Apple 智能后可进一步增强效果"
+        case .modelNotReady:
+            if hasLocalModel {
+                return "Apple 端侧模型准备中，当前先用已下载的本地模型与离线规则整理，就绪后自动切换"
+            }
+            return "Apple 端侧模型准备中，当前先用内置离线规则整理，就绪后自动切换"
+        case .deviceNotEligible:
+            if hasLocalModel {
+                return "当前使用已下载的本地模型与离线规则整理（去口头禅、口吃、改口与补标点），完全离线，改动过大时自动保底"
+            }
+            return "当前使用内置离线规则整理（去口头禅、口吃和常见改口）；在「AI 选词」下载本地模型后可进一步增强标点与整理效果"
+        case .unknown:
+            if hasLocalModel {
+                return "支持本地模型与离线规则整理，正在检测 Apple 端侧模型可用状态"
+            }
+            return "支持内置离线规则整理，正在检测 Apple 端侧模型可用状态"
+        }
+    }
+
+    var voicePolishSubtitle: String {
+        voicePolishSubtitle(hasLocalModel: false)
+    }
 }
 
 @MainActor
 final class AppleModelMonitor: ObservableObject {
     @Published private(set) var status: AppleModelStatus
 
-    private let read: () -> AppleModelStatus
+    private let read: (() -> AppleModelStatus)?
+    private var refreshTask: Task<Void, Never>?
 
     init(read: @escaping () -> AppleModelStatus = AppleModelStatus.current) {
         self.read = read
         status = read()
     }
 
+    private init(initialStatus: AppleModelStatus) {
+        self.read = nil
+        self.status = initialStatus
+    }
+
+    /// 正式运行用：不在主线程同步访问 `SystemLanguageModel.default.availability`（守护进程休眠时会 XPC 卡住主线程 0.5–1.5s）
+    static func live() -> AppleModelMonitor {
+        let monitor = AppleModelMonitor(initialStatus: .unknown)
+        monitor.refresh()
+        return monitor
+    }
+
     func refresh() {
-        let next = read()
-        if next != status { status = next }
+        if let read {
+            let next = read()
+            if next != status { status = next }
+            return
+        }
+        refreshTask?.cancel()
+        refreshTask = Task { @MainActor [weak self] in
+            let next = await Task.detached(priority: .utility) {
+                AppleModelStatus.current()
+            }.value
+            guard let self, !Task.isCancelled else { return }
+            if next != self.status {
+                self.status = next
+            }
+        }
     }
 }

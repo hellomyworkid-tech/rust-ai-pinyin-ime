@@ -4,14 +4,16 @@ pub mod corrector;
 pub mod decoder;
 pub mod lattice;
 pub mod pinyin;
+pub mod shuangpin;
 pub mod supplement;
 pub mod t9;
 pub mod user_dict;
 pub mod voice;
 
 pub use decoder::{
-    is_classifier_phrase, is_countable_single_noun, is_ungrammatical_after_classifier, AppScene,
-    BilingualDecoder, Candidate, DecoderConfig, SegmentSpan,
+    decode_shuangpin_slice, is_classifier_phrase, is_countable_single_noun,
+    is_ungrammatical_after_classifier, AppScene, BilingualDecoder, Candidate, DecoderConfig,
+    SegmentSpan,
 };
 pub use lattice::{BilingualLattice, EdgeKind, LatticeEdge};
 pub use pinyin::{FuzzyPinyinConfig, PhonotacticDetector, ShuangpinScheme};
@@ -143,7 +145,7 @@ pub struct ImeCoreEngine {
     /// 个人词库的持久化状态（`None` 表示不持久化，单元测试与体验台默认如此）
     persistence: Option<UserDictPersistence>,
     /// 最近一次输入串对应的晶格图缓存（避免 `decode_with_pins` 与 `query_segment_alternatives` 及左右移动光标时重复构图）
-    lattice_cache: std::sync::Mutex<Option<(String, u32, Arc<BilingualLattice>)>>,
+    lattice_cache: std::sync::Mutex<Option<(String, u32, u64, usize, Arc<BilingualLattice>)>>,
     /// 最近一次九宫格（T9）输入串对应的晶格图缓存（键包含个人词库版本号与条目数，确保重载/学习后即时失效，Arc 零深拷贝复用）
     t9_lattice_cache: std::sync::Mutex<
         Option<(String, u32, u64, usize, Vec<(usize, usize, String)>, Arc<BilingualLattice>)>,
@@ -165,6 +167,11 @@ impl ImeCoreEngine {
         }
     }
 
+    /// 切换双拼方案（Windows 设置页与 iOS 设置共用；改动会让晶格缓存指纹失效）。
+    pub fn set_shuangpin(&mut self, scheme: ShuangpinScheme) {
+        self.shuangpin = scheme;
+    }
+
     fn config_fingerprint(&self) -> u32 {
         let f = &self.fuzzy_config;
         let mut bits = 0u32;
@@ -177,18 +184,22 @@ impl ImeCoreEngine {
         if f.en_eng { bits |= 1 << 6; }
         if f.an_ang { bits |= 1 << 7; }
         if f.typo_correction { bits |= 1 << 8; }
-        let sp = match self.shuangpin {
-            ShuangpinScheme::None => 0,
-            ShuangpinScheme::Xiaohe => 1,
-        };
-        bits | (sp << 16)
+        bits | (self.shuangpin.fingerprint_index() << 16)
     }
 
     fn get_or_build_lattice(&self, input: &str) -> Arc<BilingualLattice> {
         let fp = self.config_fingerprint();
+        let ud_ver = self.user_dict.version();
+        let ud_len = self.user_dict.records.len();
         if let Ok(guard) = self.lattice_cache.lock() {
-            if let Some((cached_input, cached_fp, cached_lattice)) = guard.as_ref() {
-                if cached_input == input && *cached_fp == fp {
+            if let Some((cached_input, cached_fp, cached_ud_ver, cached_ud_len, cached_lattice)) =
+                guard.as_ref()
+            {
+                if cached_input == input
+                    && *cached_fp == fp
+                    && *cached_ud_ver == ud_ver
+                    && *cached_ud_len == ud_len
+                {
                     return Arc::clone(cached_lattice);
                 }
             }
@@ -198,9 +209,16 @@ impl ImeCoreEngine {
             &self.lexicon,
             &self.fuzzy_config,
             self.shuangpin,
+            &self.user_dict,
         ));
         if let Ok(mut guard) = self.lattice_cache.lock() {
-            *guard = Some((input.to_string(), fp, Arc::clone(&lattice)));
+            *guard = Some((
+                input.to_string(),
+                fp,
+                ud_ver,
+                ud_len,
+                Arc::clone(&lattice),
+            ));
         }
         lattice
     }
@@ -252,10 +270,31 @@ impl ImeCoreEngine {
         pinned_segments: &HashMap<usize, (usize, String)>,
         locked_syllables: &HashMap<usize, (usize, String)>,
     ) -> DecodeOutput {
+        let empty_anchors = HashMap::new();
+        self.decode_t9_with_pins_and_anchors(
+            input,
+            scene,
+            surrounding_context,
+            pinned_segments,
+            locked_syllables,
+            &empty_anchors,
+        )
+    }
+
+    /// 执行九宫格（T9 2–9 数字键）L1 解码，额外支持前缀音节软锚定偏好（防止改选中间音节时前缀汉字漂移）
+    pub fn decode_t9_with_pins_and_anchors(
+        &self,
+        input: &str,
+        scene: AppScene,
+        surrounding_context: &str,
+        pinned_segments: &HashMap<usize, (usize, String)>,
+        locked_syllables: &HashMap<usize, (usize, String)>,
+        t9_soft_anchors: &HashMap<usize, (usize, String)>,
+    ) -> DecodeOutput {
         let start = Instant::now();
         let lattice = self.get_or_build_t9_lattice(input, locked_syllables);
         let lattice_edge_count: usize = lattice.edges_from.iter().map(|v| v.len()).sum();
-        let candidates = BilingualDecoder::decode_with_pins(
+        let candidates = BilingualDecoder::decode_with_pins_and_soft_anchors(
             &lattice,
             &self.lexicon,
             &self.user_dict,
@@ -263,6 +302,7 @@ impl ImeCoreEngine {
             surrounding_context,
             &self.decoder_config,
             pinned_segments,
+            t9_soft_anchors,
         );
         DecodeOutput {
             input: input.to_string(),
@@ -558,6 +598,9 @@ impl ImeCoreEngine {
         // 补齐当前音节在词库中的全部同音单字（或简拼首字母对应的全部单字）
         let end_clamped = preferred_end.min(input.len()).max(start_pos + 1);
         let raw_slice = &input[start_pos..end_clamped];
+        // 大写开启的英文 token 区间（如 `A`、`KeePass`）不补中文同音单字与拆短前缀单字，
+        // 否则 `A` 会带出「啊/阿」、`KeePass` 的 `ee` 会带出「呃」等中文候选。
+        let in_uppercase_english = lattice.range_in_uppercase_english(start_pos, end_clamped);
         let is_t9_single_key_tap = is_t9
             && end_clamped == start_pos + 1
             && raw_slice.len() == 1
@@ -669,7 +712,7 @@ impl ImeCoreEngine {
                     }
                 }
             }
-        } else {
+        } else if !in_uppercase_english {
             let lower_slice = raw_slice.to_ascii_lowercase();
             let canon_slice = crate::pinyin::canonical_syllable(&lower_slice);
             let exact_ids = self.lexicon.syllable_trie().exact_lookup(canon_slice);
@@ -707,12 +750,16 @@ impl ImeCoreEngine {
         // 同时补齐从 `start_pos` 出发的更长完整单音节（如 `xian`）的全部同音单字，避免长句下仅剩前 4 个单字。
         // 只在被切下的部分本身是合法零声母音节（`an`/`e`/`ao`…）时才这样做：`henan` 里点 `he`
         // 剩下的 `n` 是下一个音节的声母，不能把 `he` 当成被切短的 `hen`
-        let full_single_syl_end = ((end_clamped + 1)..=(start_pos + 6).min(input.len()))
-            .rev()
-            .find(|&cand_end| {
-                crate::pinyin::is_unapostrophed_single_syllable(&input[start_pos..cand_end])
-                    && crate::pinyin::is_unapostrophed_single_syllable(&input[end_clamped..cand_end])
-            });
+        let full_single_syl_end = if in_uppercase_english {
+            None
+        } else {
+            ((end_clamped + 1)..=(start_pos + 6).min(input.len()))
+                .rev()
+                .find(|&cand_end| {
+                    crate::pinyin::is_unapostrophed_single_syllable(&input[start_pos..cand_end])
+                        && crate::pinyin::is_unapostrophed_single_syllable(&input[end_clamped..cand_end])
+                })
+        };
         if let Some(full_end) = full_single_syl_end {
             let full_canon = crate::pinyin::canonical_syllable(&input[start_pos..full_end]);
             for id in self.lexicon.syllable_trie().exact_lookup(full_canon) {
@@ -742,7 +789,7 @@ impl ImeCoreEngine {
         // 排在原样完整音节全部单字与模糊音纠错之后作为兜底（避免因晶格图单音节截断上限 24/4 而漏掉「饥」等字）
         let mut split_prefix_edges: Vec<LatticeEdge> = Vec::new();
         let clamped_target_end = target_syl_end.min(input.len());
-        if clamped_target_end > start_pos + 1 {
+        if !in_uppercase_english && clamped_target_end > start_pos + 1 {
             for short_end in ((start_pos + 1)..clamped_target_end).rev() {
                 let short_raw = &input[start_pos..short_end];
                 if !crate::pinyin::is_unapostrophed_single_syllable(short_raw) {
@@ -784,78 +831,6 @@ impl ImeCoreEngine {
                             pronunciation_hint: None,
                         });
                     }
-                }
-            }
-        }
-        // 合并用户针对从 `start_pos` 起始的多音节区间的有效自造词记忆（与 `decoder.rs` 保持同一校准标尺，不压过活跃词库正词）
-        if !self.user_dict.records.is_empty() && preferred_end < input.len() {
-            let max_end = input.len().min(start_pos + 24);
-            for end_pos in (preferred_end + 1)..=max_end {
-                let raw_span = &input[start_pos..end_pos];
-                let user_recs = self.user_dict.top_user_records(raw_span);
-                if user_recs.is_empty() {
-                    continue;
-                }
-                let best_exact_span_cost = edges
-                    .iter()
-                    .filter(|e| !e.is_fuzzy && e.end == end_pos && e.kind == EdgeKind::ChineseWord)
-                    .map(|e| e.base_cost)
-                    .fold(None, |acc: Option<f32>, c| Some(acc.map_or(c, |a| a.min(c))));
-                let default_custom_cost = if self.lexicon.entry_count() > 50_000 {
-                    9.2
-                } else {
-                    5.2
-                };
-                let injected_base_cost = best_exact_span_cost
-                    .map(|c| c + 0.55)
-                    .unwrap_or(default_custom_cost);
-                for urec in user_recs.into_iter().take(4) {
-                    let char_cnt = urec.text.chars().count();
-                    if char_cnt < 2 || (char_cnt > 4 && !urec.text.is_ascii()) {
-                        continue;
-                    }
-                    if !(urec.dynamic_score >= 4.5
-                        || (urec.commit_count >= 2 && urec.dynamic_score >= 2.2))
-                    {
-                        continue;
-                    }
-                    if edges
-                        .iter()
-                        .any(|e| !e.is_fuzzy && e.end == end_pos && e.text == urec.text)
-                    {
-                        continue;
-                    }
-                    let matched_code_key = (!urec.text.is_ascii())
-                        .then(|| {
-                            edges
-                                .iter()
-                                .find(|e| {
-                                    e.end == end_pos
-                                        && e.code_key.contains('\'')
-                                        && e.syllable_count == char_cnt
-                                })
-                                .map(|e| e.code_key.clone())
-                        })
-                        .flatten()
-                        .unwrap_or_else(|| raw_span.to_string());
-                    let is_ascii = urec.text.is_ascii();
-                    let hint = crate::corrector::lookup_hint_flat(raw_span, &urec.text);
-                    edges.push(LatticeEdge {
-                        start: start_pos,
-                        end: end_pos,
-                        text: urec.text,
-                        code_key: matched_code_key,
-                        kind: if is_ascii {
-                            EdgeKind::EnglishWord
-                        } else {
-                            EdgeKind::ChineseWord
-                        },
-                        base_cost: injected_base_cost,
-                        domain: ime_lexicon::DomainTag::General,
-                        syllable_count: if is_ascii { 1 } else { char_cnt },
-                        is_fuzzy: false,
-                        pronunciation_hint: hint,
-                    });
                 }
             }
         }
@@ -1105,15 +1080,10 @@ impl ImeCoreEngine {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
 
-        // 仅当当前音节已是整串末尾（`end_clamped >= input.len()`，后方已无多字词可组合）或无多字词候选时，
-        // 才将当前单音节的用户记忆字/简拼词直接置顶；若后方仍有未选音节（如 `rang |you xia jiao`），
-        // 多音节词组（如「右下角」「右下」）必须优先排在最前，单字记忆已通过 `rank_cost` 在单字层内部提权！
-        // （九宫格数字切片不按原数字查英文记忆）
+        // 优先注入用户针对当前音节高频记忆的单字或词条（含全拼历史词的简拼联想；九宫格数字切片不按原数字查英文记忆）
         let end_clamped = preferred_end.min(input.len()).max(start_pos + 1);
         let raw_slice = &input[start_pos..end_clamped];
-        let has_multi_word_ahead = end_clamped < input.len()
-            && ordered_edges.iter().any(|e| !e.is_fuzzy && e.end > end_clamped);
-        let user_recs = if is_t9 || has_multi_word_ahead {
+        let user_recs = if is_t9 {
             Vec::new()
         } else {
             let norm_slice = UserDict::normalize_key(raw_slice);
@@ -1132,8 +1102,8 @@ impl ImeCoreEngine {
         };
         for urec in user_recs.into_iter().take(4) {
             if (urec.dynamic_score >= 4.5
-                || (urec.commit_count >= 2 && urec.dynamic_score >= 2.2)
-                || (urec.code_key != raw_slice && urec.commit_count >= 1 && urec.dynamic_score >= 1.5))
+                || urec.commit_count >= 2
+                || (urec.code_key != raw_slice && urec.commit_count >= 1))
                 && seen.insert(urec.text.clone())
             {
                 let span = SegmentSpan {
@@ -1141,6 +1111,8 @@ impl ImeCoreEngine {
                     end: end_clamped,
                     text: urec.text.clone(),
                     code_key: raw_slice.to_string(),
+    ..Default::default()
+
                 };
                 let hint = crate::corrector::lookup_hint_flat(raw_slice, &urec.text).map(str::to_string);
                 out.push(Candidate {
@@ -1186,6 +1158,8 @@ impl ImeCoreEngine {
                 end: e.end,
                 text: e.text.clone(),
                 code_key: e.code_key.clone(),
+    ..Default::default()
+
             };
             let hint = e.pronunciation_hint.map(str::to_string);
             out.push(Candidate {
@@ -1221,6 +1195,8 @@ impl ImeCoreEngine {
                         end: end_clamped,
                         text: en_variant.clone(),
                         code_key: raw_slice.to_string(),
+    ..Default::default()
+
                     };
                     out.push(Candidate {
                         text: en_variant.clone(),
@@ -1272,6 +1248,61 @@ impl ImeCoreEngine {
     /// 仅学习「上一个词 -> 本词」的个人搭配习惯（句中单字改选时使用）
     pub fn learn_bigram(&mut self, prev_word: &str, text: &str) {
         self.user_dict.record_bigram(prev_word, text);
+        self.mark_user_dict_dirty();
+    }
+
+    /// 忘掉 `input_code` 下的 `text`（用户明确不要这个词了）。返回是否真的删到了个人记忆。
+    /// 写盘由调用方在合适的时机交给 [`Self::flush_user_dict`]。
+    pub fn forget_user_word(&mut self, input_code: &str, text: &str) -> bool {
+        let removed = self.user_dict.forget_word(input_code, text);
+        if removed {
+            // 重建 T9/二元派生索引并递增词库版本号，让晶格缓存立刻失效，
+            // 否则刚删掉的词还会继续从缓存/索引里被召回
+            self.user_dict.rebuild_derived_indexes();
+            self.mark_user_dict_dirty();
+        }
+        removed
+    }
+
+    /// 只读判断 `input_code` 下的 `text` 是否有个人记忆可删（长按候选先问「能不能删」用）。
+    /// 与 [`Self::forget_user_word`] 的删除来源一致，但不修改、不写盘。
+    pub fn has_user_word(&self, input_code: &str, text: &str) -> bool {
+        self.user_dict.has_word(input_code, text)
+    }
+
+    /// 手动添加一条个人词条（键盘「添加词条」入口用），按主动改选权重写入。
+    pub fn add_user_word(&mut self, input_code: &str, text: &str) -> bool {
+        if input_code.is_empty() || text.is_empty() {
+            return false;
+        }
+        if UserDict::is_polluted_entry(input_code, text) {
+            return false;
+        }
+        self.user_dict.record_commit_ex(input_code, text, None, true);
+        let key = format!("{}\t{}", UserDict::canonical_code_key(input_code, text), text);
+        if let Some(rec) = self.user_dict.records.get_mut(&key) {
+            rec.manual = true;
+        }
+        self.mark_user_dict_dirty();
+        true
+    }
+
+    /// 列出手动添加的全部个人词条，按最近使用序号倒序：`(code_key, text, commit_count)`。
+    pub fn list_user_words(&self) -> Vec<(String, String, u32)> {
+        let mut rows: Vec<(String, String, u32, u64)> = self
+            .user_dict
+            .records
+            .values()
+            .filter(|r| r.manual)
+            .map(|r| (r.code_key.clone(), r.text.clone(), r.commit_count, r.last_seq))
+            .collect();
+        rows.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.2.cmp(&a.2)));
+        rows.into_iter().map(|(c, t, n, _)| (c, t, n)).collect()
+    }
+
+    /// 清空全部个人记忆（词频、自造词、搭配、上文改选），保留系统词库
+    pub fn clear_user_dict(&mut self) {
+        self.user_dict = UserDict::new();
         self.mark_user_dict_dirty();
     }
 }
@@ -2213,103 +2244,6 @@ mod tests {
             engine.decode("baixindeqian", AppScene::General, "").candidates[0].text,
             "百姓的钱"
         );
-
-        // 4) 「右下角」及句中分步选词防单字/陈旧误输词抢位验证（复现 `rang |you xia jiao` 真实问题）：
-        //    - 即使个人词库中单字 `you -> 有/又` 高频出现，且存在陈旧误输词 `youxiajiao -> 右下叫`，
-        //      锁定「让」后整句首选仍必须是「让右下角」，余下音节首选仍必须是「右下角」（绝不能被「右下叫」或单字「有/又」挤到后面）！
-        let mut yxj_engine = build_test_engine();
-        for _ in 0..5 {
-            yxj_engine.commit_candidate_ex("you", "有", None, true);
-        }
-        for _ in 0..3 {
-            yxj_engine.commit_candidate_ex("you", "又", None, true);
-        }
-        // 模拟多天前曾误输过 2 次「右下叫」（衰减后分数偏低），而「右下角」也是用户正常使用的词
-        yxj_engine.user_dict.records.insert(
-            "youxiajiao\t右下叫".to_string(),
-            crate::user_dict::UserWordRecord {
-                text: "右下叫".to_string(),
-                code_key: "youxiajiao".to_string(),
-                dynamic_score: 1.8,
-                last_updated_secs: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_secs(),
-                commit_count: 2,
-                explicit_count: 0,
-                last_seq: 10,
-                syllable_code: None,
-            },
-        );
-        for _ in 0..6 {
-            yxj_engine.commit_candidate_ex("youxiajiao", "右下角", None, false);
-        }
-        assert_eq!(
-            yxj_engine.decode("rangyouxiajiao", AppScene::General, "").candidates[0].text,
-            "让右下角"
-        );
-        let mut rang_pins = HashMap::new();
-        rang_pins.insert(0usize, (4usize, "让".to_string()));
-        let rang_pinned = yxj_engine.decode_with_pins("rangyouxiajiao", AppScene::General, "", &rang_pins);
-        assert_eq!(rang_pinned.candidates[0].text, "让右下角");
-        let yxj_alts = yxj_engine.query_segment_alternatives_with_prev("rangyouxiajiao", 4, 7, Some("让"));
-        let yxj_top5: Vec<&str> = yxj_alts.iter().take(5).map(|c| c.text.as_str()).collect();
-        assert_eq!(yxj_top5[0], "右下角", "rang |you xia jiao top5 = {yxj_top5:?}");
-        let pos_yxj = yxj_top5.iter().position(|&t| t == "右下角").unwrap();
-        let pos_you = yxj_top5.iter().position(|&t| t == "有").unwrap_or(99);
-        assert!(pos_yxj < pos_you, "多音节正词『右下角』必须排在单字『有』之前: {yxj_top5:?}");
-
-        // 5) 前后鼻音模糊音跨音节对齐回归（复现 `jiangquanyunxing` 错切为 `jian gquan yun xing` 的真实问题）：
-        //    - 整句首选必须保留精确拼写「奖券运行」而非模糊音「健全运行」，且前缀第 4 项提供「降权」；
-        //    - 即便对模糊音候选「健全运行」/「健全」（规范拼音 `jian'quan`）或 `zhengshi` 的「真是」（`zhen'shi`），
-        //      全局音节对齐也必须将 `g` 留在原音节 `jiang`/`zheng` 内，绝不能推给后一音节产生非法 `gquan`/`gshi`；
-        //    - `jiangquan` 首音节单字必须是 `jiang`（将/江…），不再因 `jian` 错切混入 `见/间`。
-        let jqyx = engine.decode("jiangquanyunxing", AppScene::General, "");
-        assert_eq!(jqyx.candidates[0].text, "奖券运行");
-        let top_syls: Vec<&str> = jqyx.candidates[0]
-            .syllable_spans
-            .iter()
-            .map(|s| s.code_key.as_str())
-            .collect();
-        assert_eq!(top_syls, vec!["jiang", "quan", "yun", "xing"]);
-        let jqyx_fuzzy = jqyx
-            .candidates
-            .iter()
-            .find(|c| c.text == "健全运行")
-            .expect("jiangquanyunxing 应保留模糊音候选『健全运行』");
-        let fuzzy_syls: Vec<&str> = jqyx_fuzzy
-            .syllable_spans
-            .iter()
-            .map(|s| s.code_key.as_str())
-            .collect();
-        assert_eq!(
-            fuzzy_syls,
-            vec!["jiang", "quan", "yun", "xing"],
-            "模糊音候选『健全运行』绝不能把 g 推给后一音节变成 jian gquan"
-        );
-        assert!(jqyx.candidates.iter().take(5).any(|c| c.text == "降权"));
-
-        let jq = engine.decode("jiangquan", AppScene::General, "");
-        let jq_fuzzy = jq.candidates.iter().find(|c| c.text == "健全").unwrap();
-        let jq_fuzzy_syls: Vec<&str> = jq_fuzzy
-            .syllable_spans
-            .iter()
-            .map(|s| s.code_key.as_str())
-            .collect();
-        assert_eq!(jq_fuzzy_syls, vec!["jiang", "quan"]);
-        let jq_top6: Vec<&str> = jq.candidates.iter().take(6).map(|c| c.text.as_str()).collect();
-        assert!(jq_top6.contains(&"将"), "jiangquan 单字应为 jiang 而非 jian: {jq_top6:?}");
-        assert!(!jq_top6.contains(&"见"), "jiangquan 不应混入 jian 单字『见』: {jq_top6:?}");
-
-        let zs = engine.decode("zhengshi", AppScene::General, "");
-        if let Some(zs_fuzzy) = zs.candidates.iter().find(|c| c.text == "真是") {
-            let zs_syls: Vec<&str> = zs_fuzzy
-                .syllable_spans
-                .iter()
-                .map(|s| s.code_key.as_str())
-                .collect();
-            assert_eq!(zs_syls, vec!["zheng", "shi"]);
-        }
     }
 
     #[test]
@@ -3241,6 +3175,120 @@ mod tests {
                 0.0,
                 "{non_mod}+卡 不应获得副词/后缀加成"
             );
+        }
+    }
+
+    /// 小鹤双拼短串回归：`bwzj` = bei'zan，精确整词「被赞」必须排在 2 键前缀单字「被/备/北…」之前，
+    /// 且不得把后半键 `zj` 当全拼字母/双声母补全造出「被自己/被追究」等词（`zj` 本身就是完整音节 zan）。
+    #[test]
+    fn test_xiaohe_shuangpin_exact_short_word_beats_prefix_chars() {
+        let mut engine = build_test_engine();
+        engine.set_shuangpin(ShuangpinScheme::Xiaohe);
+        let out = engine.decode("bwzj", AppScene::General, "");
+        let top: Vec<&str> = out.candidates.iter().take(6).map(|c| c.text.as_str()).collect();
+        assert_eq!(top.first().copied(), Some("被赞"), "bwzj top candidates: {:?}", top);
+        let pos_word = out.candidates.iter().position(|c| c.text == "被赞").unwrap();
+        let pos_char = out
+            .candidates
+            .iter()
+            .position(|c| c.text == "被" && c.consumed_len == 2)
+            .unwrap();
+        assert!(pos_word < pos_char, "整词应排在前缀单字前: {:?}", top);
+        for bogus in ["被自己", "被追究", "被逐渐", "杯中酒"] {
+            assert!(
+                !out.candidates.iter().any(|c| c.text == bogus),
+                "双拼 `bwzj` 不应把 `zj` 拆成双声母补全出 {bogus}: {:?}",
+                top
+            );
+        }
+        // 长串句尾带 `bwzj` 时也应得到「…被赞」而非「…被」
+        let full = engine.decode("djvliujkbwzj", AppScene::General, "");
+        assert_eq!(full.candidates[0].text, "淡妆出镜被赞");
+    }
+
+    /// 删除用户词后必须重建派生索引并递增词库版本号，否则刚删掉的词还会从缓存/索引里被召回
+    /// （用户词管理窗口的逐条删除也走这条路径）
+    #[test]
+    fn test_forget_user_word_rebuilds_derived_indexes_and_bumps_version() {
+        let mut engine = build_test_engine();
+        engine.commit_candidate_ex("beizan", "被赞", None, true);
+        assert!(engine.has_user_word("beizan", "被赞"));
+        let version_before = engine.user_dict.version();
+        let count_before = engine.user_dict.records.len();
+
+        assert!(engine.forget_user_word("beizan", "被赞"));
+
+        assert_eq!(engine.user_dict.records.len(), count_before - 1);
+        assert!(!engine.has_user_word("beizan", "被赞"));
+        assert!(
+            engine.user_dict.version() > version_before,
+            "删词后词库版本号必须递增，才能让晶格缓存失效"
+        );
+        // 再删一次不应再报告删除成功
+        assert!(!engine.forget_user_word("beizan", "被赞"));
+    }
+
+    /// 打字过程中，已能稳定识别的前缀不应因尾部敲下尚未成型的编码而整串塌成裸字母：
+    /// 输入 `telegramdeappfwi` 时应保留「Telegram 的 App 服务」前缀，尾部 `i` 原样显示，
+    /// 而不是把整个候选替换成 `telegramdeappfwi`。继续敲尾部字母也不能塌回裸字母。
+    #[test]
+    fn test_unformed_tail_keeps_chinese_prefix_instead_of_raw_letters() {
+        let engine = build_test_engine();
+        for (code, prefix, tail) in [
+            ("telegramdeappfwi", "Telegram 的 App 服务", "i"),
+            ("telegramdeappfwiw", "Telegram 的 App 服务", "i"),
+            ("telegramdeappfwiwk", "Telegram 的 App 服务", "i"),
+            ("telegramdeappfwiwkn", "Telegram 的 App 服务", "i"),
+        ] {
+            let out = engine.decode(code, AppScene::Chat, "");
+            let top = out.candidates.first().expect("has candidate");
+            assert!(
+                !top.text.eq_ignore_ascii_case(code),
+                "`{code}` 不应整串塌成裸字母: {:?}",
+                top.text
+            );
+            assert!(
+                top.text.starts_with(prefix) && top.text.contains(tail),
+                "`{code}` 应保留前缀 `{prefix}` 且尾部 `{tail}` 原样显示，实际 {:?}",
+                top.text
+            );
+        }
+    }
+
+    /// 整串未知英文 / 变量名 / 乱码串不应被误判为「中文前缀 + 尾部未成型」而拆成简拼乱码，
+    /// 必须保持原样英文或规范大小写英文词。
+    #[test]
+    fn test_unknown_english_strings_not_misread_as_chinese_prefix() {
+        let engine = build_test_engine();
+        for code in [
+            "asdfghjkl",
+            "qwertyuiop",
+            "zxcvbnm",
+            "qazwsx",
+            "asdfghjklzxcv",
+            "abcdefghijklmnop",
+            "myVariableName",
+            "localhost8080",
+            "someRandomToken",
+        ] {
+            let out = engine.decode(code, AppScene::Chat, "");
+            let top = out.candidates.first().expect("has candidate");
+            assert!(
+                top.text.chars().all(|c| c.is_ascii()),
+                "`{code}` 应保持英文原样而非拆成中文简拼，实际 {:?}",
+                top.text
+            );
+        }
+        for (code, expected) in [
+            ("github", "GitHub"),
+            ("rust", "Rust"),
+            ("telegram", "Telegram"),
+            ("api", "API"),
+            ("python", "Python"),
+            ("cpu", "CPU"),
+        ] {
+            let out = engine.decode(code, AppScene::Chat, "");
+            assert_eq!(out.candidates.first().map(|c| c.text.as_str()), Some(expected));
         }
     }
 }

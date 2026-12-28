@@ -1,8 +1,6 @@
 //! 候选池构建、段级去垄断、前缀与单字组装及后置排序策略
 
-use super::coherence::{
-    active_line_before_cursor, effective_bigram_bonus, skip_adverbial_bigram_bonus,
-};
+use super::coherence::{effective_bigram_bonus, skip_adverbial_bigram_bonus};
 use super::lex_classes::{
     is_non_copula_clause_final_modifier, is_prepredicate_modifier_adverb,
     reading_emission_penalty, separable_vo_bonus_from_code,
@@ -17,6 +15,52 @@ use ime_lexicon::CompiledLexicon;
 use std::collections::HashSet;
 use std::rc::Rc;
 
+/// 取词库条目的原始词频权重（未经多音节长度折扣），用于比较「长尾整词」与「高频词组合」。
+fn word_raw_weight(lexicon: &CompiledLexicon, text: &str, code_key: &str) -> Option<f64> {
+    let key = code_key.trim_matches('\'');
+    let syl_count = key.split('\'').count();
+    for id in lexicon.syllable_trie().exact_lookup(key).iter() {
+        let entry = lexicon.entry(id);
+        if entry.text() == text && entry.syllable_count() as usize == syl_count {
+            return Some(entry.raw_weight());
+        }
+    }
+    None
+}
+
+/// 高频二字词 + 动态助词（退款 + 了）组合出的完整候选，
+/// 若整串恰好有一个词库长尾整词（忒宽了，原始词频远低于该二字词），给组合一个温和加成，
+/// 避免长度折扣后的长尾整词靠单段优势压过明显更常用的写法。
+/// 只覆盖动态助词「了/着/过」：语气词「吧/呢/吗」结尾的组合（付了吧、夏侯吧）
+/// 本身就不该靠这条规则压过整词，会误伤既有的语法/专名回归。
+fn common_word_particle_bonus(
+    lexicon: &CompiledLexicon,
+    edges: &[Rc<LatticeEdge>],
+    whole_word_weight: Option<f64>,
+) -> f32 {
+    let Some(whole_weight) = whole_word_weight else {
+        return 0.0;
+    };
+    if edges.len() != 2 {
+        return 0.0;
+    }
+    let head = &edges[0];
+    let tail = &edges[1];
+    if head.is_fuzzy
+        || tail.is_fuzzy
+        || head.kind != EdgeKind::ChineseWord
+        || head.text.chars().count() != 2
+        || tail.text.chars().count() != 1
+        || !matches!(tail.text.as_str(), "了" | "着" | "过")
+    {
+        return 0.0;
+    }
+    match word_raw_weight(lexicon, &head.text, &head.code_key) {
+        Some(w) if w > whole_weight * 3.0 => 6.0,
+        _ => 0.0,
+    }
+}
+
 /// 收集到达句尾 N 的完整整句/整词候选路径并应用句尾支撑调整
 pub(super) fn collect_full_candidates(
     ctx: &DecodeContext<'_>,
@@ -24,7 +68,6 @@ pub(super) fn collect_full_candidates(
 ) -> (Vec<Candidate>, HashSet<String>) {
     let lattice = ctx.lattice;
     let lexicon = ctx.lexicon;
-    let surrounding_context = ctx.surrounding_context;
     let config = ctx.config;
     let pinned_segments = ctx.pinned_segments;
     let n = ctx.n;
@@ -43,15 +86,62 @@ pub(super) fn collect_full_candidates(
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     let best_full_cost = full_states.first().map(|s| s.cost).unwrap_or(0.0);
-    let max_multi_seg_built = if is_t9 { 96usize } else { 80usize };
+    // 整串单段词库词的原始词频：仅当它远低于多段组合里的首词时才给组合加成。
+    let whole_word_weight = full_states
+        .iter()
+        .find(|s| {
+            s.cost <= best_full_cost + 0.1
+                && s.edges.iter().filter(|e| !e.text.is_empty()).count() == 1
+                && s.edges.iter().any(|e| e.start == 0 && e.end == n)
+        })
+        .and_then(|s| {
+            s.edges
+                .iter()
+                .find(|e| !e.text.is_empty())
+                .and_then(|e| word_raw_weight(lexicon, &e.text, &e.code_key))
+        });
+    let max_multi_seg_built = if is_t9 { 112usize } else { 80usize };
+    let cost_window = if is_t9 { 15.5f32 } else { 14.0f32 };
+    // T9 模式下，句尾 `full_states` 在应用 `clause_end_support` 前可能被少数高频读音的变体填满前 96 席；
+    // 按完整读音指纹每读音先限 6 席，确保多条不同读音的合理句式都能到达句尾支撑与候选池筛选。
+    if is_t9 && full_states.len() > max_multi_seg_built {
+        let mut reading_counts: std::collections::HashMap<u64, u8> =
+            std::collections::HashMap::with_capacity(64);
+        let mut primary: Vec<BeamState> = Vec::with_capacity(full_states.len());
+        let mut overflow: Vec<BeamState> = Vec::new();
+        for st in full_states {
+            let is_single = st.edges.iter().filter(|e| !e.text.is_empty()).count() <= 1;
+            if is_single {
+                primary.push(st);
+                continue;
+            }
+            if st.cost > best_full_cost + cost_window {
+                continue;
+            }
+            let mut h = 0xcbf29ce484222325u64;
+            for e in &st.edges {
+                if !e.text.is_empty() {
+                    h = super::fnv1a_pair("", &e.code_key) ^ h.rotate_left(7);
+                }
+            }
+            let cnt = reading_counts.entry(h).or_insert(0);
+            if *cnt < 6 {
+                *cnt += 1;
+                primary.push(st);
+            } else if overflow.len() < max_multi_seg_built {
+                overflow.push(st);
+            }
+        }
+        primary.extend(overflow);
+        full_states = primary;
+    }
     let mut multi_seg_built = 0usize;
-    let active_context = active_line_before_cursor(surrounding_context).trim_end();
-    let mut end_adjusted = false;
+    let active_context = ctx.active_context;
 
     for st in full_states {
         let is_single_edge = st.edges.iter().filter(|e| !e.text.is_empty()).count() <= 1;
         if !is_single_edge
-            && (st.cost > best_full_cost + 14.0 || multi_seg_built >= max_multi_seg_built)
+            && (st.cost > best_full_cost + cost_window || multi_seg_built >= max_multi_seg_built)
         {
             continue;
         }
@@ -153,13 +243,15 @@ pub(super) fn collect_full_candidates(
                 end: e.end,
                 text: e.text.clone(),
                 code_key: e.code_key.clone(),
+    ..Default::default()
+
             })
             .collect();
 
         let syllable_spans = effective_edges
             .iter()
             .filter(|e| !e.text.is_empty())
-            .flat_map(|e| split_edge_into_syllables(&lattice.input, e))
+            .flat_map(|e| split_edge_into_syllables(&lattice.input, e, lattice.shuangpin))
             .collect();
 
         // 在整句去重后、候选池截断前校正，连打和上文接续共用同一判定。
@@ -180,13 +272,17 @@ pub(super) fn collect_full_candidates(
         } else {
             (0.0, 0.0)
         };
-        end_adjusted |= relief > 0.0;
         let reading_penalty: f32 = non_empty_edges
             .iter()
             .filter(|e| !e.is_fuzzy)
             .map(|e| reading_emission_penalty(lexicon, &e.text, &e.code_key))
             .sum();
-        let cost = st.cost - relief;
+        let particle_bonus = if is_single_edge {
+            0.0
+        } else {
+            common_word_particle_bonus(lexicon, &effective_edges, whole_word_weight)
+        };
+        let cost = st.cost - relief - particle_bonus;
         candidates.push(Candidate {
             text: formatted,
             preedit,
@@ -205,9 +301,8 @@ pub(super) fn collect_full_candidates(
         });
     }
 
-    if end_adjusted {
-        candidates.sort_by(|a, b| a.l1_cost.total_cmp(&b.l1_cost));
-    }
+    // 组合加成可能改写相对次序，必须无条件按最终代价重排。
+    candidates.sort_by(|a, b| a.l1_cost.total_cmp(&b.l1_cost));
 
 
     (candidates, seen_surface)
@@ -549,33 +644,78 @@ pub(super) fn filter_and_diversify_sentences(
             }
         }
         let mut single_seg_rest: Vec<(usize, Candidate)> = Vec::new();
-        let mut multi_or_other: Vec<(Option<(u16, usize)>, Candidate)> = Vec::new();
+        let mut multi_same_seg: Vec<((u16, usize), Candidate)> = Vec::new();
+        let mut diff_seg_other: Vec<Candidate> = Vec::new();
         let mut deferred_pool: Vec<Candidate> = Vec::new();
+        let mut round1a_pending: Vec<(usize, Candidate)> = Vec::new();
+        let best_preedit = candidates.first().map(|c| c.preedit.as_str()).unwrap_or("");
         for cand in standard_pool {
             if alt_sentences.iter().any(|c| c.text == cand.text) {
                 continue;
             }
             match compute_diff_mask(&cand) {
                 Some((_, _, Some(si))) => {
-                    if single_seg_counts[si] == 0
-                        && alt_sentences.iter().filter(|c| c.tag == "[整句备选]").count()
-                            < max_backup_sentences
-                    {
+                    if single_seg_counts[si] == 0 {
                         single_seg_counts[si] = 1;
-                        alt_sentences.push(cand);
+                        round1a_pending.push((si, cand));
                     } else {
                         single_seg_rest.push((si, cand));
                     }
                 }
                 Some((mask, diff_cnt, None)) => {
-                    multi_or_other.push((Some((mask, diff_cnt)), cand));
+                    // T9 下同切分但 2 段以上读音不同且带显式语法/语境间接证据的候选（如 `还+下雨+了` vs `改+下午+了`），
+                    // 归入异构保底池参与前 7 席竞争；无语法证据的同切分多段笛卡尔积（如 `外卖+该种+许可`）留在 `multi_same_seg`，
+                    // 避免挤占真正跨切分改期/口语句（如 `外卖+改+中午+了`）的保底席位。
+                    if is_t9 && cand.preedit.as_str() != best_preedit && cand.l1_inferred_colloc_bonus > 0.0 {
+                        diff_seg_other.push(cand);
+                    } else {
+                        multi_same_seg.push(((mask, diff_cnt), cand));
+                    }
                 }
                 None => {
-                    multi_or_other.push((None, cand));
+                    diff_seg_other.push(cand);
                 }
             }
         }
-        let single_seg_ceiling = max_backup_sentences.saturating_sub(2);
+        // 在大模型前 7 席备选预算（对应 `SCORING_POOL_MAX = 8`，并扣除已在 `candidates` 或 `[分词备选]` 中占用的席位）内，
+        // 为异构切分/跨边界候选（`diff_seg_other`，如 T9 的 `外卖+改+中午+了`、`航班+改+周六+了`、`快递+咋+寄件`，
+        // 以及全拼的 `面试+改+下周+了`、`快递+咋+寄件`）保底预留席位，彻底杜绝同切分同音变体占满前 8 评分池。
+        let already_full_in_pool = candidates.len().saturating_sub(1)
+            + alt_sentences.iter().filter(|c| c.tag != "[整句备选]").count();
+        let front_budget: usize = 7usize
+            .saturating_sub(already_full_in_pool)
+            .min(max_backup_sentences);
+        let diff_seg_reserve: usize = if diff_seg_other.is_empty() {
+            0
+        } else if is_t9 {
+            diff_seg_other.len().min(3)
+        } else {
+            diff_seg_other.len().min(1)
+        };
+        let exact_ref_cost = best_exact
+            .as_ref()
+            .map(|&(rc, _, _, _)| rc.min(best_cost + 3.0))
+            .unwrap_or(best_cost);
+        // 1a. 每段最优单段同音替换（全拼保留全部段；T9 若存在异构切分则把前 7 席内的单段配额压至 `front_budget - diff_seg_reserve`）
+        let round1a_front_cap = if is_t9 && diff_seg_reserve > 0 {
+            front_budget.saturating_sub(diff_seg_reserve)
+        } else {
+            max_backup_sentences
+        };
+        let mut round1a_overflow: Vec<Candidate> = Vec::new();
+        for (_, cand) in round1a_pending {
+            if alt_sentences.iter().filter(|c| c.tag == "[整句备选]").count() < round1a_front_cap {
+                alt_sentences.push(cand);
+            } else {
+                round1a_overflow.push(cand);
+            }
+        }
+        // 1b. 同切分其余单段同音替换（受前 7 席内为异构切分与多段联合替换预留的额度约束）
+        let single_seg_ceiling = if is_t9 {
+            front_budget.saturating_sub(diff_seg_reserve)
+        } else {
+            max_backup_sentences.saturating_sub(2.max(diff_seg_reserve))
+        };
         let mut single_seg_deferred: Vec<Candidate> = Vec::new();
         for (si, cand) in single_seg_rest {
             if alt_sentences.iter().filter(|c| c.tag == "[整句备选]").count() >= single_seg_ceiling {
@@ -597,12 +737,7 @@ pub(super) fn filter_and_diversify_sentences(
             single_seg_counts[si] += 1;
             alt_sentences.push(cand);
         }
-        // 第 1c 轮：高置信单段同音替补优先于多段笛卡尔积（如 `形式/形势/行使/行驶` 均距首选 <= 1.0 分时，
-        // 绝不能被 `+2.4 ~ +4.4` 的多段错字组合挤出 8 槽打分池）；同时固定为第 2 轮多段联合替换（如 `公立+…+住校`）预留至少 2 席。
-        let exact_ref_cost = best_exact
-            .as_ref()
-            .map(|&(rc, _, _, _)| rc.min(best_cost + 3.0))
-            .unwrap_or(best_cost);
+        // 1c. 高置信单段同音替补（距首选 <= 1.0 分，如 `形式/形势/行使/行驶`）在 `single_seg_ceiling` 内优先
         for cand in single_seg_deferred {
             if cand.l1_cost <= exact_ref_cost + 1.0
                 && alt_sentences.iter().filter(|c| c.tag == "[整句备选]").count() < single_seg_ceiling
@@ -614,26 +749,71 @@ pub(super) fn filter_and_diversify_sentences(
                 deferred_pool.push(cand);
             }
         }
-        for (mask_info, cand) in multi_or_other {
+        // 2a. 异构切分/跨边界候选优先落位前 7 席保底配额（优先具备句尾/语境间接证据的合理句式，并按读音去垄断防止单一异构读音包揽）
+        let mut diff_seg_overflow: Vec<Candidate> = Vec::new();
+        if diff_seg_reserve > 0 {
+            // 将带显式间接证据（如改期 `改+时间+了`、`咋+寄件`、`名词+里+吧`）且代价在容差内的异构候选排到前面，
+            // 避免被 `孩子女租客` / `还扎皱了` 这类无语义异构词抢光前 3 席
+            diff_seg_other.sort_by(|a, b| {
+                // 按证据强度连续排序（强语境/改期/口语动宾间接证据 > 偶发单边低分搭配 > 无证据异构词），
+                // 避免 `还扎许可` (colloc=1.6) 与 `改下午了` (inf=4.3) 拿同一档固定偏移。
+                let a_eff = a.l1_cost
+                    - (a.l1_inferred_colloc_bonus * 1.15 + a.l1_colloc_bonus.min(2.0));
+                let b_eff = b.l1_cost
+                    - (b.l1_inferred_colloc_bonus * 1.15 + b.l1_colloc_bonus.min(2.0));
+                a_eff.total_cmp(&b_eff)
+            });
+            let mut diff_reading_seen: HashSet<String> = HashSet::new();
+            let mut diff_picked = 0usize;
+            for cand in diff_seg_other {
+                if alt_sentences.iter().any(|c| c.text == cand.text) {
+                    continue;
+                }
+                let reading_key = if is_t9 {
+                    cand.preedit.clone()
+                } else {
+                    cand.segment_spans
+                        .iter()
+                        .map(|s| s.end.to_string())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                };
+                if diff_picked < diff_seg_reserve
+                    && alt_sentences.iter().filter(|c| c.tag == "[整句备选]").count()
+                        < max_backup_sentences
+                    && diff_reading_seen.insert(reading_key)
+                {
+                    alt_sentences.push(cand);
+                    diff_picked += 1;
+                } else {
+                    diff_seg_overflow.push(cand);
+                }
+            }
+        }
+        // 2b. 同切分多段联合替换（同一组多段下标 mask 限流 1 席，防笛卡尔积占满池）
+        for ((mask, diff_cnt), cand) in multi_same_seg {
             if alt_sentences.iter().filter(|c| c.tag == "[整句备选]").count() >= max_backup_sentences {
                 break;
             }
             if alt_sentences.iter().any(|c| c.text == cand.text) {
                 continue;
             }
-            if let Some((mask, diff_cnt)) = mask_info {
-                if diff_cnt >= 2 {
-                    let m_cnt = multi_mask_counts.entry(mask).or_insert(0);
-                    if *m_cnt >= 1 {
-                        deferred_pool.push(cand);
-                        continue;
-                    }
-                    *m_cnt += 1;
+            if diff_cnt >= 2 {
+                let m_cnt = multi_mask_counts.entry(mask).or_insert(0);
+                if *m_cnt >= 1 {
+                    deferred_pool.push(cand);
+                    continue;
                 }
+                *m_cnt += 1;
             }
             alt_sentences.push(cand);
         }
-        for cand in deferred_pool {
+        // 3. 未满 `max_backup_sentences` 时依次补回溢出项（T9 前 7 之后仍保留完整备选）
+        for cand in round1a_overflow
+            .into_iter()
+            .chain(diff_seg_overflow)
+            .chain(deferred_pool)
+        {
             if alt_sentences.iter().filter(|c| c.tag == "[整句备选]").count() >= max_backup_sentences {
                 break;
             }
@@ -646,7 +826,7 @@ pub(super) fn filter_and_diversify_sentences(
             // 将前 6 条高置信备选整句标为 `[重码整句]` 放于前 6 个常用字之后可见，消除「规则路径下翻到底也找不到」的可见性盲区
             let mut visible_t9_alts = 0usize;
             for alt in &mut alt_sentences {
-                if alt.tag == "[整句备选]" && visible_t9_alts < 6 && alt.l1_cost <= best_cost + 5.2 {
+                if alt.tag == "[整句备选]" && visible_t9_alts < 6 && alt.l1_cost <= best_cost + 5.8 {
                     alt.tag = "[重码整句]".to_string();
                     visible_t9_alts += 1;
                 }
@@ -822,7 +1002,12 @@ pub(super) fn append_prefix_and_fallback_candidates(
     let mut extra_char_edges: Vec<LatticeEdge> = Vec::new();
     let mut split_char_edges: Vec<LatticeEdge> = Vec::new();
     if let Some(syl_end) = first_syl_end {
-        if syl_end > unpinned_start && syl_end <= n {
+        if syl_end > unpinned_start
+            && syl_end <= n
+            // 大写开启的英文 token（`A`、`KeePass`）不补中文同音单字/拆前缀单字，
+            // 否则大写输入会混进「啊/阿」等中文候选。
+            && !lattice.range_in_uppercase_english(unpinned_start, syl_end)
+        {
             let lower_syl = lattice.input[unpinned_start..syl_end].to_ascii_lowercase();
             let canon_syl = crate::pinyin::canonical_syllable(&lower_syl);
             let exact = lexicon.syllable_trie().exact_lookup(canon_syl);
@@ -1204,12 +1389,16 @@ pub(super) fn append_prefix_and_fallback_candidates(
                                             .map(|s| s.code_key.as_str())
                                             .collect::<Vec<_>>()
                                             .join("'"),
+    ..Default::default()
+
                                     },
                                     SegmentSpan {
                                         start: first_two_end,
                                         end: stem_end,
                                         text: alt_particle.to_string(),
                                         code_key: stem_syls.last().unwrap().code_key.clone(),
+    ..Default::default()
+
                                     },
                                 ];
                                 if !stem_text.is_empty()
@@ -1253,7 +1442,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
             return false;
         }
         let is_full_input = edge.start == 0 && edge.end == n;
-        let syl_spans = split_edge_into_syllables(&lattice.input, edge);
+        let syl_spans = split_edge_into_syllables(&lattice.input, edge, lattice.shuangpin);
         let tag = if edge.is_fuzzy {
             format!("[纠错 {}]", edge.code_key)
         } else if is_full_input && edge.pronunciation_hint.is_some() {
@@ -1287,6 +1476,8 @@ pub(super) fn append_prefix_and_fallback_candidates(
                 end: edge.end,
                 text: edge.text.clone(),
                 code_key: edge.code_key.clone(),
+    ..Default::default()
+
             }],
             syllable_spans: syl_spans,
             l1_colloc_bonus: 0.0,
@@ -1313,6 +1504,8 @@ pub(super) fn append_prefix_and_fallback_candidates(
         && word_edges
             .iter()
             .any(|e| !e.is_fuzzy && e.end < n && e.syllable_count < best_unpinned_syl_cnt);
+    // 双拼模式不延后整词：双拼整词按键数少（如小鹤 `bwzj` = 被赞），把完整整词压到首音节单字后面
+    // 会让 2 键前缀单字（被/备/北…）反超覆盖整串的整词，违背「整串整词优先于前缀单字」。
     let deferred_beam_full: Vec<Candidate> = if has_full_pinyin_at_start
         && !has_strict_prefix_words
         && !char_edges.is_empty()
@@ -1563,7 +1756,12 @@ pub(super) fn apply_post_ranking_policies(
     // 黄金第二候选位（Guaranteed 2nd Slot）：
     // 若整个输入串（3~12字母）恰好命中高频英文词表（如 `api`, `data`, `main`, `nice`, `bug`, `app`, `ssh`, `ssd`, `bilibili`）
     // 且第一候选为中文，则强制将该英文词提升至至多第 2 候选位（下标 1）
-    if config.golden_second_slot_english && (3..=12).contains(&n) && candidates.len() >= 2 {
+    if config.golden_second_slot_english
+        && (3..=12).contains(&n)
+        && candidates.len() >= 2
+        && !(lattice.shuangpin != crate::pinyin::ShuangpinScheme::None
+            && candidates.first().is_some_and(|c| c.consumed_len == n && !c.text.is_ascii()))
+    {
         let lower_key = lattice.input.to_ascii_lowercase();
         if let Some(eng_word) = crate::supplement::best_english_exact_text(lexicon, &lower_key) {
             if candidates[0].text != eng_word {
@@ -1584,10 +1782,16 @@ pub(super) fn apply_post_ranking_policies(
     // 1) 当首选是规范大小写英文专名（如 `iPhone`、`GitHub`、`ChatGPT`、`CPU`）而输入是小写 `iphone` 时，
     //    在全长候选之后附带原样 `iphone` 备选（对齐主流输入法 `1. iPhone  2. iphone` 体验，且 `final_score < 89.5` 不干扰大模型池）；
     // 2) 当整串输入具备显著非拼音英文特征（以 `i/u/v` 开头或含强英文辅音簇）且列表中尚无原样英文串时，确保提供原样英文候选兜底。
+    // 双拼的原始按键串天生不是合法全拼，整串已解出中文时不再把按键串当英文塞进候选
+    let shuangpin_already_decoded = lattice.shuangpin != crate::pinyin::ShuangpinScheme::None
+        && candidates
+            .iter()
+            .any(|c| c.consumed_len == n && !c.text.is_ascii());
     if pinned_segments.is_empty()
         && (2..=28).contains(&n)
         && lattice.input.bytes().all(|b| b.is_ascii_alphanumeric())
         && lattice.input.bytes().any(|b| b.is_ascii_alphabetic())
+        && !shuangpin_already_decoded
         && !candidates.iter().any(|c| c.text == lattice.input)
     {
         let lower_key = lattice.input.to_ascii_lowercase();
@@ -1629,12 +1833,16 @@ pub(super) fn apply_post_ranking_policies(
                         end: n,
                         text: raw_text,
                         code_key: lower_key.clone(),
+    ..Default::default()
+
                     }],
                     syllable_spans: vec![SegmentSpan {
                         start: 0,
                         end: n,
                         text: lattice.input.clone(),
                         code_key: lower_key,
+    ..Default::default()
+
                     }],
                     l1_colloc_bonus: 0.0,
                     l1_inferred_colloc_bonus: 0.0,
@@ -1683,28 +1891,45 @@ pub(super) fn apply_post_ranking_policies(
             candidates.insert(0, item);
         }
     } else if pinned_segments.is_empty() {
-        let norm_input = crate::user_dict::UserDict::normalize_key(&lattice.input);
-        let mut user_recs = user_dict.top_user_records(&lattice.input);
-        let mut jianpin_set = HashSet::new();
-        let mut assoc_jp_recs = Vec::new();
-        for jrec in user_dict.top_jianpin_records(&lattice.input) {
-            let is_longer_jp_prefix =
-                !jrec.text.is_ascii() && jrec.text.chars().count() > norm_input.len();
-            if is_longer_jp_prefix {
-                if !assoc_jp_recs.iter().any(|r: &crate::user_dict::UserWordRecord| r.text == jrec.text) {
-                    assoc_jp_recs.push(jrec);
-                }
-            } else {
-                jianpin_set.insert(jrec.text.clone());
-                if !user_recs.iter().any(|r| r.text == jrec.text) {
-                    user_recs.push(jrec);
+        let is_shuangpin = lattice.shuangpin != crate::pinyin::ShuangpinScheme::None;
+        let decoded_input = if is_shuangpin {
+            crate::pinyin::decode_shuangpin_key(&lattice.input, lattice.shuangpin)
+                .unwrap_or_else(|| lattice.input.clone())
+        } else {
+            lattice.input.clone()
+        };
+        let norm_input = crate::user_dict::UserDict::normalize_key(&decoded_input);
+        let mut user_recs = user_dict.top_user_records(&decoded_input);
+        // 纯英文用户词按原始按键记（`nova` / `pc`），双拼下还要按未解码的按键查一次
+        if is_shuangpin && decoded_input != lattice.input {
+            for rec in user_dict.top_user_records(&lattice.input) {
+                if rec.text.is_ascii() && !user_recs.iter().any(|r| r.text == rec.text) {
+                    user_recs.push(rec);
                 }
             }
         }
-        for prec in user_dict.top_prefix_records(&lattice.input) {
-            jianpin_set.insert(prec.text.clone());
-            if !user_recs.iter().any(|r| r.text == prec.text) {
-                user_recs.push(prec);
+        let mut jianpin_set = HashSet::new();
+        let mut assoc_jp_recs = Vec::new();
+        if !is_shuangpin {
+            for jrec in user_dict.top_jianpin_records(&lattice.input) {
+                let is_longer_jp_prefix =
+                    !jrec.text.is_ascii() && jrec.text.chars().count() > norm_input.len();
+                if is_longer_jp_prefix {
+                    if !assoc_jp_recs.iter().any(|r: &crate::user_dict::UserWordRecord| r.text == jrec.text) {
+                        assoc_jp_recs.push(jrec);
+                    }
+                } else {
+                    jianpin_set.insert(jrec.text.clone());
+                    if !user_recs.iter().any(|r| r.text == jrec.text) {
+                        user_recs.push(jrec);
+                    }
+                }
+            }
+            for prec in user_dict.top_prefix_records(&lattice.input) {
+                jianpin_set.insert(prec.text.clone());
+                if !user_recs.iter().any(|r| r.text == prec.text) {
+                    user_recs.push(prec);
+                }
             }
         }
         for urec in user_recs.into_iter().take(4).rev() {
@@ -1720,23 +1945,42 @@ pub(super) fn apply_post_ranking_policies(
                     item.final_score = 135.0 + urec.dynamic_score;
                     candidates.insert(0, item);
                 } else {
-                    let split_syls =
-                        split_raw_pinyin_to_char_spans(&lattice.input, 0, n, &urec.text);
-                    let fallback_syls = split_syls.unwrap_or_else(|| {
-                        candidates
-                            .first()
-                            .map(|c| c.syllable_spans.clone())
-                            .unwrap_or_else(|| {
-                                vec![SegmentSpan {
-                                    start: 0,
-                                    end: n,
-                                    text: urec.text.clone(),
-                                    code_key: lattice.input.clone(),
-                                }]
-                            })
-                    });
-                    let mem_hint = crate::corrector::lookup_hint_flat(&lattice.input, &urec.text)
-                        .map(str::to_string);
+                    let fallback_syls = if urec.text.is_ascii() {
+                        vec![SegmentSpan {
+                            start: 0,
+                            end: n,
+                            text: urec.text.clone(),
+                            code_key: lattice.input.clone(),
+                            ..Default::default()
+                        }]
+                    } else {
+                        let split_syls =
+                            split_raw_pinyin_to_char_spans(&lattice.input, 0, n, &urec.text);
+                        split_syls.unwrap_or_else(|| {
+                            candidates
+                                .first()
+                                .map(|c| c.syllable_spans.clone())
+                                .unwrap_or_else(|| {
+                                    vec![SegmentSpan {
+                                        start: 0,
+                                        end: n,
+                                        text: urec.text.clone(),
+                                        code_key: lattice.input.clone(),
+    ..Default::default()
+
+                                    }]
+                                })
+                        })
+                    };
+                    let mem_hint = crate::corrector::lookup_hint_flat(
+                        if urec.text.is_ascii() {
+                            &lattice.input
+                        } else {
+                            &decoded_input
+                        },
+                        &urec.text,
+                    )
+                    .map(str::to_string);
                     candidates.insert(
                         0,
                         Candidate {
@@ -1754,6 +1998,8 @@ pub(super) fn apply_post_ranking_policies(
                                 end: n,
                                 text: urec.text,
                                 code_key: lattice.input.clone(),
+    ..Default::default()
+
                             }],
                             syllable_spans: fallback_syls,
                             l1_colloc_bonus: 0.0,
@@ -1787,6 +2033,8 @@ pub(super) fn apply_post_ranking_policies(
                         end: n,
                         text: assoc.text.clone(),
                         code_key: lattice.input.clone(),
+    ..Default::default()
+
                     }]
                 });
             let assoc_score = candidates
@@ -1814,6 +2062,8 @@ pub(super) fn apply_post_ranking_policies(
                         end: n,
                         text: assoc.text,
                         code_key: lattice.input.clone(),
+    ..Default::default()
+
                     }],
                     syllable_spans: base_syls,
                     l1_colloc_bonus: 0.0,
@@ -1878,6 +2128,8 @@ pub(super) fn apply_post_ranking_policies(
                             end: n,
                             text: colloc_text,
                             code_key: colloc_preedit,
+    ..Default::default()
+
                         }],
                         syllable_spans: base_syls,
                         l1_colloc_bonus: 0.0,
@@ -1889,6 +2141,42 @@ pub(super) fn apply_post_ranking_policies(
         }
     }
 
+    // 双拼后置校正：每音节固定 2 键（末尾允许只敲 1 键），过滤超出音节数的伪候选，
+    // 并把覆盖整串且音节数正确的严格候选稳定排到前面（个人记忆候选已在上面置顶）
+    if lattice.shuangpin != crate::pinyin::ShuangpinScheme::None && !is_t9 && pinned_segments.is_empty() {
+        let expected_syls = n.div_ceil(2).max(1);
+        let syl_count = |c: &Candidate| -> usize {
+            c.preedit
+                .split(|ch: char| ch == ' ' || ch == '\'')
+                .filter(|s| !s.is_empty())
+                .count()
+        };
+        let kept: Vec<Candidate> = candidates
+            .iter()
+            .filter(|c| syl_count(c) <= expected_syls)
+            .cloned()
+            .collect();
+        if !kept.is_empty() {
+            *candidates = kept;
+        }
+        let mut indexed: Vec<(usize, Candidate)> = candidates.drain(..).enumerate().collect();
+        indexed.sort_by_key(|(i, c)| {
+            let sc = syl_count(c);
+            let strict_full = !c.text.is_ascii() && c.consumed_len == n && sc == expected_syls;
+            let full = !c.text.is_ascii() && c.consumed_len == n && sc <= expected_syls;
+            let bucket = if strict_full {
+                0u8
+            } else if full {
+                1
+            } else if !c.text.is_ascii() {
+                2
+            } else {
+                3
+            };
+            (bucket, *i)
+        });
+        *candidates = indexed.into_iter().map(|(_, c)| c).collect();
+    }
 }
 
 /// 正确输入优先保护（Exact-Input Protection）：
@@ -2001,13 +2289,6 @@ fn should_protect_exact_over_fuzzy(
             }
             if lexicon.bigram_count() > 0 {
                 lexicon.bigram_follower_count(&sp.text) > 0
-                    || {
-                        let key = sp.code_key.trim_matches('\'');
-                        lexicon.syllable_trie().exact_lookup(key).iter().any(|id| {
-                            let e = lexicon.entry(id);
-                            e.text() == sp.text && e.cost() < 12.2
-                        })
-                    }
             } else {
                 let key = sp.code_key.trim_matches('\'');
                 lexicon.syllable_trie().exact_lookup(key).iter().any(|id| {
