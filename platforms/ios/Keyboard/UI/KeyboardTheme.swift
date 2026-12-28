@@ -2,6 +2,15 @@ import UIKit
 
 /// 键盘配色，浅色 / 深色自动切换
 enum KeyboardTheme {
+    static func overrideStyle(for appearance: UIKeyboardAppearance) -> UIUserInterfaceStyle {
+        switch appearance {
+        case .dark: return .dark
+        case .light: return .light
+        case .default: return .unspecified
+        @unknown default: return .unspecified
+        }
+    }
+
     private static func dynamic(light: UIColor, dark: UIColor) -> UIColor {
         UIColor { $0.userInterfaceStyle == .dark ? dark : light }
     }

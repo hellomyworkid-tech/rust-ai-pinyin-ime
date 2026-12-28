@@ -96,7 +96,20 @@ final class IdleToolbarView: UIView {
         }, for: .touchUpInside)
         addSubview(dismissButton)
 
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: IdleToolbarView, _: UITraitCollection) in
+            view.refreshColors()
+        }
         applyAppearance()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { refreshColors() }
+    }
+
+    func refreshColors() {
+        applyAppearance()
+        for chip in predictionButtons { chip.refreshColors() }
     }
 
     required init?(coder: NSCoder) {
@@ -231,6 +244,10 @@ final class IdleToolbarView: UIView {
     }
 
     private func applyAppearance() {
+        let ink = KeyboardTheme.keyText.resolvedColor(with: traitCollection)
+        let activeInk = KeyboardTheme.pinnedText.resolvedColor(with: traitCollection)
+        settingsButton.tintColor = ink
+        dismissButton.tintColor = ink
         if isPanelOpen {
             settingsButton.setImage(KeyboardSymbolCache.image(named: "chevron.left", pointSize: 16), for: .normal)
             settingsButton.accessibilityLabel = "返回键盘"
@@ -246,11 +263,11 @@ final class IdleToolbarView: UIView {
             if let notice = panelNotice, !notice.isEmpty {
                 statusLabel.text = notice
                 statusLabel.font = .systemFont(ofSize: 12.5, weight: .medium)
-                statusLabel.textColor = KeyboardTheme.pinnedText
+                statusLabel.textColor = activeInk
             } else {
                 statusLabel.text = "快捷设置"
                 statusLabel.font = .systemFont(ofSize: 13.5, weight: .medium)
-                statusLabel.textColor = KeyboardTheme.keyText
+                statusLabel.textColor = ink
             }
         } else {
             settingsButton.setImage(KeyboardSymbolCache.image(named: "gearshape", pointSize: 16), for: .normal)
@@ -259,13 +276,13 @@ final class IdleToolbarView: UIView {
 
             clipboardButton.isHidden = !showsClipboardButton
             if showsClipboardButton {
-                clipboardButton.tintColor = isClipboardActive ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
+                clipboardButton.tintColor = isClipboardActive ? activeInk : ink
                 clipboardButton.accessibilityValue = isClipboardActive ? "已展开" : nil
             }
 
             phraseButton.isHidden = !showsPhraseButton
             if showsPhraseButton {
-                phraseButton.tintColor = isPhraseActive ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
+                phraseButton.tintColor = isPhraseActive ? activeInk : ink
                 phraseButton.accessibilityValue = isPhraseActive ? "已展开" : nil
             }
 
@@ -273,7 +290,7 @@ final class IdleToolbarView: UIView {
             if showsVoiceButton {
                 let symbol = isVoiceActive ? "mic.fill" : "mic"
                 voiceButton.setImage(KeyboardSymbolCache.image(named: symbol, pointSize: 15.5), for: .normal)
-                voiceButton.tintColor = isVoiceActive ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
+                voiceButton.tintColor = isVoiceActive ? activeInk : ink
                 voiceButton.accessibilityLabel = isVoiceActive ? "完成语音输入" : "语音输入"
             }
 
@@ -284,13 +301,13 @@ final class IdleToolbarView: UIView {
                 splitButton.isHidden = false
                 let symbol = isSplit ? "rectangle.split.2x1.fill" : "rectangle.split.2x1"
                 splitButton.setImage(KeyboardSymbolCache.image(named: symbol, pointSize: 15.5), for: .normal)
-                splitButton.tintColor = isSplit ? KeyboardTheme.pinnedText : KeyboardTheme.keyText
+                splitButton.tintColor = isSplit ? activeInk : ink
                 splitButton.accessibilityLabel = isSplit ? "合并键盘" : "分离键盘"
                 splitButton.accessibilityValue = isSplit ? "当前为两侧分离" : "当前为整排合并"
             case .nineKeyHandedness(let rightHanded):
                 splitButton.isHidden = false
                 splitButton.setImage(KeyboardSymbolCache.image(named: "arrow.left.arrow.right", pointSize: 15), for: .normal)
-                splitButton.tintColor = KeyboardTheme.keyText
+                splitButton.tintColor = ink
                 splitButton.accessibilityLabel = "切换左右手九宫格"
                 splitButton.accessibilityValue = rightHanded ? "当前九宫格居右" : "当前九宫格居左"
             }
@@ -300,7 +317,7 @@ final class IdleToolbarView: UIView {
 
             statusLabel.text = normalStatus
             statusLabel.font = .systemFont(ofSize: 13, weight: .regular)
-            statusLabel.textColor = KeyboardTheme.secondaryText
+            statusLabel.textColor = KeyboardTheme.secondaryText.resolvedColor(with: traitCollection)
         }
         updateMiddleVisibility()
         setNeedsLayout()
@@ -421,12 +438,21 @@ private final class PredictionControl: UIControl {
         label.textAlignment = .center
         label.isUserInteractionEnabled = false
         addSubview(label)
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: PredictionControl, _: UITraitCollection) in
+            view.refreshColors()
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override var isHighlighted: Bool {
-        didSet { backgroundColor = isHighlighted ? KeyboardTheme.letterKeyPressed : KeyboardTheme.letterKey }
+        didSet { refreshColors() }
+    }
+
+    func refreshColors() {
+        let fill = isHighlighted ? KeyboardTheme.letterKeyPressed : KeyboardTheme.letterKey
+        backgroundColor = fill.resolvedColor(with: traitCollection)
+        label.textColor = KeyboardTheme.keyText.resolvedColor(with: traitCollection)
     }
 
     override func layoutSubviews() {

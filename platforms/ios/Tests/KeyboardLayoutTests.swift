@@ -10,6 +10,19 @@ final class KeyboardLayoutTests: XCTestCase {
         })
     }
 
+    @MainActor
+    func testKeyboardAppearanceFollowsHost() {
+        XCTAssertEqual(KeyboardTheme.overrideStyle(for: .default), .unspecified)
+        XCTAssertEqual(KeyboardTheme.overrideStyle(for: .dark), .dark)
+        XCTAssertEqual(KeyboardTheme.overrideStyle(for: .light), .light)
+        for style in [UIUserInterfaceStyle.dark, .light] {
+            let traits = UITraitCollection(userInterfaceStyle: style)
+            let ink = KeyboardTheme.keyText.resolvedColor(with: traits)
+            XCTAssertEqual(ink, style == .dark ? UIColor.white : UIColor.black)
+            XCTAssertNotEqual(KeyboardTheme.letterKey.resolvedColor(with: traits), ink)
+        }
+    }
+
     func testLetterRows() {
         let rows = KeyboardLayout.rows(for: .letters, chineseMode: true, showsGlobe: false)
         XCTAssertEqual(rows.count, 4)

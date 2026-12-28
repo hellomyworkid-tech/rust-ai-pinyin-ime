@@ -160,6 +160,9 @@ final class KeyboardView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: KeyboardView, _: UITraitCollection) in
+            view.refreshColors()
+        }
         isMultipleTouchEnabled = true
         for plate in [leftBankPlate, rightBankPlate] {
             plate.isUserInteractionEnabled = false
@@ -891,8 +894,16 @@ final class KeyboardView: UIView {
         repeatTimer = nil
     }
 
+    // 只刷新颜色，避免重建键位或打断多点触控。
+    func refreshColors() {
+        let plate = KeyboardTheme.splitBankPlate.resolvedColor(with: traitCollection)
+        leftBankPlate.backgroundColor = plate
+        rightBankPlate.backgroundColor = plate
+        for key in keyViews { key.updateColors() }
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window == nil { cancelAllTouches() }
+        if window == nil { cancelAllTouches() } else { refreshColors() }
     }
 }

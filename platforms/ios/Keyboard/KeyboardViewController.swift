@@ -670,6 +670,7 @@ final class KeyboardViewController: UIInputViewController {
 
     private func hostDidBecomeActive() {
         guard isViewLoaded else { return }
+        if currentDocumentID != nil { syncKeyboardAppearance() }
         if currentDocumentID != nil, currentDocumentID != documentID {
             syncField(policy: appearSetupPending ? .deferAll : (isVisible ? .immediate : .deferAll))
         } else {
@@ -740,6 +741,7 @@ final class KeyboardViewController: UIInputViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        syncKeyboardAppearance()
         isVisible = true
         syncMemoryTicker()
         startAutoSyncTimer()
@@ -895,6 +897,7 @@ final class KeyboardViewController: UIInputViewController {
             let policy: RestorePolicy = (!isVisible || appearSetupPending) ? .deferAll : .immediate
             syncField(policy: policy)
         } else {
+            syncKeyboardAppearance()
             // 同一个输入框：组字全选后宿主若丢弃了 marked text，正文会被清空，这里把全文写回。
             // 键盘自己写文档会先清标志，故标志还在就说明变化来自宿主，不会误伤用户主动输入/删除。
             restoreRemarkedSelectionIfDiscarded()
@@ -954,6 +957,18 @@ final class KeyboardViewController: UIInputViewController {
         }
     }
 
+    // 宿主可以在不改变 documentIdentifier 的情况下更新外观。临时缺失不等于明确的 default。
+    private func syncKeyboardAppearance(resetMissing: Bool = false) {
+        let appearance = textDocumentProxy.keyboardAppearance
+        guard appearance != nil || resetMissing else { return }
+        let style = KeyboardTheme.overrideStyle(for: appearance ?? .default)
+        guard rootView.overrideUserInterfaceStyle != style else { return }
+        rootView.overrideUserInterfaceStyle = style
+        rootView.updateTraitsIfNeeded()
+        rootView.keyboard.refreshColors()
+        rootView.toolbar.refreshColors()
+    }
+
     private func syncField(policy: RestorePolicy = .immediate) {
         voiceStorage?.cancel()
         pendingDeferredRestore = nil
@@ -967,19 +982,7 @@ final class KeyboardViewController: UIInputViewController {
         traits = newTraits
         // 先把 documentID 置空，避免 beginField 内部 resetComposition 触发 render 时误删即将接管的记录
         documentID = nil
-        // 同一输入框的 returnKeyType 等临时变化不应重置外观；代理短暂失效时沿用上一帧。
-        if let newID, newID != previousDocID {
-            let style: UIUserInterfaceStyle
-            switch textDocumentProxy.keyboardAppearance ?? .default {
-            case .light: style = .light
-            case .dark: style = .dark
-            case .default: style = .unspecified
-            @unknown default: style = .unspecified
-            }
-            if rootView.overrideUserInterfaceStyle != style {
-                rootView.overrideUserInterfaceStyle = style
-            }
-        }
+        syncKeyboardAppearance(resetMissing: previousDocID != newID || previousDocID == nil)
         shift.reset()
         page = newTraits.startPage
         isSymbolPanelLocked = false

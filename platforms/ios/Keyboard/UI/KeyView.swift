@@ -349,7 +349,7 @@ final class KeyView: UIView {
         layer.shadowPath = UIBezierPath(roundedRect: bounds, cornerRadius: layer.cornerRadius).cgPath
     }
 
-    private func updateColors() {
+    func updateColors() {
         guard let face else { return }
         let background: UIColor
         let foreground: UIColor
@@ -363,25 +363,25 @@ final class KeyView: UIView {
             background = isPressed ? KeyboardTheme.letterKeyPressed : KeyboardTheme.letterKey
             foreground = KeyboardTheme.keyText
         }
-        backgroundColor = background
-        subLabel.textColor = KeyboardTheme.keyHintText
-        downLabel.textColor = KeyboardTheme.keyHintText
-        cornerLabel.textColor = KeyboardTheme.keyHintText
-        topLeadingLabel.textColor = KeyboardTheme.keyHintText
-        trailingBottomLabel.textColor = KeyboardTheme.keyHintText
+        backgroundColor = background.resolvedColor(with: traitCollection)
+        let ink = foreground.resolvedColor(with: traitCollection)
+        let hint = KeyboardTheme.keyHintText.resolvedColor(with: traitCollection)
+        for item in [subLabel, downLabel, cornerLabel, topLeadingLabel, trailingBottomLabel] {
+            item.textColor = hint
+        }
         if let title = face.title, let suffix = face.badgeSuffix {
             let text = NSMutableAttributedString(
                 string: title,
                 attributes: [
                     .font: UIFont.systemFont(ofSize: face.fontSize, weight: .regular),
-                    .foregroundColor: foreground,
+                    .foregroundColor: ink,
                 ]
             )
             text.append(NSAttributedString(
                 string: suffix,
                 attributes: [
                     .font: UIFont.systemFont(ofSize: face.subFontSize, weight: .regular),
-                    .foregroundColor: KeyboardTheme.keyHintText,
+                    .foregroundColor: hint,
                     .baselineOffset: -2,
                 ]
             ))
@@ -390,9 +390,9 @@ final class KeyView: UIView {
             label.attributedText = nil
             label.text = face.title
             label.font = KeyTypography.font(ofSize: face.fontSize, weight: .regular, for: face.title)
-            label.textColor = foreground
+            label.textColor = ink
         }
-        icon.tintColor = foreground
+        icon.tintColor = ink
         layer.shadowColor = KeyboardTheme.keyShadow.resolvedColor(with: traitCollection).cgColor
     }
 }
