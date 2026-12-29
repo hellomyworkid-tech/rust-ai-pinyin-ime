@@ -265,8 +265,16 @@ pub fn select_scoring_pool(candidates: &[Candidate]) -> Vec<Candidate> {
                 && top_code_letters.len() == input_letter_len
                 && c_letters.len() == input_letter_len
                 && c_letters != top_code_letters;
+            // 分段续输方位/语气接续（如上文「放到备忘录/写在备注/在截图/草稿箱」后续打 `liba`/`lima` 产出 `里+吧`/`里+吗`）：
+            // 已获 L1 上下文句尾支撑（`l1_inferred_colloc_bonus > 0`），放行与高频整词（篱笆/立马）一同参与大模型裁决；
+            // 无上文或未获语境支撑的多段拼凑（如 `可以+乐`）仍被 `top_is_exact_word` 严格拦截。
+            let is_context_supported_split =
+                c.segments.len() == 2 && c.l1_inferred_colloc_bonus > 0.0;
             if is_fuzzy(c)
-                || (top_is_exact_word && c.segments.len() != 1 && !is_diff_reading_same_len)
+                || (top_is_exact_word
+                    && c.segments.len() != 1
+                    && !is_diff_reading_same_len
+                    && !is_context_supported_split)
                 || (top_is_typed_english && c_letters.len() > input_letter_len)
                 || (top_is_exact_bilingual && !c.text.bytes().any(|b| b.is_ascii_alphabetic()))
             {
@@ -597,8 +605,13 @@ fn channel_colloc_deltas(
 /// - 无上文且非纠错时：
 ///   - 对总 L1 代价差施加温和线性先验 `0.70 * (l1_cost[i] - l1_cost[0])`；
 ///   - 直接证据单向保护 L1 首选（死区 `0.55` × `3.80`），间接桥接证据双向参与（死区 `0.55` × `3.40`），总最大两两差值 ≤ `12.0`。
+/// 允许将进程内打分器的亚军候选纳入前五备选的最大后验分差（nat）：
+/// 既覆盖无上文 2.3 nat 保护门槛挡下的高分挑战者，也覆盖有上文时与冠军势均力敌的近分整句，同时过滤明显不通顺的噪声项。
+pub const LLM_RUNNER_UP_MAX_GAP: f64 = 3.5;
+
+/// 在 [`choose_with_priors_and_l1_costs`] 的完全同一后验打分向量上同时返回 `(冠军下标, 可选近分亚军下标)`。
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn choose_with_priors_and_l1_costs(
+pub(crate) fn choose_top2_with_priors_and_l1_costs(
     scores: &[f64],
     priors: &[f32],
     l1_costs: &[f32],
@@ -608,7 +621,40 @@ pub(crate) fn choose_with_priors_and_l1_costs(
     diff_reading_from_top: &[bool],
     has_context: bool,
     top_is_fuzzy: bool,
-) -> usize {
+) -> (usize, Option<usize>) {
+    if scores.is_empty() || scores.iter().any(|s| s.is_nan()) {
+        return (0, None);
+    }
+    let usable_prior = |p: f32| if p.is_finite() && p > 0.0 { f64::from(p) } else { 0.0 };
+    let apply_user_priors = |base_scores: &[f64]| -> Vec<f64> {
+        if priors.len() != base_scores.len() || priors.iter().all(|p| usable_prior(*p) == 0.0) {
+            base_scores.to_vec()
+        } else {
+            base_scores
+                .iter()
+                .zip(priors)
+                .map(|(&s, &p)| s + USER_PRIOR_WEIGHT * usable_prior(p))
+                .collect()
+        }
+    };
+    let finish_top2 = |final_scores: &[f64], eff_has_context: bool| -> (usize, Option<usize>) {
+        let best = choose_by_exact_scores(final_scores, eff_has_context);
+        let mut runner_up: Option<usize> = None;
+        for (i, &s) in final_scores.iter().enumerate() {
+            if i == best || !s.is_finite() {
+                continue;
+            }
+            if runner_up.is_none_or(|r| s > final_scores[r]) {
+                runner_up = Some(i);
+            }
+        }
+        let close_runner = runner_up.filter(|&r| {
+            final_scores[best].is_finite()
+                && (final_scores[best] - final_scores[r]) <= LLM_RUNNER_UP_MAX_GAP
+        });
+        (best, close_runner)
+    };
+
     // 贝叶斯发射先验 $\log P(X \mid W)$：在所有分支前扣除极端不对称多音词次要读音的发射罚分，
     // 防止仅看汉字序列的端侧语言模型把主读音先验误算到次要读音（如 `bian'yi` → 「便宜」劫持「编译」）。
     let emitted_scores: Cow<'_, [f64]> = if l1_reading_penalties.len() == scores.len()
@@ -632,10 +678,12 @@ pub(crate) fn choose_with_priors_and_l1_costs(
     };
     let scores = emitted_scores.as_ref();
     if top_is_fuzzy {
-        return choose_with_user_priors(scores, priors, true);
+        let final_scores = apply_user_priors(scores);
+        return finish_top2(&final_scores, true);
     }
     if l1_costs.len() != scores.len() || l1_costs.is_empty() || !l1_costs[0].is_finite() {
-        return choose_with_user_priors(scores, priors, has_context);
+        let final_scores = apply_user_priors(scores);
+        return finish_top2(&final_scores, has_context);
     }
     let base = l1_costs[0];
     let direct_slice = if l1_colloc_bonuses.len() == scores.len() {
@@ -664,7 +712,8 @@ pub(crate) fn choose_with_priors_and_l1_costs(
             Some(L1_INFERRED_COLLOC_MAX_SPREAD_WITH_CONTEXT),
         );
         if !has_diff_reading && direct_d.is_empty() && inferred_d.is_empty() {
-            return choose_with_user_priors(scores, priors, true);
+            let final_scores = apply_user_priors(scores);
+            return finish_top2(&final_scores, true);
         }
         let mut combined_colloc = vec![0.0f64; scores.len()];
         for i in 0..scores.len() {
@@ -692,10 +741,9 @@ pub(crate) fn choose_with_priors_and_l1_costs(
                 adj
             })
             .collect();
-        return choose_with_user_priors(&adjusted, priors, true);
+        let final_scores = apply_user_priors(&adjusted);
+        return finish_top2(&final_scores, true);
     }
-    // 无上文时：直接通道单向保护 L1 首选（防止多段碎片挑战者凭累加的内部边二元分反超首选，如 `我编译之后 -> 我便一直后`）；
-    // 间接通道为句级单值最大值（非多段累加），保持双向参与（使 `公立需要住校` 等高相干句可战胜无搭配首选 `功力需要注销`）。
     let direct_d: Vec<f64> = channel_colloc_deltas(
         direct_slice,
         L1_DIRECT_COLLOC_DEADZONE_NO_CONTEXT,
@@ -733,7 +781,35 @@ pub(crate) fn choose_with_priors_and_l1_costs(
             adj
         })
         .collect();
-    choose_with_user_priors(&adjusted, priors, false)
+    let final_scores = apply_user_priors(&adjusted);
+    finish_top2(&final_scores, false)
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn choose_with_priors_and_l1_costs(
+    scores: &[f64],
+    priors: &[f32],
+    l1_costs: &[f32],
+    l1_colloc_bonuses: &[f32],
+    l1_inferred_colloc_bonuses: &[f32],
+    l1_reading_penalties: &[f32],
+    diff_reading_from_top: &[bool],
+    has_context: bool,
+    top_is_fuzzy: bool,
+) -> usize {
+    choose_top2_with_priors_and_l1_costs(
+        scores,
+        priors,
+        l1_costs,
+        l1_colloc_bonuses,
+        l1_inferred_colloc_bonuses,
+        l1_reading_penalties,
+        diff_reading_from_top,
+        has_context,
+        top_is_fuzzy,
+    )
+    .0
 }
 
 /// 去掉全部空白字符（比较候选文本时忽略中英混排的显示用空格）
@@ -837,8 +913,16 @@ struct InProcessState {
     invalidation_epoch: u64,
 }
 
-/// 结果缓存：缓存键 → (被选中的候选文本, 来源简称)
-pub(crate) type LlmCache = Arc<Mutex<HashMap<String, (String, String)>>>;
+/// 大模型仲裁缓存项：同时记录首选冠军与可选的近分亚军整句（供前五备选展示，零额外模型调用）
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct CachedLlmPick {
+    pub(crate) best: String,
+    pub(crate) runner_up: Option<String>,
+    pub(crate) short_tag: String,
+}
+
+/// 结果缓存：缓存键 → [`CachedLlmPick`]
+pub(crate) type LlmCache = Arc<Mutex<HashMap<String, CachedLlmPick>>>;
 pub(crate) type NotifySlot = Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>;
 
 /// 结果缓存的容量上限：超过后整体清空（与 HTTP 路径相同）
@@ -862,7 +946,7 @@ impl InProcessShared {
         self.state.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    fn cache_get(&self, key: &str) -> Option<(String, String)> {
+    fn cache_get(&self, key: &str) -> Option<CachedLlmPick> {
         self.llm_cache.lock().ok().and_then(|g| g.get(key).cloned())
     }
 
@@ -874,12 +958,26 @@ impl InProcessShared {
     }
 
     /// 结果写入缓存。返回最新一次击键是否正在等这个结果（是则由调用方在释放锁之后触发刷新回调）。
-    fn store(&self, state: &mut InProcessState, cache_key: &str, text: String, short_tag: String) -> bool {
+    fn store(
+        &self,
+        state: &mut InProcessState,
+        cache_key: &str,
+        text: String,
+        runner_up: Option<String>,
+        short_tag: String,
+    ) -> bool {
         if let Ok(mut guard) = self.llm_cache.lock() {
             if guard.len() > LLM_CACHE_MAX_ENTRIES {
                 guard.clear();
             }
-            guard.insert(cache_key.to_string(), (text, short_tag));
+            guard.insert(
+                cache_key.to_string(),
+                CachedLlmPick {
+                    best: text,
+                    runner_up,
+                    short_tag,
+                },
+            );
         }
         Self::take_wanted(state, cache_key)
     }
@@ -969,7 +1067,7 @@ impl InProcessShared {
         &self,
         request: Option<InProcessRequest>,
         dispatch: &mut dyn FnMut(InProcessDispatch),
-    ) -> Option<(String, String)> {
+    ) -> Option<CachedLlmPick> {
         let mut state = self.lock();
         let cached = request.as_ref().and_then(|r| self.cache_get(&r.cache_key));
         let request = if cached.is_some() { None } else { request };
@@ -1141,7 +1239,7 @@ impl InProcessShared {
                 let has_context = !trimmed_ctx.is_empty() && !bare_question_opener;
                 // 当前首选若是模糊音/错音纠错候选（`top_is_fuzzy`），候选池其余项均为精确匹配用户原样输入的候选，
                 // 即使没有上文，也不应要求精确候选高出纠错首选 2.3 nat（10 倍似然）才能翻盘。
-                let pick = choose_with_priors_and_l1_costs(
+                let (pick, runner_up_idx) = choose_top2_with_priors_and_l1_costs(
                     &scores,
                     &job.priors,
                     &job.l1_costs,
@@ -1152,9 +1250,19 @@ impl InProcessShared {
                     has_context,
                     job.top_is_fuzzy,
                 );
+                let runner_up = runner_up_idx
+                    .and_then(|ri| job.pool.get(ri))
+                    .filter(|t| *t != &job.pool[pick])
+                    .cloned();
                 // 即使这次任务已经被更新的击键取代（取消来得太晚），结果对它自己的缓存键仍然正确：
                 // 照常入缓存，只是不触发刷新
-                notify = self.store(&mut state, &job.cache_key, job.pool[pick].clone(), scorer.short_tag());
+                notify = self.store(
+                    &mut state,
+                    &job.cache_key,
+                    job.pool[pick].clone(),
+                    runner_up,
+                    scorer.short_tag(),
+                );
             }
             _ => {
                 // 被取消、打分失败、分数不可用（含 NaN 或全是 -inf），或结果已被上屏作废：
@@ -1276,7 +1384,7 @@ impl InProcessShared {
             .and_then(|c| match_choice_in_pool(c, &pending.pool))
             .unwrap_or_default()
             .to_string();
-        let notify = self.store(&mut state, &pending.cache_key, text, pending.short_tag);
+        let notify = self.store(&mut state, &pending.cache_key, text, None, pending.short_tag);
         drop(state);
         if notify {
             self.notify();
@@ -1336,6 +1444,69 @@ impl ChooserHandle {
     pub fn deliver(&self, id: u64, choice: Option<&str>) -> ChooserDelivery {
         self.shared.deliver(id, choice)
     }
+}
+
+/// Nova 前缀树打分会话：每个节点对应一份已经 decode 过的前缀状态。
+///
+/// `node` 是后端私有句柄：进程内 llama.cpp 实现对应 `llama_seq_id`，HTTP 实现对应前缀 token 列表的 id。
+/// 会话的一次生命周期等于一次整句 beam，beam 扩展时先 `append` 所有候选，再 `release` 父节点，
+/// 这样前缀相同的分支只前向一次（与星语 `tree_lm::flush` 的语义一致）。
+pub trait NovaScoreSession: Send {
+    /// 本次会话根节点句柄。llama.cpp 后端固定为 0；tree_lm 后端是跨击键稳定的全局树节点。
+    fn root(&self) -> usize {
+        0
+    }
+
+    /// 在若干父节点之后各追加一个 token，**一次前向**完成，返回与 `items` 等长的新节点句柄。
+    ///
+    /// 根节点（base = `[CLS]` + 引导串 + 上文）在 `NovaScorer::begin` 时已经建好，句柄为 0。
+    /// 批量是关键：进程内后端只能读「最近一次前向」产生的 logits 行，一批 decode 出 K 行，
+    /// 调用方紧接着把 K 行的 logprob 全部读完（见 [`Self::logprob`]），再进入下一层。
+    fn append(&mut self, items: &[(usize, i64)]) -> Result<Vec<usize>, ScoreError>;
+
+    /// 求 `node` 节点之后任意一组 target token 的**精确** logprob（按整个词表归一化）。
+    ///
+    /// `node` 必须来自最近一次 [`Self::append`] 或 [`NovaScorer::begin`]，否则实现可能拒绝。
+    /// 不能只返回 Top-K：`nova-eval eval1` 中大量句首字的 logprob 排名在 256 之外，
+    /// 截断会直接丢掉正确候选。进程内实现用 `llama_get_logits_ith` + 整行 logsumexp，
+    /// 与星语 `tree_lm::logp(node, tok)` 等价。
+    fn logprob(&mut self, node: usize, targets: &[i64]) -> Result<Vec<f64>, ScoreError>;
+
+    /// 释放节点及其前缀状态（KV 序列回到空闲池）；同一节点只能释放一次。
+    fn release(&mut self, node: usize);
+}
+
+/// Nova 整句生成的打分后端。
+///
+/// 依赖方向保持 `ime-llm → ime-ai`：`ime-ai` 只定义接口，具体实现由 `ime-llm`（进程内 llama.cpp）
+/// 或宿主提供；`NovaGenerator` 持有 `Arc<dyn NovaScorer>`，会话层与 UI 层接口不变。
+pub trait NovaScorer: Send + Sync {
+    /// 模型标识（GGUF 文件名等），参与结果缓存键。
+    fn model_id(&self) -> String;
+
+    /// 采纳结果时显示在候选标签里的简称。
+    fn short_tag(&self) -> String {
+        "星语AI".to_string()
+    }
+
+    /// 击键变化时中断在途打分。
+    fn cancel(&self) {}
+
+    /// 一次整句生成开始时清空上次留下的前缀树状态。后端没有可复用状态时应为空实现。
+    fn reset(&self) {}
+
+    /// 节点句柄是否跨会话稳定。只有 tree_lm 这类持久前缀树后端才能跨击键复用 beam 状态。
+    fn supports_persistent_nodes(&self) -> bool {
+        false
+    }
+
+    /// 持久节点树的纪元号；树被清空后递增，缓存里的旧节点句柄随之作废。
+    fn node_epoch(&self) -> u64 {
+        0
+    }
+
+    /// 以 `base_tokens` 为根开启一次前缀树会话（根节点的 KV 在本调用内完成前向）。
+    fn begin(&self, base_tokens: &[i64]) -> Result<Box<dyn NovaScoreSession>, ScoreError>;
 }
 
 #[cfg(test)]
@@ -1835,7 +2006,7 @@ mod tests {
                 InProcessDispatch::Score(job) => shared.run_score_job(job),
                 InProcessDispatch::Choose(_) => panic!("expected score job"),
             }
-            let picked = shared.cache_get(&key).map(|(w, _)| w);
+            let picked = shared.cache_get(&key).map(|c| c.best);
             assert_eq!(picked.as_deref(), Some(expect), "top_is_fuzzy={top_is_fuzzy}");
         }
     }

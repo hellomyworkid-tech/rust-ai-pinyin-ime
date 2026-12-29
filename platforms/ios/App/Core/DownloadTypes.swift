@@ -40,6 +40,12 @@ extension LocalModel: DownloadableFile {
     var isXZCompressed: Bool { false }
 }
 
+extension VoiceASRModel: DownloadableFile {
+    var installedBytes: Int64 { bytes }
+    var installedSHA256: String? { nil }
+    var isXZCompressed: Bool { false }
+}
+
 extension LexiconRelease: DownloadableFile {
     var isXZCompressed: Bool { true }
 }

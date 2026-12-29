@@ -20,8 +20,16 @@ final class AppStatusTests: XCTestCase {
     func testEveryStatusHasAnExplanation() {
         let all: [AppleModelStatus] = [.available, .deviceNotEligible, .appleIntelligenceNotEnabled, .modelNotReady, .unknown]
         XCTAssertEqual(Set(all.map(\.explanation)).count, all.count, "每种原因要有不同的解释")
+        XCTAssertEqual(Set(all.map { $0.voicePolishSubtitle(hasLocalModel: false) }).count, all.count, "语音整理副标题应对每种状态给出准确提示")
+        XCTAssertEqual(Set(all.map { $0.voicePolishSubtitle(hasLocalModel: true) }).count, all.count)
         for status in all {
             XCTAssertFalse(status.title.isEmpty)
+            for hasLocal in [false, true] {
+                let sub = status.voicePolishSubtitle(hasLocalModel: hasLocal)
+                XCTAssertFalse(sub.isEmpty)
+                XCTAssertFalse(sub.contains("国行机型目前不支持"), "不应硬编码过时的地区限制文案")
+                XCTAssertFalse(sub.contains("不会生效"), "具备本地模型与规则回退后，不应提示开关无效")
+            }
             XCTAssertEqual(status.isAvailable, status == .available)
         }
     }

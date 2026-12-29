@@ -77,13 +77,28 @@ final class RustEngineTests: XCTestCase {
 
     func testIdleKeysPassThrough() {
         for key in [IMEKey.space, .enter, .backspace, .escape, .pageUp, .pageDown, .cursorLeft, .cursorRight,
-                    .character("A"), .character(","), .character("1"), .character("你")] {
+                    .character(","), .character("1"), .character("你")] {
             guard case .passThrough = engine.handle(key) else {
                 return XCTFail("空闲时 \(key) 应当放行")
             }
         }
         guard case .passThrough = engine.selectCandidate(at: 0) else { return XCTFail("空闲时点候选应当放行") }
         guard case .passThrough = engine.commitFullSentence() else { return XCTFail("空闲时整句上屏应当放行") }
+    }
+
+    func testIdleUppercaseStartsEnglishCandidateComposition() {
+        let view = type("A")
+        XCTAssertTrue(engine.isComposing, "空闲时大写字母应进入候选而不是直接上屏")
+        XCTAssertEqual(view.visibleCandidates.first?.text, "A")
+        XCTAssertTrue(view.visibleCandidates.allSatisfy { candidate in
+            candidate.text.allSatisfy { $0.isASCII }
+        }, "大写输入只应出英文候选：\(view.visibleCandidates.map(\.text))")
+        _ = engine.handle(.escape)
+        XCTAssertFalse(engine.isComposing)
+        let lower = type("a")
+        XCTAssertTrue(lower.visibleCandidates.contains { candidate in
+            !candidate.text.allSatisfy { $0.isASCII }
+        }, "小写输入照常出中文候选")
     }
 
     func testEnterCommitsRawLettersAndBackspaceEdits() {
@@ -526,11 +541,238 @@ final class RustEngineTests: XCTestCase {
             ("jiewa", "接娃"),
             ("baixindeqian", "百姓的钱"),
             ("baixindeqiansanqifenzhang", "百姓的钱三七分账"),
-            ("haoshenchuleqianbaixingcaihuichu", "豪绅出了钱百姓才会出"),
+            // 百万级统计 Bigram + 通用汉语语法泛化回归（无硬编码领域词表）
+            ("fangdaihuanlema", "房贷还了吗"),
+            ("zuoyejiaoleba", "作业交了吧"),
+            ("daiweijin", "戴围巾"),
+            ("daierding", "戴耳钉"),
+            ("qinglesantianjia", "请了三天假"),
+            ("zhezhimaohaokeai", "这只猫好可爱"),
+            // 长句句首/句中简拼混输 + 雾凇全量（ext + 腾讯词向量）词汇回归
+            ("xzdiannaohaogui", "现在电脑好贵"),
+            ("womenxzqu", "我们现在去"),
+            ("ewenji", "额温计"),
+            ("erwenji", "耳温计"),
+            // 双音节完整组合（ARPA 单字异常校准 + 强 Bigram 双单字结构税对齐 + 2 音节尾补全止劫持）与动宾离合词泛化回归
+            ("dabianxi", "大便稀"),
+            ("wowa", "我娃"),
+            ("niwa", "你娃"),
+            ("nashishayingqide", "那是啥引起的"),
+            ("jinxiawugeitaqinggejia", "今下午给他请个假"),
+            ("qingyigejia", "请一个假"),
+            ("xiuliangtianjia", "休两天假"),
+            ("shuiyigejiao", "睡一个觉"),
+            // QWERTY 邻键纠错（d/f、a/s、e/r、i/o、g/h 等误触捞回 + 零误伤保护）
+            ("renfuomeishi", "人多没事"),
+            ("fiannao", "电脑"),
+            ("nihso", "你好"),
+            ("xirxie", "谢谢"),
+            ("zhingguo", "中国"),
+            ("weishrnme", "为什么"),
+            ("womenfoushizhongguoren", "我们都是中国人"),
+            ("meihuanxi", "没关系"),
+            ("zhonghuo", "中火"),
+            ("woxiguan", "我习惯"),
+            ("gsdiannaohaogui", "公司电脑好贵"),
+            ("ksdiannaohaogui", "开始电脑好贵"),
+            ("womenhsqu", "我们很少去"),
         ] {
             XCTAssertEqual(type(py).visibleCandidates.first?.text, expected, py)
             engine.reset()
         }
+
+        // 「豪绅出了钱百姓才会出」不再依赖单句硬编码：纯 L1 规则依靠句首严格单位词抑制排除「毫升」，
+        // 并将「豪绅」留在前排，整句语义消歧交由端侧大模型完成（见 crates/ime-ffi/tests/engine.rs）
+        let haoshen = type("haoshenchuleqianbaixingcaihuichu")
+        XCTAssertFalse(haoshen.composedFullSentence.hasPrefix("毫升"), haoshen.composedFullSentence)
+        XCTAssertTrue(haoshen.visibleCandidates.contains { $0.text == "豪绅" })
+        engine.reset()
+    }
+
+    /// 端到端集成测试：真实 Rust 引擎 + InputController 验证 `localhost:8080` 智能半角与组合态触控板移动拼音光标
+    func testSmartPunctuationAndTrackpadCursorWithRealRustEngine() {
+        let output = RecordingTextOutput()
+        let controller = InputController(makeEngine: { [engine = self.engine!] in engine })
+        controller.output = output
+
+        // 1) 中文模式下敲 localhost 后直接按冒号与 8080 → 自动输出半角 localhost:8080
+        for ch in "localhost" { controller.typeLetter(ch) }
+        controller.typeSymbol(":")
+        for d in "8080" { controller.typeSymbol(String(d)) }
+        XCTAssertEqual(output.hostText, "localhost:8080")
+
+        // 2) 中文模式下敲 12:00 与 3.14
+        output.hostText = "时间"
+        controller.hostTextDidChange()
+        for s in ["1", "2", ":", "0", "0", ",", "3", ".", "1", "4"] {
+            controller.typeSymbol(s)
+        }
+        XCTAssertEqual(output.hostText, "时间12:00，3.14")
+
+        // 3) 组合态长按空格拖动：向左移动定位到音节，撞到首尾边界后返回 false 不再重复刷新
+        for ch in "nihao" { controller.typeLetter(ch) }
+        XCTAssertTrue(controller.isComposing)
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: -1))
+        XCTAssertEqual(controller.view.activeSyllableIndex, 1)
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: -1))
+        XCTAssertEqual(controller.view.activeSyllableIndex, 0)
+        XCTAssertFalse(controller.moveCursor(byCharacterOffset: -3), "已在首音节时继续左滑应停止并返回 false")
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: 2))
+        XCTAssertNil(controller.view.activeSyllableIndex)
+        XCTAssertFalse(controller.moveCursor(byCharacterOffset: 2), "已在句尾时继续右滑应停止并返回 false")
+        controller.resetComposition()
+
+        // 4) 触屏点选音节原处改写后直接长按空格左右滑动：不会跳过紧邻音节，也不会原地卡在刚改写的音节上
+        for ch in "zaojiazaoshang" { controller.typeLetter(ch) }
+        controller.tapSyllable(at: 0)
+        for ch in "zai" { controller.typeLetter(ch) }
+        XCTAssertEqual(controller.view.editedByteRange, IMEByteRange(start: 0, end: 3))
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: 1))
+        XCTAssertEqual(controller.view.activeSyllableIndex, 1, "改写首音节后右滑一步应聚焦第 2 个音节 jia")
+        XCTAssertNil(controller.view.editedByteRange)
+
+        for ch in "jiao" { controller.typeLetter(ch) }
+        XCTAssertEqual(controller.view.editedByteRange, IMEByteRange(start: 3, end: 7))
+        XCTAssertTrue(controller.moveCursor(byCharacterOffset: -1))
+        XCTAssertEqual(controller.view.activeSyllableIndex, 0, "改写第 2 音节后左滑一步应退到首音节 zai")
+        XCTAssertNil(controller.view.editedByteRange)
+        controller.resetComposition()
+
+        // 5) 跨状语副词二元穿透与句末同音对比：weibuouerbushi 直接首选「胃部偶尔不适」，点选第 5 音节 bu 首选也是「不适」
+        for ch in "weibuouerbushi" { controller.typeLetter(ch) }
+        XCTAssertEqual(controller.pager.candidates.first?.text, "胃部偶尔不适")
+        controller.tapSyllable(at: 4)
+        XCTAssertEqual(controller.pager.candidates.first?.text, "不适")
+        controller.resetComposition()
+
+        // 6) 范围副词「也/都」跨粒度桥接与上文末尾黏着语素防护：shayexing 在无上文与「随便」上文下均稳定首选「啥也行」
+        for ch in "shayexing" { controller.typeLetter(ch) }
+        XCTAssertEqual(controller.pager.candidates.first?.text, "啥也行")
+        controller.resetComposition()
+        output.hostText = "随便"
+        controller.hostTextDidChange()
+        for ch in "shayexing" { controller.typeLetter(ch) }
+        XCTAssertEqual(controller.pager.candidates.first?.text, "啥也行")
+        controller.resetComposition()
+
+        // 7) 右向中心语复合词缩合验证（落地+[机]柜 ← 落地柜）：luodijigui 在无上文与「买个」上文下均稳定首选「落地机柜」
+        output.hostText = ""
+        controller.hostTextDidChange()
+        for ch in "luodijigui" { controller.typeLetter(ch) }
+        XCTAssertEqual(controller.pager.candidates.first?.text, "落地机柜")
+        controller.resetComposition()
+        output.hostText = "买个"
+        controller.hostTextDidChange()
+        for ch in "luodijigui" { controller.typeLetter(ch) }
+        XCTAssertEqual(controller.pager.candidates.first?.text, "落地机柜")
+        controller.resetComposition()
+
+        // 8) 把字句处置/致使构式句法约束与轻动词分布同义桥接：nibawozhenghutule 直接首选「你把我整糊涂了」
+        output.hostText = ""
+        controller.hostTextDidChange()
+        for ch in "nibawozhenghutule" { controller.typeLetter(ch) }
+        XCTAssertEqual(controller.pager.candidates.first?.text, "你把我整糊涂了")
+        controller.resetComposition()
+    }
+
+    func testVoiceVocabularyAndSyllableAlignedHomophoneCorrection() throws {
+        // 模拟用户首次逐字组词输入词库外三字人名「武增吉」（explicit_count = 1）
+        _ = type("wuzengji")
+        for targetChar in ["武", "增", "吉"] {
+            let all = engine.candidates(from: 0, count: 150)
+            let idx = try XCTUnwrap(all.firstIndex { $0.text == targetChar }, "未找到候选字 \(targetChar)")
+            _ = engine.selectCandidate(at: idx)
+        }
+        XCTAssertFalse(engine.isComposing)
+
+        // 模拟用户选词输入「王方」与「晓彤」
+        _ = type("wangfang")
+        for targetChar in ["王", "方"] {
+            let all = engine.candidates(from: 0, count: 120)
+            let idx = try XCTUnwrap(all.firstIndex { $0.text == targetChar }, "未找到候选字 \(targetChar)")
+            _ = engine.selectCandidate(at: idx)
+        }
+        _ = type("xiaotong")
+        for targetChar in ["晓", "彤"] {
+            let all = engine.candidates(from: 0, count: 120)
+            let idx = try XCTUnwrap(all.firstIndex { $0.text == targetChar }, "未找到候选字 \(targetChar)")
+            _ = engine.selectCandidate(at: idx)
+        }
+
+        let vocab = engine.voiceVocabulary(limit: 50)
+        XCTAssertTrue(vocab.contains("武增吉"), "首次显式自造词应立即进入第 1 层语音偏置词表：\(vocab)")
+        XCTAssertTrue(vocab.contains("王方") && vocab.contains("晓彤"), "\(vocab)")
+
+        // 仅上屏 1 次时第 2 层文本纠错保持保守（防单次误选污染）
+        XCTAssertEqual(engine.correctVoiceTranscript("我跟王芳说了"), "我跟王芳说了")
+
+        // 再正常空格上屏 2 次（累计 3 次）确认为稳定个人用词后，第 2 层激活逐字对齐同音纠错
+        for py in ["wuzengji", "wuzengji", "wangfang", "wangfang", "xiaotong", "xiaotong"] {
+            _ = type(py)
+            _ = engine.handle(.space)
+        }
+
+        // 单字散落同音与三字人名纠错命中
+        XCTAssertEqual(
+            engine.correctVoiceTranscript("我刚给王芳、小彤和伍增及发了消息"),
+            "我刚给王方、晓彤和武增吉发了消息"
+        )
+        // 跨词边界零误伤保护
+        XCTAssertEqual(engine.correctVoiceTranscript("希望方法可行"), "希望方法可行")
+        XCTAssertEqual(engine.correctVoiceTranscript("学校通知明天放假"), "学校通知明天放假")
+        XCTAssertEqual(engine.correctVoiceTranscript("老王方才来过"), "老王方才来过")
+    }
+
+    func testParadigmCompletionFromLexicon() throws {
+        // 1) 输入 zhedan：首选「这单」，前 6 候选中包含 ARPA 数据驱动的「这单生意」搭配补全
+        let zhedanView = type("zhedan")
+        XCTAssertEqual(zhedanView.visibleCandidates.first?.text, "这单")
+        let top6 = engine.candidates(from: 0, count: 6)
+        let collocIdx = try XCTUnwrap(
+            top6.firstIndex { $0.text == "这单生意" && $0.tag == "[联想补全]" },
+            "未找到 [联想补全]『这单生意』：\(top6.map { "\($0.text)\($0.tag)" })"
+        )
+        XCTAssertLessThanOrEqual(collocIdx, 3)
+        XCTAssertFalse(top6[collocIdx].aiBoosted)
+
+        // 点选「这单生意」直接完整上屏，且不污染后续 zhedan 的默认首选
+        guard case .commit(let committedColloc, let afterColloc) = engine.selectCandidate(at: collocIdx) else {
+            return XCTFail("点选『这单生意』应当直接上屏")
+        }
+        XCTAssertEqual(committedColloc, "这单生意")
+        XCTAssertEqual(afterColloc, .idle)
+
+        let zhedanAgain = type("zhedan")
+        XCTAssertEqual(zhedanAgain.visibleCandidates.first?.text, "这单")
+        guard case .commit(let committedShort, _) = engine.handle(.space) else {
+            return XCTFail("空格应上屏『这单』")
+        }
+        XCTAssertEqual(committedShort, "这单")
+
+        // 2) 词库范式补齐与回归守卫验证（以空串取代前面上屏历史「这单」，避免 `单->拿` 跨句 bigram 干扰）
+        engine.setContext("")
+        for (py, expected) in [
+            ("zhedanshengyi", "这单生意"),
+            ("nadan", "那单"),
+            ("nadanshengyi", "那单生意"),
+            ("zhezhuo", "这桌"),
+            ("zhece", "这册"),
+            ("meitang", "没糖"),
+            ("naruguo", "那如果"),
+        ] {
+            let v = type(py)
+            XCTAssertEqual(v.visibleCandidates.first?.text, expected, py)
+            engine.reset()
+        }
+
+        // 3) 泛化量词 zhege 不得误触发 `[联想补全]`
+        _ = type("zhege")
+        let zhegeTop = engine.candidates(from: 0, count: 6)
+        XCTAssertFalse(
+            zhegeTop.contains { $0.tag == "[联想补全]" },
+            "zhege 不应出现 [联想补全]：\(zhegeTop.map { "\($0.text)\($0.tag)" })"
+        )
+        engine.reset()
     }
 
     /// 一次按键（解码 + JSON + Swift 解码）的耗时。打一句 19 个字母的话再取消，算每键平均
@@ -556,5 +798,99 @@ final class RustEngineTests: XCTestCase {
         print(String(format: "RustEngine keystroke: mean %.2f ms, worst %.2f ms over %d keys", mean * 1000, worst * 1000, count))
         // 模拟器上通常 1–3 毫秒；这里只防明显的退化
         XCTAssertLessThan(mean, 0.02)
+    }
+
+    /// 九宫格（T9）解码、音节筛选锁定与空闲态 Bigram 下一词联想
+    func testNineKeyDecodingSyllableLockAndIdlePrediction() {
+        var s = IMESettings()
+        s.keyboardLayout = .nineKey
+        engine.apply(s)
+
+        // 1) 输入 64426 -> 你好，音节筛选包含 ni / mi
+        var last = IMEView.idle
+        for digit in "64426" {
+            guard case .update(let v) = engine.handle(.character(digit)) else {
+                return XCTFail("T9 输入 \(digit) 应返回 update")
+            }
+            last = v
+        }
+        XCTAssertEqual(last.visibleCandidates.first?.text, "你好")
+        XCTAssertEqual(last.preeditText, "ni'hao")
+        XCTAssertTrue(last.effectiveT9Syllables.contains { $0.syllable == "ni" && $0.start == 0 && $0.end == 2 })
+        XCTAssertTrue(last.effectiveT9Syllables.contains { $0.syllable == "mi" && $0.start == 0 && $0.end == 2 })
+
+        // 2) 点选筛选栏锁定 mi，首选不再以「你」开头；再次点选解锁恢复「你好」
+        guard case .update(let locked) = engine.selectT9Syllable("mi", start: 0, end: 2) else {
+            return XCTFail("锁定音节应返回 update")
+        }
+        XCTAssertFalse(locked.visibleCandidates.first?.text.hasPrefix("你") == true)
+        guard case .update(let unlocked) = engine.selectT9Syllable("mi", start: 0, end: 2) else {
+            return XCTFail("解锁音节应返回 update")
+        }
+        XCTAssertEqual(unlocked.visibleCandidates.first?.text, "你好")
+
+        // 3) T9 回车直接提交当前中文整句（而非数字 "64426"）
+        guard case .commit(let committed, _) = engine.handle(.enter) else {
+            return XCTFail("T9 回车应直接提交中文整句")
+        }
+        XCTAssertEqual(committed, "你好")
+
+        // 4) 空闲上下文联想
+        engine.setContext("")
+        let starters = engine.predictNextWords(limit: 12)
+        XCTAssertEqual(starters.count, 12)
+        XCTAssertEqual(starters.first, "我")
+
+        engine.setContext("今天")
+        let nextAfterToday = engine.predictNextWords(limit: 12)
+        XCTAssertEqual(nextAfterToday.count, 12)
+        XCTAssertNotEqual(nextAfterToday.first, "我")
+
+        // 5) P1 · 01：单键声母锁（9 -> w -> 6 -> 我，7 -> s 不输出数字）
+        _ = engine.handle(.character("9"))
+        _ = engine.selectT9Syllable("w", start: 0, end: 1)
+        _ = engine.handle(.character("6"))
+        if case .commit(let text, _) = engine.handle(.enter) {
+            XCTAssertEqual(text, "我")
+        } else {
+            XCTFail("9 -> w -> 6 应正常上屏「我」")
+        }
+
+        // 6) P1 · 03：跨布局快照拒绝恢复，防止字母与数字混排
+        for ch in "64426" { _ = engine.handle(.character(ch)) }
+        _ = engine.selectT9Syllable("mi", start: 0, end: 2)
+        let t9Snapshot = try? XCTUnwrap(engine.compositionSnapshot())
+        var qwerty = IMESettings()
+        qwerty.keyboardLayout = .qwerty
+        engine.apply(qwerty)
+        if let t9Snapshot {
+            if case .passThrough = engine.restoreComposition(t9Snapshot) {
+                // expected
+            } else {
+                XCTFail("全键盘模式绝不应恢复九宫格快照")
+            }
+        }
+        XCTAssertFalse(engine.isComposing)
+
+        _ = type("nihao")
+        let qwertySnapshot = try? XCTUnwrap(engine.compositionSnapshot())
+        engine.apply(s)
+        if let qwertySnapshot {
+            if case .passThrough = engine.restoreComposition(qwertySnapshot) {
+                // expected
+            } else {
+                XCTFail("九宫格模式绝不应恢复全键盘快照")
+            }
+        }
+        XCTAssertFalse(engine.isComposing)
+
+        // 回到原九宫格布局恢复原快照：锁定状态完整保留
+        if let t9Snapshot {
+            guard case .update(let restored) = engine.restoreComposition(t9Snapshot) else {
+                return XCTFail("同布局应正常恢复九宫格快照")
+            }
+            XCTAssertFalse(restored.visibleCandidates.first?.text.hasPrefix("你") == true)
+        }
+        engine.reset()
     }
 }

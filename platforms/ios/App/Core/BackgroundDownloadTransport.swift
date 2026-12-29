@@ -9,20 +9,29 @@ final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSession
     static let sessionIdentifier = "com.zengji.aipinyin.model-download"
     /// 词库用另一条后台会话：两个下载管理器各接一个传输层的事件
     static let lexiconSessionIdentifier = "com.zengji.aipinyin.lexicon-download"
+    /// 本地语音模型用独立后台会话与暂存目录，互不干扰
+    static let voiceASRSessionIdentifier = "com.zengji.aipinyin.voice-asr-download"
 
     /// 下模型用的实例。暂存目录在 App 自己的容器里，键盘看不到。
     static let shared = make(identifier: sessionIdentifier, stagingDirectory: stagingDirectory)
     /// 下词库用的实例
     static let lexicon = make(identifier: lexiconSessionIdentifier, stagingDirectory: lexiconStagingDirectory)
+    /// 下本地语音模型用的实例
+    static let voiceASR = make(identifier: voiceASRSessionIdentifier, stagingDirectory: voiceASRStagingDirectory)
 
     static var stagingDirectory: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        AppGroup.localSupportDirectory
             .appendingPathComponent("ModelDownloads", isDirectory: true)
     }
 
     static var lexiconStagingDirectory: URL {
-        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        AppGroup.localSupportDirectory
             .appendingPathComponent("LexiconDownloads", isDirectory: true)
+    }
+
+    static var voiceASRStagingDirectory: URL {
+        AppGroup.localSupportDirectory
+            .appendingPathComponent("VoiceASRDownloads", isDirectory: true)
     }
 
     /// 按会话标识找实例（AppDelegate 收到系统唤起时用）
@@ -30,6 +39,7 @@ final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSession
         switch identifier {
         case sessionIdentifier: return shared
         case lexiconSessionIdentifier: return lexicon
+        case voiceASRSessionIdentifier: return voiceASR
         default: return nil
         }
     }

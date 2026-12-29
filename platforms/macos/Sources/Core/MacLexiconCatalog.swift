@@ -1,0 +1,110 @@
+import Foundation
+
+/// macOS 版完整词库目录，与 iOS 版共用同一份 GitHub Release（AIMELX03 格式，GPL-3.0 开源合规）。
+struct MacLexiconRelease: Identifiable, Equatable {
+    let version: String
+    let downloadURL: URL
+    let bytes: Int64
+    let sha256: String
+    let installedBytes: Int64
+    let installedSHA256: String
+    let sources: String
+
+    var id: String { "lexicon-\(version)" }
+    var fileName: String { "\(MacLexiconCatalog.filePrefix)\(version).bin" }
+}
+
+enum MacLexiconCatalog {
+    static let filePrefix = "merged_lexicon-"
+
+    static let current = MacLexiconRelease(
+        version: "2026.12.05",
+        downloadURL: URL(string: "https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/releases/download/lexicon-2026.12.05/merged_lexicon-2026.12.05.bin.xz")!,
+        bytes: 47_197_944,
+        sha256: "3386f54d3dc9c5d9e8c584ed43cf23ccc7a3674198115c690460ba6531a3e6d3",
+        installedBytes: 243_684_904,
+        installedSHA256: "b8e2c7d1b90558c501c931c29c0698bb0b53b5cea90d9d25c2d3a9ffa035d52a",
+        sources: "雾凇拼音 rime-ice 全量（188.3 万词，GPL-3.0）+ Fcitx5 libime 二元语法与范式补齐（100 万 Bigram，LGPL-2.1+）"
+    )
+
+    enum LexiconSource: Equatable {
+        case full(url: URL, version: String, isLatest: Bool)
+        case fallback(url: URL)
+
+        var url: URL {
+            switch self {
+            case .full(let url, _, _): return url
+            case .fallback(let url): return url
+            }
+        }
+
+        var summary: String {
+            switch self {
+            case .full(_, let version, true): return "完整词库 v\(version)（约 188 万词）"
+            case .full(_, let version, false): return "完整词库 v\(version)（有新版 \(current.version) 可更新）"
+            case .fallback: return "内置基础词库（6.5 万词，等待下载完整词库）"
+            }
+        }
+    }
+
+    static func installedFullLexicon(
+        in directory: URL = AppPaths.shared.lexiconDirectory,
+        current: MacLexiconRelease = current,
+        fileManager: FileManager = .default
+    ) -> (url: URL, version: String, isLatest: Bool)? {
+        let currentURL = directory.appendingPathComponent(current.fileName)
+        if fileSize(currentURL, fileManager) == current.installedBytes {
+            return (currentURL, current.version, true)
+        }
+        guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else {
+            return nil
+        }
+        let others: [(name: String, verStr: String, parts: [Int])] = names
+            .filter { $0 != current.fileName }
+            .compactMap { name in
+                guard let parts = versionParts(ofFile: name) else { return nil }
+                let verStr = String(name.dropFirst(filePrefix.count).dropLast(".bin".count))
+                return (name, verStr, parts)
+            }
+            .sorted { $0.parts.lexicographicallyPrecedes($1.parts) }
+        guard let latestOther = others.last else { return nil }
+        return (directory.appendingPathComponent(latestOther.name), latestOther.verStr, false)
+    }
+
+    static func resolveBestLexicon(
+        in directory: URL = AppPaths.shared.lexiconDirectory,
+        bundle: Bundle = .main,
+        fileManager: FileManager = .default
+    ) -> LexiconSource? {
+        if let full = installedFullLexicon(in: directory, fileManager: fileManager) {
+            return .full(url: full.url, version: full.version, isLatest: full.isLatest)
+        }
+        if let fallbackURL = bundle.url(forResource: "fallback_lexicon", withExtension: "bin") {
+            return .fallback(url: fallbackURL)
+        }
+        return nil
+    }
+
+    static func versionParts(ofFile name: String) -> [Int]? {
+        guard name.hasPrefix(filePrefix), name.hasSuffix(".bin") else { return nil }
+        let text = name.dropFirst(filePrefix.count).dropLast(".bin".count)
+        let parts = text.split(separator: ".", omittingEmptySubsequences: false).map { Int($0) }
+        guard !parts.isEmpty, parts.allSatisfy({ $0 != nil }) else { return nil }
+        return parts.compactMap { $0 }
+    }
+
+    static func removeOtherVersions(
+        in directory: URL = AppPaths.shared.lexiconDirectory,
+        keeping current: MacLexiconRelease = current,
+        fileManager: FileManager = .default
+    ) {
+        guard let names = try? fileManager.contentsOfDirectory(atPath: directory.path) else { return }
+        for name in names where name.hasPrefix(filePrefix) && name.hasSuffix(".bin") && name != current.fileName {
+            try? fileManager.removeItem(at: directory.appendingPathComponent(name))
+        }
+    }
+
+    private static func fileSize(_ url: URL, _ fileManager: FileManager) -> Int64? {
+        (try? fileManager.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.int64Value
+    }
+}

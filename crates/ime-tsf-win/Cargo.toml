@@ -23,7 +23,16 @@ path = "src/bin/ime_installer.rs"
 [dependencies]
 ime-lexicon = { path = "../ime-lexicon" }
 ime-core = { path = "../ime-core" }
-ime-ai = { path = "../ime-ai" }
+ime-ai = { path = "../ime-ai", features = ["managed-llm"] }
+# Nova 的 GPT 模型走 tree_lm 进程内前缀树后端（与 iOS 共用同一份 Rust scorer + C++ shim），
+# 只在运行时 dlopen nova_tree_shim.dll；Qwen 走原来的 llama-server HTTP，不需要进程内 llama。
+# llama-dlopen：tree_lm 不可用时退回进程内 llama.cpp 垫片（运行时 dlopen ime_llm_shim.dll，
+# 由 scripts/build_windows_nova_shim.ps1 构建，内部再加载安装包自带的 llama.dll / ggml.dll）。
+ime-llm = { path = "../ime-llm", features = ["llama-dlopen", "nova-tree"] }
 ime-session = { path = "../ime-session" }
 serde.workspace = true
 serde_json.workspace = true
+aes-gcm = "0.10"
+pbkdf2 = { version = "0.12", features = ["hmac", "sha2"] }
+getrandom = "0.2"
+sha2 = "0.10"

@@ -432,4 +432,29 @@ final class LexiconDownloadTests: XCTestCase {
         await waitUntil { loader.state == .loaded }
         XCTAssertTrue(new.isLocalModelLoaded)
     }
+
+    func testEnsureLexiconSkipsAutoDownloadOnCellularNetwork() throws {
+        let item = release(archive: Data(count: 100), sha256: nil, installedSHA256: nil)
+        let cellular = NetworkMonitor(forceExpensive: true)
+        let lexManager = LexiconDownloadManager(
+            catalog: [item], transport: transport, directory: lexiconDirectory,
+            stagingDirectory: stagingDirectory, network: cellular, freeSpace: { 10_000_000_000 })
+        let modelDownloads = ModelDownloadManager(
+            catalog: [], transport: FakeDownloadTransport(), directory: root.appendingPathComponent("Models"),
+            stagingDirectory: root.appendingPathComponent("ModelStaging"), network: cellular,
+            freeSpace: { 10_000_000_000 })
+        let appModel = AppModel(
+            settings: SettingsStore(initial: IMESettings(), persist: { _ in }),
+            downloads: modelDownloads, lexicon: lexManager,
+            apple: .live(), keyboard: KeyboardInstallMonitor(), network: cellular)
+
+        appModel.ensureLexicon()
+        transport.emit(.reconnected)
+        XCTAssertTrue(transport.starts.isEmpty, "蜂窝网络或个人热点下不应自动下载完整词库")
+        XCTAssertEqual(lexManager.state(of: item), .notDownloaded)
+
+        // 用户在首页手动点下载按钮视为明确授权，可直接开始
+        lexManager.start(item)
+        XCTAssertEqual(transport.starts.map(\.url), [item.downloadURL])
+    }
 }

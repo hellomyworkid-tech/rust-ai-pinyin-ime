@@ -2,7 +2,6 @@ import CoreGraphics
 import CoreText
 import Foundation
 import XCTest
-@testable import AIPinyin
 
 final class SymbolCatalogTests: XCTestCase {
     func testAllCategoriesArePopulatedAndDeduplicated() {

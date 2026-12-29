@@ -211,8 +211,33 @@ final class KeyboardLogicTests: XCTestCase {
         XCTAssertEqual(model.sentence, [
             IMESentencePart(text: "我想", pinned: false),
             IMESentencePart(text: "去", pinned: true),
-            IMESentencePart(text: "公园完", pinned: false),
+            IMESentencePart(text: "公园玩", pinned: false),
         ])
+    }
+
+    func testCompositionSyllableDisplayKeysVsPinyin() {
+        var view = IMEView()
+        view.syllableSpans = [
+            IMESpan(start: 0, end: 2, text: "沙", codeKey: "ua", pinyin: "sha"),
+            IMESpan(start: 2, end: 4, text: "你", codeKey: "ni", pinyin: "ni"),
+        ]
+        XCTAssertEqual(CompositionModel(view: view, display: .keys).syllables.map(\.code), ["ua", "ni"])
+        XCTAssertEqual(CompositionModel(view: view, display: .pinyin).syllables.map(\.code), ["sha", "ni"])
+        // 老 fixture 没有 pinyin 字段时回退到按键字母
+        view.syllableSpans[0].pinyin = nil
+        XCTAssertEqual(CompositionModel(view: view, display: .pinyin).syllables.map(\.code), ["ua", "ni"])
+    }
+
+    func testCompositionSyllableDisplayUsesRawKeysWhenAvailable() {
+        var view = IMEView()
+        // 双拼输入 ua ni；Rust 候选 span 的 codeKey 可能已经是展开后的全拼 sha。
+        view.rawInput = "uani"
+        view.syllableSpans = [
+            IMESpan(start: 0, end: 2, text: "沙", codeKey: "sha", pinyin: "sha"),
+            IMESpan(start: 2, end: 4, text: "你", codeKey: "ni", pinyin: "ni"),
+        ]
+        XCTAssertEqual(CompositionModel(view: view, display: .keys).syllables.map(\.code), ["ua", "ni"])
+        XCTAssertEqual(CompositionModel(view: view, display: .pinyin).syllables.map(\.code), ["sha", "ni"])
     }
 
     func testEditedByteRangeHighlightsMultipleSyllablesAndCharacters() {

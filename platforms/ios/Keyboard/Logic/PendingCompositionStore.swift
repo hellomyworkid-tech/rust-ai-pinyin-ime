@@ -16,6 +16,40 @@ final class PendingCompositionStore {
         let returnKeyTypeRaw: Int
         let contextTail: String
         let savedAt: Date
+        /// 快照所属输入布局（true = 九宫格 T9，false = 26 键全拼；旧版文件缺省为 nil，按快照内容推断）
+        let isT9: Bool?
+
+        var effectiveIsT9: Bool {
+            if let isT9 { return isT9 }
+            return PendingCompositionStore.inferIsT9(from: snapshot)
+        }
+    }
+
+    /// 从快照字符串推断其是否为九宫格（T9）快照（优先读 JSON 中的 `t9_mode`，否则按 `input_buffer` 或纯串判断）
+    static func inferIsT9(from snapshot: String) -> Bool {
+        if let data = snapshot.data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            if let flag = obj["t9_mode"] as? Bool {
+                return flag
+            }
+            if let buf = obj["input_buffer"] as? String {
+                return isT9Buffer(buf)
+            }
+        }
+        return isT9Buffer(snapshot)
+    }
+
+    private static func isT9Buffer(_ s: String) -> Bool {
+        guard !s.isEmpty else { return false }
+        var hasDigit = false
+        for b in s.utf8 {
+            if b >= UInt8(ascii: "2") && b <= UInt8(ascii: "9") {
+                hasDigit = true
+            } else if b != UInt8(ascii: "'") {
+                return false
+            }
+        }
+        return hasDigit
     }
 
     /// 超过有效期的未完成组合自动丢弃，避免很久以前留下的半截拼音突然冒出来
@@ -27,60 +61,134 @@ final class PendingCompositionStore {
     static let defaultMaxEntries = 8
     private static let contextTailLimit = 16
 
-    private let fileURL: URL?
+    private let fileURLProvider: () -> URL?
+    private lazy var resolvedFileURL: URL? = fileURLProvider()
+    private var fileURL: URL? { resolvedFileURL }
     private let ttl: TimeInterval
     private let maxEntries: Int
     private var entries: [String: Entry] = [:]
     private var loadedFromDisk = false
 
-    init(fileURL: URL? = nil, ttl: TimeInterval = PendingCompositionStore.defaultTTL,
+    init(fileURL: @autoclosure @escaping () -> URL? = nil, ttl: TimeInterval = PendingCompositionStore.defaultTTL,
          maxEntries: Int = PendingCompositionStore.defaultMaxEntries) {
-        self.fileURL = fileURL
+        self.fileURLProvider = fileURL
         self.ttl = ttl
         self.maxEntries = max(1, maxEntries)
     }
 
-    /// 保存某个输入框当前的未完成组合快照
+    /// 快速判断是否可能存在未完成快照：无文件时直接返回 false，冷启动无需触发宿主进程 `documentContextBeforeInput` XPC
+    var mayHaveEntries: Bool {
+        if loadedFromDisk && entries.isEmpty {
+            guard let fileURL else { return false }
+            return FileManager.default.fileExists(atPath: fileURL.path)
+        }
+        if !entries.isEmpty { return true }
+        guard let fileURL else { return false }
+        return FileManager.default.fileExists(atPath: fileURL.path)
+    }
+
+    private static func storageKey(for documentID: UUID, isT9: Bool) -> String {
+        "\(documentID.uuidString)#\(isT9 ? "t9" : "qw")"
+    }
+
+    private func matchingKey(for documentID: UUID, isT9: Bool?) -> String? {
+        let bareKey = documentID.uuidString
+        if let isT9 {
+            let scoped = Self.storageKey(for: documentID, isT9: isT9)
+            if entries[scoped] != nil {
+                return scoped
+            }
+            if let legacy = entries[bareKey], legacy.effectiveIsT9 == isT9 {
+                return bareKey
+            }
+            return nil
+        }
+        let candidates = [
+            Self.storageKey(for: documentID, isT9: true),
+            Self.storageKey(for: documentID, isT9: false),
+            bareKey,
+        ]
+        return candidates
+            .compactMap { k in entries[k].map { (k, $0.savedAt) } }
+            .max { $0.1 < $1.1 }?
+            .0
+    }
+
+    /// 当前 `documentID` 是否在暂存表里有未过期且布局匹配的精确记录（只读磁盘小文件，绝不触发宿主 `documentContextBeforeInput` XPC）
+    func hasExactEntry(for documentID: UUID, isT9: Bool? = nil, now: Date = Date()) -> Bool {
+        guard mayHaveEntries else { return false }
+        reloadFromDiskIfAvailable()
+        guard let key = matchingKey(for: documentID, isT9: isT9),
+              let entry = entries[key] else {
+            return false
+        }
+        return now.timeIntervalSince(entry.savedAt) <= ttl
+    }
+
+    /// 保存某个输入框当前的未完成组合快照（按 `(documentID, isT9)` 分槽，避免另一布局的新草稿覆盖原布局保留的未完成组合）
     func save(_ snapshot: String, for documentID: UUID, traits: FieldTraits = FieldTraits(),
-              contextBefore: String? = nil, now: Date = Date()) {
+              isT9: Bool? = nil, contextBefore: String? = nil, now: Date = Date()) {
         guard !snapshot.isEmpty else {
-            remove(for: documentID)
+            remove(for: documentID, matchingIsT9: isT9)
             return
         }
         reloadFromDiskIfAvailable()
         pruneExpired(now: now)
-        let key = documentID.uuidString
+        let bareID = documentID.uuidString
         let tail = String((contextBefore ?? "").suffix(Self.contextTailLimit))
-        entries[key] = Entry(
-            documentID: key,
+        let resolvedIsT9 = isT9 ?? Self.inferIsT9(from: snapshot)
+        let scopedKey = Self.storageKey(for: documentID, isT9: resolvedIsT9)
+        // 若旧版裸 key 存的是同布局条目，迁移到带布局后缀的槽位；若属于另一布局则原样保留
+        if let legacy = entries[bareID], legacy.effectiveIsT9 == resolvedIsT9 {
+            entries.removeValue(forKey: bareID)
+        }
+        entries[scopedKey] = Entry(
+            documentID: bareID,
             snapshot: snapshot,
             keyboardTypeRaw: traits.keyboardType.rawValue,
             returnKeyTypeRaw: traits.returnKeyType.rawValue,
             contextTail: tail,
-            savedAt: now
+            savedAt: now,
+            isT9: resolvedIsT9
         )
         trimToMaxEntries()
         persistToDisk()
     }
 
-    /// 取出并移除与当前输入框匹配的暂存快照；不存在或已过期时返回 nil
-    func take(for documentID: UUID, traits: FieldTraits = FieldTraits(),
-              contextBefore: String? = nil, excludingFallbackID: UUID? = nil,
+    /// 取出并移除与当前输入框及当前输入布局（全键盘/九宫格）匹配的暂存快照；不存在、已过期或布局不匹配时返回 nil。
+    /// 当同一输入框存在另一种布局的暂存快照时，保留原记录不移除，待用户切回原布局后仍可恢复。
+    /// `contextBefore` 按需惰性求值：精确命中同一 `documentIdentifier` 或全部过期时，不触发宿主 `documentContextBeforeInput` XPC
+    func take(for documentID: UUID, traits: FieldTraits = FieldTraits(), isT9: Bool? = nil,
+              contextBefore: @autoclosure () -> String? = nil, excludingFallbackID: UUID? = nil,
               now: Date = Date()) -> String? {
         reloadFromDiskIfAvailable()
         let pruned = pruneExpired(now: now)
-        let exactKey = documentID.uuidString
 
-        if let exact = entries.removeValue(forKey: exactKey) {
+        if let exactKey = matchingKey(for: documentID, isT9: isT9),
+           let exact = entries.removeValue(forKey: exactKey) {
             persistToDisk()
             return exact.snapshot
         }
 
-        let excludedKey = excludingFallbackID?.uuidString
-        let currentContext = contextBefore ?? ""
+        // 若同一输入框仅存在另一种布局的精确快照，保留它且不落入跨框回退匹配
+        if let isT9, matchingKey(for: documentID, isT9: !isT9) != nil {
+            if pruned { persistToDisk() }
+            return nil
+        }
+
+        guard !entries.isEmpty else {
+            if pruned {
+                persistToDisk()
+            }
+            return nil
+        }
+
+        let excludedDocID = excludingFallbackID?.uuidString
+        let currentContext = contextBefore() ?? ""
         let fallbackKey = entries
-            .filter { key, entry in
-                guard key != excludedKey else { return false }
+            .filter { _, entry in
+                guard entry.documentID != excludedDocID else { return false }
+                if let isT9, entry.effectiveIsT9 != isT9 { return false }
                 guard entry.keyboardTypeRaw == traits.keyboardType.rawValue,
                       entry.returnKeyTypeRaw == traits.returnKeyType.rawValue else {
                     return false
@@ -106,16 +214,40 @@ final class PendingCompositionStore {
     }
 
     /// 清掉某个输入框暂存的快照（组合已上屏或删空时调用；没有记录时不产生磁盘写入）。
+    /// 当传入 `matchingIsT9` 时仅清理匹配该布局的快照，避免切布局后离开空闲输入框时误删另一种布局保留的快照。
     /// 每次都重读文件：别的宿主进程里的键盘可能已经取走或改过记录，不能用内存里的旧副本写回去
-    func remove(for documentID: UUID) {
-        guard let fileURL, FileManager.default.fileExists(atPath: fileURL.path) else {
+    func remove(for documentID: UUID, matchingIsT9: Bool? = nil) {
+        let bareKey = documentID.uuidString
+        let hasDiskFile = fileURL.map { FileManager.default.fileExists(atPath: $0.path) } ?? false
+        if hasDiskFile {
+            reloadFromDiskIfAvailable()
+        } else {
             loadedFromDisk = true
-            entries.removeValue(forKey: documentID.uuidString)
-            return
         }
-        reloadFromDiskIfAvailable()
-        guard entries.removeValue(forKey: documentID.uuidString) != nil else { return }
-        persistToDisk()
+        var removed = false
+        if let matchingIsT9 {
+            let scoped = Self.storageKey(for: documentID, isT9: matchingIsT9)
+            if entries.removeValue(forKey: scoped) != nil {
+                removed = true
+            }
+            if let legacy = entries[bareKey], legacy.effectiveIsT9 == matchingIsT9 {
+                entries.removeValue(forKey: bareKey)
+                removed = true
+            }
+        } else {
+            for k in [
+                Self.storageKey(for: documentID, isT9: true),
+                Self.storageKey(for: documentID, isT9: false),
+                bareKey,
+            ] {
+                if entries.removeValue(forKey: k) != nil {
+                    removed = true
+                }
+            }
+        }
+        if removed && hasDiskFile {
+            persistToDisk()
+        }
     }
 
     /// 丢掉过期的快照（键盘启动时调用）：键盘很久不再打开时，残留的未完成输入也不会一直留在磁盘上

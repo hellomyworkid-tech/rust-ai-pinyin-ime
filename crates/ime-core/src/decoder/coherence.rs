@@ -136,7 +136,7 @@ pub(super) fn apply_topic_predicate_coherence(ctx: &DecodeContext<'_>, candidate
                             if d_score > best_direct {
                                 best_direct = d_score;
                             }
-                        } else if b.chars().count() >= 2 {
+                        } else if b.chars().count() >= 2 && !is_schedule_time(b) {
                             // 右侧宾语守卫：若谓词后紧跟未解释的 2+ 字名词性宾语（如 `孩子 + 要住校 + 手机号`），
                             // 且当前谓词在语料中呈不及物分布（后继词极少且与右侧名词零搭配），不给予话题-谓词奖励。
                             let pred_core = split_leading_modal_pred3(b).unwrap_or(b);
@@ -202,6 +202,9 @@ pub(super) fn apply_topic_predicate_coherence(ctx: &DecodeContext<'_>, candidate
                         for (topic, peeled_any) in &ctx_topics {
                             let has_bridge = *peeled_any || target_idx > 0;
                             if has_bridge {
+                                if is_schedule_time(b) {
+                                    continue;
+                                }
                                 // 跨谓前桥接（如 `私立好像都要 | zhuxiao`、`学生账号需要 | zhuxiao`）：
                                 // 严格以靠近谓词的真实中心语为准（`allow_head2_split = false`），杜绝把前词定语（如 `学生`）凌驾于中心语（`账号/学籍/会员`）之上。
                                 let sc = topic_predicate_coherence(

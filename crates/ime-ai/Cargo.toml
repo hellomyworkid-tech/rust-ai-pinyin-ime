@@ -4,9 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# 内置 GGUF 模型下载与 `llama-server` 进程托管（`managed_llm` 模块）。
+# 只有桌面端能起子进程、放得下几百 MB 权重；iOS 不开启，该模块不参与编译。
+managed-llm = []
+
 [dependencies]
 ime-lexicon = { path = "../ime-lexicon" }
 ime-core = { path = "../ime-core" }
+memmap2.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+# 命令行工具：裁掉星语 v1 gpt2.gguf 里 llama.cpp 主线不认识的 ent/seg 附加头。
+[[bin]]
+name = "nova-strip-gpt2"
+path = "src/bin/nova_strip_gpt2.rs"
+required-features = ["managed-llm"]

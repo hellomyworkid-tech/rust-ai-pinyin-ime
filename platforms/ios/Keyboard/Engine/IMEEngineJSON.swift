@@ -67,4 +67,34 @@ enum IMEEngineJSON {
     static func decodeChoiceRequest(_ data: Data) throws -> IMEChoiceRequest {
         try decoder.decode(IMEChoiceRequest.self, from: data)
     }
+
+    /// ime_engine_forget_candidate 的结果：{"deleted":true,"view":{…}}。
+    /// deleted 为 false 表示这个词没有个人记忆可删（系统词库自带的词删不掉）
+    struct ForgetResult: Decodable, Equatable {
+        let deleted: Bool
+        let view: IMEView
+    }
+
+    static func decodeForgetResult(_ data: Data) throws -> ForgetResult {
+        try decoder.decode(ForgetResult.self, from: data)
+    }
+
+    /// ime_engine_list_user_words 的结果：{"words":[{"code":"github","text":"GitHub","count":2},…]}
+    private struct UserWordList: Decodable {
+        let words: [IMEUserWord]
+    }
+
+    static func decodeUserWordList(_ data: Data) throws -> [IMEUserWord] {
+        try decoder.decode(UserWordList.self, from: data).words
+    }
+
+    /// ime_engine_add_user_word / remove_user_word 的结果：{"ok":true} / {"ok":true,"removed":true}
+    struct WordOpResult: Decodable, Equatable {
+        let ok: Bool
+        let removed: Bool?
+    }
+
+    static func decodeWordOp(_ data: Data) throws -> WordOpResult {
+        try decoder.decode(WordOpResult.self, from: data)
+    }
 }

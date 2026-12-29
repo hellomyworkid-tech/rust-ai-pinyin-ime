@@ -7,26 +7,43 @@ import UIKit
 final class AppModel: ObservableObject {
     let settings: SettingsStore
     let downloads: ModelDownloadManager
+    let voiceASRDownloads: VoiceASRDownloadManager
     let lexicon: LexiconDownloadManager
     let apple: AppleModelMonitor
+    let voice: VoiceModelMonitor
     let keyboard: KeyboardInstallMonitor
     let network: NetworkMonitor
     /// 不自动下载完整词库（调试构建的键盘包里自带完整词库时，见 live()）
     private let skipsLexiconAutoDownload: Bool
+    private var networkCancellable: AnyCancellable?
 
     init(settings: SettingsStore, downloads: ModelDownloadManager, lexicon: LexiconDownloadManager,
-         apple: AppleModelMonitor, keyboard: KeyboardInstallMonitor, network: NetworkMonitor,
+         voiceASRDownloads: VoiceASRDownloadManager? = nil,
+         apple: AppleModelMonitor, voice: VoiceModelMonitor? = nil,
+         keyboard: KeyboardInstallMonitor, network: NetworkMonitor,
          skipsLexiconAutoDownload: Bool = false) {
         self.settings = settings
         self.downloads = downloads
+        self.voiceASRDownloads = voiceASRDownloads ?? Self.fallbackVoiceASRDownloads(network: network)
         self.lexicon = lexicon
         self.apple = apple
+        self.voice = voice ?? VoiceModelMonitor()
         self.keyboard = keyboard
         self.network = network
         self.skipsLexiconAutoDownload = skipsLexiconAutoDownload
 
         // 新版本装好之后，旧版本的词库文件就不要了
         lexicon.onCompleted = { release in LexiconCatalog.removeOtherVersions(keeping: release) }
+
+        // 从蜂窝网络或个人热点切回 Wi‑Fi 时自动开始下载完整词库
+        networkCancellable = network.$isExpensive
+            .removeDuplicates()
+            .dropFirst()
+            .sink { [weak self] expensive in
+                if !expensive {
+                    self?.ensureLexicon()
+                }
+            }
 
         downloads.onCompleted = { [weak self] model in
             guard let self else { return }
@@ -44,8 +61,8 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// 完整词库没装好、也没在下，就开始下载。App 每次打开、回到前台时调用：
-    /// 第一次打开时自动下载；上次失败了（比如没网）就再试一次。压缩包约 12 MB，蜂窝网络下也不再问。
+    /// 完整词库没装好、也没在下，就在非按流量计费网络（Wi‑Fi）下自动开始下载。
+    /// App 每次打开、回到前台以及切回 Wi‑Fi 时调用；蜂窝网络或个人热点下不自动下载，需由用户在首页手动确认。
     /// 要等传输层查完上次留在后台的任务：还在下的这时才报出来，提前开始会重复下载
     func ensureLexicon() {
         guard !skipsLexiconAutoDownload else { return }
@@ -53,6 +70,7 @@ final class AppModel: ObservableObject {
     }
 
     private func startLexiconIfNeeded() {
+        guard !network.isExpensive else { return }
         guard let release = lexicon.catalog.first else { return }
         switch lexicon.state(of: release) {
         // .paused：词库没有暂停按钮，这只会是上次下载失败（留下了续传数据）之后 App 被关掉，
@@ -83,6 +101,9 @@ final class AppModel: ObservableObject {
         let downloads = arguments.contains("-simulateDownloads")
             ? simulatedDownloads(network: network, freeSpace: freeSpace)
             : realDownloads(network: network, freeSpace: freeSpace)
+        let voiceASRDownloads = arguments.contains("-simulateDownloads")
+            ? simulatedVoiceASRDownloads(network: network, freeSpace: freeSpace)
+            : realVoiceASRDownloads(network: network, freeSpace: freeSpace)
         // 调试：-lexiconURL <地址> 从别处（比如本机）下载同一个压缩包；
         // 键盘包里自带完整词库时不自动下载，除非加 -forceLexiconDownload，或者以前下载过（有旧版本就照样更新）
         var release = LexiconCatalog.current
@@ -96,12 +117,14 @@ final class AppModel: ObservableObject {
         let network = NetworkMonitor()
         let freeSpace: () -> Int64 = { StorageCheck.availableBytes() }
         let downloads = realDownloads(network: network, freeSpace: freeSpace)
+        let voiceASRDownloads = realVoiceASRDownloads(network: network, freeSpace: freeSpace)
         let release = LexiconCatalog.current
         let skipsLexicon = false
         #endif
         let model = AppModel(settings: SettingsStore(), downloads: downloads,
                              lexicon: lexiconDownloads(release, network: network, freeSpace: freeSpace),
-                             apple: AppleModelMonitor(), keyboard: KeyboardInstallMonitor(), network: network,
+                             voiceASRDownloads: voiceASRDownloads,
+                             apple: .live(), voice: .live(), keyboard: KeyboardInstallMonitor(), network: network,
                              skipsLexiconAutoDownload: skipsLexicon)
         // 自动下载词库由 AIPinyinApp 的 .task 和回到前台时触发（ensureLexicon 会等传输层查完后台任务）
         return model
@@ -124,6 +147,29 @@ final class AppModel: ObservableObject {
                              stagingDirectory: BackgroundDownloadTransport.stagingDirectory,
                              network: network, freeSpace: freeSpace,
                              beginBackgroundActivity: BackgroundActivity.begin)
+    }
+
+    /// 本地离线语音模型（SenseVoice-Small）：独立后台会话，下到 App Group 的 Models 目录，核对 SHA-256
+    private static func realVoiceASRDownloads(network: NetworkMonitor,
+                                              freeSpace: @escaping () -> Int64) -> VoiceASRDownloadManager {
+        VoiceASRDownloadManager(catalog: VoiceASRModelCatalog.all,
+                                transport: BackgroundDownloadTransport.voiceASR,
+                                directory: AppGroup.modelsDirectory,
+                                stagingDirectory: BackgroundDownloadTransport.voiceASRStagingDirectory,
+                                network: network, freeSpace: freeSpace,
+                                beginBackgroundActivity: BackgroundActivity.begin)
+    }
+
+    /// 供单元测试缺省构造时使用的空下载管理器，避免触碰后台 URLSession 与真实 App Group
+    private static func fallbackVoiceASRDownloads(network: NetworkMonitor) -> VoiceASRDownloadManager {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("VoiceASRFallback-\(UUID().uuidString)", isDirectory: true)
+        return VoiceASRDownloadManager(catalog: VoiceASRModelCatalog.all,
+                                       transport: NoopDownloadTransport(),
+                                       directory: root.appendingPathComponent("Models", isDirectory: true),
+                                       stagingDirectory: root.appendingPathComponent("Staging", isDirectory: true),
+                                       network: network,
+                                       verifiesChecksums: false)
     }
 
     /// 完整词库：另一条后台会话，下到 App Group 的 Lexicon 目录，核对压缩包和解压后的 SHA-256
@@ -153,7 +199,27 @@ final class AppModel: ObservableObject {
                                     network: network, freeSpace: freeSpace,
                                     verifiesChecksums: false)
     }
+    private static func simulatedVoiceASRDownloads(network: NetworkMonitor,
+                                                   freeSpace: @escaping () -> Int64) -> VoiceASRDownloadManager {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("SimulatedVoiceASRDownloads", isDirectory: true)
+        let staging = root.appendingPathComponent("Staging", isDirectory: true)
+        return VoiceASRDownloadManager(catalog: VoiceASRModelCatalog.all,
+                                       transport: SimulatedTransport(stagingDirectory: staging),
+                                       directory: root.appendingPathComponent("Models", isDirectory: true),
+                                       stagingDirectory: staging,
+                                       network: network, freeSpace: freeSpace,
+                                       verifiesChecksums: false)
+    }
     #endif
+}
+
+private final class NoopDownloadTransport: DownloadTransport {
+    var onEvent: ((DownloadEvent) -> Void)?
+    func reconnect() { onEvent?(.reconnected) }
+    func start(id: String, url: URL, resumeData: Data?) {}
+    func pause(id: String) {}
+    func cancel(id: String) {}
 }
 
 /// 一段后台运行时间（UIApplication.beginBackgroundTask）。下完的模型核对 SHA-256 时用：

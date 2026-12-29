@@ -1,108 +1,131 @@
-# Rust AI 拼音输入法
+# Rust AI 拼音输入法（AI 拼音）
 
 [English](#english) · 简体中文
 
-一个用 Rust 编写的 Windows 拼音输入法：大词库整句解码、中英文混输、拼音原位改错，可选接入纯本地离线大模型来帮助选词。
+一个基于共享 Rust 核心、面向 **iOS**、**macOS** 与 **Windows** 的跨端智能拼音输入法：约 190 万词级零拷贝整句解码、中英文免切换混输、音节级原位改错、端侧大模型上下文选词，以及 iOS 键盘内双引擎离线语音输入与口语整理。
 
-> [!NOTE]
-> 这是一个个人实验性项目，目前处于早期阶段（v0.1），欢迎试用、反馈与贡献。
+## ✨ 核心特性
 
-## ✨ 特性
-
-- **整句解码**：基于词图（Lattice）+ Beam Search 的整句解码，融合雾凇拼音词库（约 57 万词条）与二元语法；
-  单字按常用字频排序，长句按「整句 → 前缀词 → 单字」逐级切分备选。
+- **高速共享 Rust 核心与大词库**：基于词图（Lattice）+ Beam Search 整句解码，采用 `AIMELX03` 只读 `mmap` 紧凑二进制格式，融合雾凇拼音全量词表（约 190 万词条）与 Fcitx5 `libime` 百万级统计二元语法；单字按常用字频排序，长句按「整句 → 前缀词 → 单字」逐级切分。
 - **中英文免切换混输**：`wozaiyongrustxieapi` → `我在用 Rust 写 API`，并自动规范英文大小写（GitHub、NVIDIA、API…）。
-- **拼音原位编辑**：`←/→` 按音节跳动光标、点击音节定位，在句中直接改错；逐段选词时已选部分会锁定并以绿色标出。
-- **模糊音与纠错**：平翘舌、前后鼻音、n/l、f/h 以及常见按键顺序错误；精确拼写的结果始终优先。
-- **个人词频记忆**：记住你的选词习惯与常用搭配，数据只保存在本机 `%LOCALAPPDATA%\RustAiPinyinIME`。
-- **可选的纯本地大模型选词**（默认关闭，绝不联网上传打字内容）：
-  - 内置本地引擎：一键下载 llama.cpp + Qwen2.5 0.5B / 1.5B GGUF 模型，完全离线运行；
-  - 也支持接入本机运行的 Ollama、LM Studio、llama.cpp Server（仅允许本机回环地址 `127.0.0.1` / `localhost`）。
-- **两种接入方式**：
-  - **TSF 系统输入法**（推荐）：注册为 Windows 正式输入法，可通过 `Win + Space` 切换；
-  - **全局键盘钩子模式**：无需管理员权限，即装即用。
-- **简洁的界面**：Win11 风格的横排候选条与可拖动的悬浮状态栏，贴边后会自动收成小方块。
+- **音节级原位编辑与模糊音纠错**：支持平翘舌、前后鼻音、n/l、f/h 与常见拼写手误纠错（精确拼写始终优先）；桌面端支持 `←/→` 逐音节/逐字母定位改错，触屏端支持点选音节就地改写与空格键触控板移光标。
+- **端侧大模型上下文选词**：先即时返回规则首选，再异步以精确全词表对数似然（`llama.cpp` 进程内打分，支持 KV 缓存复用与实时取消）或 Apple 端侧 `FoundationModels` 做语境同音消歧，并与个人词频记忆自然融合。
+- **iOS 双引擎离线语音与口语整理**：键盘内免跳转直接说话，自由选择 **Apple 系统离线语音**（免下载、边说边出字）或 **本地 SenseVoice-Small 模型**（按需下载约 182 MB，普通话口语与中英混说更准）；结合个人词库做同音专名纠错，并通过「Apple 端侧模型 → 本地 Qwen2.5 LoRA → 离线口语规则」三层回退链自动清理口头禅、结巴重复与中途改口。
 
-## 📦 安装（普通用户）
+## 📱 各平台概览
 
-1. 在 [Releases](../../releases) 页面下载最新的 `RustAI-Pinyin-IME-vX.Y.Z-windows-x64.zip` 并解压；
-2. 运行 `RustAI拼音输入法_安装程序.exe`，点击「一键安装」；
-3. （可选）在状态栏「⚙ 设置 → 输入法模式」中注册为 TSF 系统输入法（需要管理员权限确认一次）。
+| 平台 | 形态与系统要求 | AI 选词与默认模式 | 特色能力 | 详细文档 |
+| --- | --- | --- | --- | --- |
+| **iOS** | App + 键盘扩展（iOS 26.0+，iPhone） | 默认 Apple 端侧模型；可选本地 GGUF（推荐 Qwen2.5-0.5B）或关闭 | 双引擎离线语音（Apple / SenseVoice）、全机型离线语音整理、快捷面板就地切换、iPhone Duo 展开态分离键盘 | [platforms/ios/README.md](platforms/ios/README.md) |
+| **macOS** | 原生 `InputMethodKit` 输入法（macOS 14+，Apple Silicon） | 默认仅规则；可选本地 GGUF、Apple 端侧模型或 Ollama / OpenAI 兼容接口 | 原生候选窗、单/双引号智能标点、Shift 轻点切中英、原生偏好设置与离线资产下载器 | [platforms/macos/](platforms/macos/) |
+| **Windows** | TSF 系统输入法 + 全局键盘钩子（Windows 10/11） | 默认关闭；可选本地 `llama.cpp` / Ollama / OpenAI 兼容接口 | Win11 风格横排候选条、可拖动悬浮状态栏、免管理员钩子模式 | 见下文 Windows 说明 |
 
-常用快捷键：
+## 🔒 各平台隐私边界
 
-| 按键 | 功能 |
+各平台的联网与隐私策略分开说明，避免混淆：
+
+- **iOS（键盘扩展 100% 离线）**：
+  - 键盘扩展进程**绝不联网**，无任何统计、广告或崩溃上报 SDK。无论是否开启「允许完全访问」，打字内容、个人词库与语音录音都只在设备本地处理，绝不上传。
+  - **无需开启「允许完全访问」即可正常使用**：中英文输入、完整离线词库（只读 `mmap`）、端侧 AI 选词（Apple 端侧模型与已下载的本地 GGUF）及个人词频记忆。
+  - **开启「允许完全访问」仅在本地解锁**：键盘内离线语音输入、按键音与触感反馈、从快捷面板跳转回主应用及双向同步开关。
+  - 仅主应用在你首次打开或主动点击「下载」时发起只读 HTTPS 下载（从 GitHub Release 下载完整词库、从 Hugging Face 下载开源模型），并在本机校验 SHA-256。
+- **macOS**：
+  - 默认仅规则模式以及本地 GGUF / Apple 端侧模式下全程离线运行；个人词频与配置保存在本机应用支持目录。
+  - 若你在偏好设置中**主动配置了远程 Ollama 或云端 OpenAI 兼容 API**，选词所需的上文、拼音与候选文本会发送至你填写的服务地址。
+- **Windows**：
+  - 个人词频、配置与 API Key 仅保存在本机 `%LOCALAPPDATA%\RustAiPinyinIME`；密码框中自动放行不拦截、不记忆。
+  - 大模型选词默认关闭；主动启用云端接口时，候选与上文会发送至你配置的服务商。
+
+## 🗂️ 仓库结构
+
+| 路径 | 说明 |
 | --- | --- |
-| `Shift`（单击） / `Ctrl + Space` | 切换中文 / 英文 |
-| `空格` / `1`–`5` | 上屏高亮候选 / 选择对应候选 |
-| `↑` `↓` | 移动候选高亮（在首项继续按 `↑` 可直接选中上方「整句」预览，按空格整句上屏） |
-| `←` `→` | 按音节移动拼音光标，原位改错 |
-| `-` `=` / `PageUp` `PageDown` | 翻页 |
-| `Enter` | 直接上屏原始字母 |
-| `Esc` | 取消当前输入 |
-| `，。？！；：` | 整句上屏并输入中文标点 |
+| `crates/ime-lexicon` | 多源词库融合、`AIMELX03` 零拷贝二进制格式（mmap 加载）、音节 / 简拼 / 英文 Trie、`lexicon-builder` 工具 |
+| `crates/ime-core` | 拼音切分、模糊音与手误纠错、词图构建、Beam Search 整句解码、个人词频与语音同音纠错 |
+| `crates/ime-session` | 跨端输入状态机（组合串、音节锁定、撤销、翻页、Emoji 候选、中英切换） |
+| `crates/ime-ai` | 规则重排、候选池筛选、进程内打分 / 宿主选词调度器、个人记忆先验融合与 OpenAI 兼容客户端 |
+| `crates/ime-llm` | 进程内 `llama.cpp` C++ 垫片与 Rust 后端（精确对数似然打分 + 可选 LoRA 文本生成，支持 KV 缓存复用与取消） |
+| `crates/ime-ffi` | 面向 iOS / macOS 的 C ABI 静态库与跨语言封装（`ImeFFI.xcframework`） |
+| `crates/ime-tsf-win` | Windows TSF COM 组件（`ime_tsf_win.dll`）、全局服务、候选窗、设置窗口与安装程序 |
+| `crates/ime-playground` | 命令行调试与体验工具 |
+| `platforms/ios` | iOS 宿主 App、键盘扩展、`AIPinyinAux` 按需动态库（含 `SenseVoice.cpp` 与 `llama` 垫片）、单测 / UI 测试 / 真机评测 |
+| `platforms/macos` | macOS 原生 `InputMethodKit` 工程、偏好设置窗、单测及安装/DMG 打包脚本 |
+| `tools/eval` | 选词准确率、延迟、内存及多版本 A/B 对照评测工具（配合 `data/eval/*.tsv`） |
+| `tools/voice_polish` | 中文离线语音整理 LoRA 数据构造、训练、GGUF 导出、护栏评测与发布门槛校验管线 |
 
-> [!TIP]
-> 若安装了 ESET 等安全软件并开启了「银行业务和浏览保护 → 保护所有浏览器」，安全沙箱会拦截未加盖商业 EV 代码签名的第三方 TSF 输入法 DLL 注入浏览器。日常浏览网页时建议关闭「保护所有浏览器」选项。
+## 🛠️ 构建与测试
 
-## 🛠️ 从源码构建（开发者）
+### 1. Rust 共享核心（macOS / Linux / Windows）
 
-环境要求：Windows 10/11、Rust stable（项目使用 `x86_64-pc-windows-gnu` 工具链开发）。
+```sh
+# macOS / Linux（排除 Windows 专用 TSF 模块）
+cargo test --workspace --exclude ime-tsf-win --features ime-llm/llama
 
-```powershell
-# 1. 下载开源词库并编译二进制词库 data\compiled\merged_lexicon.bin
-powershell -ExecutionPolicy Bypass -File scripts\sync_open_lexicons.ps1
-
-# 2. 编译与测试
-cargo build --release -p ime-tsf-win
+# Windows（含 TSF 模块）
 cargo test --workspace
-
-# 3.（可选）打包发布用的免安装压缩包
-powershell -ExecutionPolicy Bypass -File scripts\package_release.ps1 -Version 0.1.0
 ```
 
+### 2. iOS 端（macOS + Xcode + XcodeGen）
+
+详见 [platforms/ios/README.md](platforms/ios/README.md)：
+
+```sh
+cd platforms/ios
+./scripts/build-rust.sh        # 编译 ImeFFI.xcframework 与基础/完整词库
+xcodegen generate              # 生成 AIPinyin.xcodeproj
+```
+
+### 3. macOS 端（Apple Silicon + Xcode + XcodeGen）
+
+```sh
+cd platforms/macos
+./scripts/build-rust.sh        # 编译 macOS arm64 Rust 静态库与基础词库
+xcodegen generate              # 生成 AIPinyin.xcodeproj
+./scripts/install.sh           # 编译并安装到 ~/Library/Input Methods/
+```
+
+### 4. Windows 端（安装与源码构建）
+
+- **普通用户**：在 [Releases](../../releases) 下载 `RustAI-Pinyin-IME-vX.Y.Z-windows-x64.zip` 解压，运行 `RustAI拼音输入法_安装程序.exe` 一键安装；可选在状态栏「⚙ 设置 → 输入法模式」注册为 TSF 系统输入法。
+- **开发者**（Windows 10/11 + Rust `x86_64-pc-windows-msvc`，可选 `i686-pc-windows-msvc` 提供 32 位 TSF 组件）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\sync_open_lexicons.ps1
+cargo test --workspace
+powershell -ExecutionPolicy Bypass -File scripts\build_installer.ps1 -Version 0.2.51 -SkipLexiconDownload
+```
+
+`build_installer.ps1` 会一键完成 x64 + x86 编译、两个 Nova 垫片、组装目录、zip 与 Inno Setup `setup.exe`（输出在 `release/`）。
+
+Windows 常用快捷键：`Shift`（单击）/`Ctrl+Space` 切中英，`空格`/`1`–`5` 选词，`↑`/`↓` 移动高亮，`←`/`→` 按音节移动光标，`-`/`=` 翻页，`Enter` 上屏原字母，`Esc` 取消，`，。？！；：` 整句上屏并附中文标点。
+
 > [!TIP]
-> 如果仓库路径包含中文，MinGW 链接器可能因为路径编码出错。可以参考 `.cargo/config.toml.example`，把构建目录设置到纯英文路径。
+> Windows 端若使用 ESET 等安全软件并开启了「保护所有浏览器」，可能会拦截未加盖商业 EV 签名的 TSF DLL 注入浏览器；若仓库路径含中文导致 MinGW 链接报错，可参考 `.cargo/config.toml.example` 设置英文构建目录。
 
-### 项目结构
+## 📚 开源致谢与第三方数据
 
-| Crate | 说明 |
-| --- | --- |
-| `crates/ime-lexicon` | 多源词库融合、紧凑二进制格式（mmap 加载）、音节 / 简拼 / 英文 Trie；`lexicon-builder` 编译工具 |
-| `crates/ime-core` | 拼音切分、模糊音纠错、词图构建与整句解码、个人词频记忆 |
-| `crates/ime-ai` | 纯本地大模型重排（本机回环 HTTP 客户端、本地 llama.cpp 托管与进程内推理、拼音约束解码） |
-| `crates/ime-tsf-win` | Windows TSF COM 组件（`ime_tsf_win.dll`）、全局服务 / 候选窗 / 状态栏 / 设置窗口、安装程序、桌面体验台 |
-| `crates/ime-playground` | 命令行试验工具 |
-
-## 🔒 隐私
-
-- 所有输入与选词均**纯本地运行**，不会向任何云端/远程服务器发送打字内容或上下文；
-- 个人词频与配置只保存在本机 `%LOCALAPPDATA%\RustAiPinyinIME`，本地 AI 仅允许连接本机回环地址（`127.0.0.1` / `localhost` / `[::1]`）；
-- 在 Win32 密码输入框中，输入法会自动放行，不拦截、也不记忆。
-
-## 📚 致谢与第三方数据
-
-- [雾凇拼音 rime-ice](https://github.com/iDvel/rime-ice)（GPL-3.0）：中文词库与英文词库，由 `scripts/sync_open_lexicons.ps1` 下载；
-  `data/seed` 中的小型种子词表也参考了它的格式与词频；
-- [万象拼音 rime-wanxiang](https://github.com/amzxyz/rime_wanxiang)：二元语法种子数据的思路参考；
-- [Qwen2.5](https://github.com/QwenLM/Qwen2.5) 与 [llama.cpp](https://github.com/ggml-org/llama.cpp)：可选的本地大模型推理（运行时按需下载，不包含在本仓库中）。
+- [雾凇拼音 rime-ice](https://github.com/iDvel/rime-ice)（GPL-3.0）：完整词库的中文与英文词表来源；
+- [Fcitx5 libime](https://github.com/fcitx/libime)（LGPL-2.1+）：完整词库的百万级统计二元语法来源；
+- [Android PinyinIME](https://android.googlesource.com/platform/packages/inputmethods/PinyinIME)（Apache-2.0）：iOS/macOS 随包内置的基础离线词库（约 6.5 万词）；
+- [Unicode CLDR](https://cldr.unicode.org)（Unicode-3.0）：Emoji 候选及中文关键词注释；
+- [llama.cpp](https://github.com/ggml-org/llama.cpp)（MIT）与 [通义千问 Qwen](https://huggingface.co/Qwen)（Apache-2.0）：端侧本地模型推理与轻量级语音整理 LoRA 底座；
+- [SenseVoice.cpp](https://github.com/lovemefan/SenseVoice.cpp)（MIT）与 [FunAudioLLM SenseVoiceSmall](https://huggingface.co/FunAudioLLM/SenseVoiceSmall)（FunASR Model License v1.1）：iOS 可选本地离线语音识别引擎与模型；
+- [万象拼音 rime-wanxiang](https://github.com/amzxyz/rime-wanxiang)：二元语法种子设计参考。
 
 ## 📄 许可证
 
-本项目以 [GNU General Public License v3.0 or later](LICENSE) 发布。
+本项目以 [GNU General Public License v3.0 or later](LICENSE) 发布。各随包第三方词库、模型与推理引擎的独立许可证均保留在对应平台的 `Licenses` 目录及应用「关于」页面中。
 
 ---
 
 ## English
 
-**Rust AI Pinyin IME** is a Windows Chinese Pinyin input method written in Rust. It provides:
+**Rust AI Pinyin IME (AI 拼音)** is a cross-platform Chinese Pinyin input method powered by a shared Rust core for **iOS**, **macOS**, and **Windows**:
 
-- whole-sentence decoding (lattice + beam search) over a ~570k-entry lexicon derived from [rime-ice](https://github.com/iDvel/rime-ice);
-- seamless mixed Chinese/English input without switching modes;
-- in-place pinyin editing with syllable-level cursor movement, plus fuzzy-pinyin and typo correction;
-- on-device personal frequency memory;
-- optional local-only LLM-assisted candidate re-ranking (bundled local llama.cpp + Qwen2.5, or loopback Ollama / llama.cpp / LM Studio — strictly offline, zero cloud upload);
-- a native TSF text service and a no-admin global-hook mode.
+- **Shared Rust Lattice + Beam Search Core**: zero-copy `AIMELX03` memory-mapped lexicon (~1.9M entries from [rime-ice](https://github.com/iDvel/rime-ice) + ~1M statistical bigrams from [Fcitx5 libime](https://github.com/fcitx/libime)), seamless Chinese/English mixed input, fuzzy-pinyin & typo correction, syllable-level in-place editing, and on-device personal frequency memory.
+- **On-Device AI Context Disambiguation**: instant rule-based candidates refined asynchronously via in-process `llama.cpp` exact log-likelihood scoring (Qwen2.5 / Qwen3 GGUF with KV-cache reuse and cooperative cancellation) or Apple's on-device `FoundationModels`.
+- **iOS Keyboard & Dual-Engine Offline Voice** ([platforms/ios/README.md](platforms/ios/README.md)): 100% offline keyboard extension (zero network requests even with Full Access enabled), selectable on-device voice recognition (**Apple offline Speech** or optional local **SenseVoice-Small** GGUF), local voice transcript polishing (Apple / Qwen2.5 LoRA / rule fallback), and adaptive split layout for foldable displays. Core typing, the full lexicon, and on-device AI reranking work without Full Access; Full Access is only used locally for in-keyboard offline voice input, key click sounds/haptics, quick-settings deep links, and bidirectional toggle sync.
+- **macOS Native Input Method** ([platforms/macos/](platforms/macos/)): native `InputMethodKit` client for macOS 14+ (Apple Silicon), rule-only by default with optional local GGUF, Apple on-device model, or user-configured Ollama / OpenAI-compatible endpoints.
+- **Windows Client** (`crates/ime-tsf-win`): native TSF text service and no-admin global-hook mode with optional local or OpenAI-compatible LLM reranking.
 
-Download a prebuilt package from [Releases](../../releases), or build from source with the steps above.
 Licensed under GPL-3.0-or-later.

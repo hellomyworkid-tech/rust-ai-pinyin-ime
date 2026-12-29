@@ -8,9 +8,10 @@
 //! - 取消与 llama.cpp 的中止回调一致：一批是否中止只看 [`CancelFlag::should_abort`]
 //!   （不可中止区段里为 `false`，这一批照常算完），被中止的批不进缓存
 
-use crate::backend::{BackendLimits, BatchItem, CancelFlag, DecodeOutcome, LmBackend};
+use crate::backend::{BackendLimits, BatchItem, CancelFlag, DecodeOutcome, GenerateOptions, LmBackend};
 use crate::LlmError;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -54,6 +55,10 @@ pub struct FakeCounters {
     pub decodes_without_outputs: usize,
     pub kv_clears: usize,
     pub tokenize_calls: usize,
+    /// `release_context` 的调用次数（释放时 KV 缓存一并清空）
+    pub context_releases: usize,
+    /// `generate` 的调用次数
+    pub generate_calls: usize,
 }
 
 #[derive(Debug)]
@@ -74,6 +79,10 @@ pub struct FakeBackend {
     abort_token_limit: Option<usize>,
     /// 为 `true` 时部分移除（`p0 > 0`）失败，模拟不支持部分移除的缓存类型
     pub refuse_partial_rm: bool,
+    /// `generate` 测试桩返回的预设文本（`None` 时返回 `LlmError::Unsupported`）
+    pub generate_reply: Option<String>,
+    /// 记录最近一次 `generate` 收到的 LoRA 路径
+    pub last_generate_lora: Option<PathBuf>,
     pub counters: FakeCounters,
 }
 
@@ -90,6 +99,8 @@ impl FakeBackend {
             cancel_on_decode: None,
             abort_token_limit: None,
             refuse_partial_rm: false,
+            generate_reply: None,
+            last_generate_lora: None,
             counters: FakeCounters::default(),
         }
     }
@@ -309,6 +320,46 @@ impl LmBackend for FakeBackend {
 
     fn install_cancel(&mut self, flag: Arc<CancelFlag>) {
         self.cancel = Some(flag);
+    }
+
+    /// 模拟真实后端：释放上下文后 KV 缓存为空（不计入 `kv_clears`）
+    fn release_context(&mut self) {
+        self.counters.context_releases += 1;
+        for s in &mut self.seqs {
+            s.clear();
+        }
+    }
+
+    fn generate(&mut self, prompt: &str, options: &GenerateOptions) -> Result<String, LlmError> {
+        self.counters.generate_calls += 1;
+        self.last_generate_lora = options.lora_path.clone();
+        // 与真实垫片保持一致：生成会释放原打分上下文
+        self.release_context();
+        if self.cancel.as_ref().is_some_and(|c| c.is_cancelled()) {
+            return Err(LlmError::Cancelled);
+        }
+        if prompt.is_empty() {
+            return Err(LlmError::Backend("prompt 为空".to_string()));
+        }
+        if let Some(ref lora) = options.lora_path {
+            if !lora.is_file() {
+                return Err(LlmError::Backend(format!("LoRA 文件不存在: {}", lora.display())));
+            }
+        }
+        match &self.generate_reply {
+            Some(reply) => {
+                let mut out = reply.clone();
+                if let Some(ref stop) = options.stop {
+                    if !stop.is_empty() {
+                        if let Some(idx) = out.find(stop) {
+                            out.truncate(idx);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            None => Err(LlmError::Unsupported),
+        }
     }
 }
 

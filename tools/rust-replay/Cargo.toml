@@ -1,0 +1,16 @@
+[package]
+name = "rust-replay"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ime-ai = { path = "../../crates/ime-ai" }
+ime-core = { path = "../../crates/ime-core" }
+ime-lexicon = { path = "../../crates/ime-lexicon" }
+ime-session = { path = "../../crates/ime-session" }
+ime-llm = { path = "../../crates/ime-llm", features = ["llama-dlopen", "nova-tree"] }
+
+[workspace]
+
+[profile.release]
+opt-level = 3

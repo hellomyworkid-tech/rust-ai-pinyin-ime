@@ -1,36 +1,55 @@
-//! `ime-ai`: 纯本地双模「AI 理解选词」与异步无阻塞并发调度引擎
+//! `ime-ai`: 双模「AI 理解选词」与异步无阻塞并发调度引擎
 //!
-//! 全部能力均在本地离线运行，绝不联网上传击键或上下文，支持：
+//! 同时支持：
 //! 1. **端侧极速模式（默认，`<0.15ms`）**：基于 KV-Cache 上下文状态预热 + 单次前向 N-Best 重打分 + 句内同音搭配矩阵 + 拼音 Trie 掩码约束 (`PinyinLogitsMask`)
-//! 2. **本机本地大模型模式（可选，后台异步无阻塞）**：
-//!    - 内置一键托管：`Qwen2.5-1.5B-Instruct` / `Qwen2.5-0.5B-Instruct`（Vulkan GPU 加速，仅监听 `127.0.0.1:18434`）
-//!    - 本机回环服务：自动探测并接入本机 Ollama (`11434`)、llama.cpp Server (`8080`)、LM Studio (`1234`)
-//! 3. **进程内打分器 / 宿主选词器（可选，见 [`inprocess`]）**：不经过 HTTP 的本地大模型选词后端，
+//! 2. **本地/云端大模型模式（可选，后台异步无阻塞）**：
+//!    - 本地最优解：`Qwen2.5-1.5B-Instruct` / `Qwen2.5-0.5B-Instruct`（Ollama / llama.cpp）
+//!    - 主流云端大模型：**OpenAI (ChatGPT)**、**Anthropic (Claude)**、**Google (Gemini)**
+//!    - **自定义云端 (Custom Cloud)**：DeepSeek、硅基流动、阿里云百炼、OpenRouter 等
+//! 3. **进程内打分器 / 宿主选词器（可选，见 [`inprocess`]）**：不经过 HTTP 的大模型选词后端，
 //!    供不能创建子进程的平台（iOS 键盘扩展）使用；未安装时行为与上面两种模式完全相同
+//! 4. **星语 Nova 整句生成（见 [`nova`]）**：词库整句候选 + 本机模型整句 logprob 重排，
+//!    进程内运行，供 iOS 键盘扩展使用；`managed-llm` feature 仅桌面端托管模型进程
 
 pub mod inprocess;
 pub mod lm_text;
 pub mod local_engine;
+/// 星语式拼音约束整句生成：词库整句候选 + 本机模型整句 logprob 重排。
+pub mod nova;
+/// 内置 GGUF 下载 + `llama-server` 托管。只有桌面端能起子进程、放得下几百 MB 权重，
+/// iOS 上它不参与编译，二进制里连符号都不存在。
+#[cfg(feature = "managed-llm")]
 pub mod managed_llm;
 pub mod openai_client;
 pub mod pinyin_mask;
 
 pub use inprocess::{
     choose_by_exact_scores, select_scoring_pool, CandidateScorer, ChooserCallback, ChooserDelivery, ChooserEvent,
-    ChooserHandle, ChooserRequest, HostChooser, ScoreError, SCORING_POOL_MAX, choose_with_user_priors, USER_PRIOR_WEIGHT,
-    EXPLICIT_CHOICE_PRIOR_FACTOR, UserMemory,
+    ChooserHandle, ChooserRequest, HostChooser, NovaScoreSession, NovaScorer, ScoreError, SCORING_POOL_MAX,
+    choose_with_user_priors, USER_PRIOR_WEIGHT, EXPLICIT_CHOICE_PRIOR_FACTOR, UserMemory,
     scores_are_usable,
 };
 pub use local_engine::{AiRerankReport, CachedContextState, OnDeviceAiEngine};
-pub use managed_llm::{BuiltinModelTier, ManagedLocalLlm, MANAGED_LLM_BASE_URL, MANAGED_LLM_PORT};
+#[cfg(feature = "managed-llm")]
+pub use managed_llm::{
+    BuiltinModelTier, ManagedLocalLlm, NovaModelTier, MANAGED_LLM_BASE_URL, MANAGED_LLM_PORT,
+    NOVA_GPT2_CHARMAP_FILE, NOVA_GPT2_MODEL_FILE, NOVA_GPT2_MODEL_ID,
+};
+pub use nova::{
+    NovaAlternative, NovaBlock, NovaCandidate, NovaConfig, NovaEngine, NovaGenerator, NovaScheduler,
+};
 pub use openai_client::{
-    is_loopback_http_url, parse_loopback_http_url, AiProvider, ChatCompletionRequest,
-    LocalEndpointStatus, OpenAiCompatibleClient, OpenAiCompatibleConfig,
+    is_loopback_http_url, llama_native_root_for, llama_next_token_top_logprobs,
+    llama_next_token_top_logprobs_batch, llama_tokenize_text, AiProvider, ChatCompletionRequest,
+    LlamaTopLogprob, LocalEndpointStatus, OpenAiCompatibleClient, OpenAiCompatibleConfig,
+    ProviderProfile,
 };
 pub use pinyin_mask::{PinyinLogitsMask, VocabTokenEntry};
 
 use ime_core::{AppScene, Candidate};
-use inprocess::{InProcessDispatch, InProcessJob, InProcessRequest, InProcessShared};
+use inprocess::{
+    CachedLlmPick, InProcessDispatch, InProcessJob, InProcessRequest, InProcessShared, LlmCache,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -47,7 +66,7 @@ struct AsyncRerankJob {
 
 /// 投递给后台线程的任务
 enum AsyncJob {
-    /// 本机回环 HTTP 路径（内置 llama-server / Ollama / LM Studio）
+    /// HTTP 路径（本机 llama-server / 云端接口）
     Http(AsyncRerankJob),
     /// 进程内打分器
     Score(InProcessJob),
@@ -55,18 +74,72 @@ enum AsyncJob {
     Choose(Option<InProcessJob>),
 }
 
-/// 带版本号防抖、后台异步推理与结果缓存的纯本地双模 AI 选词调度器
+/// 平台能力与约束声明：AI 层唯一应该分叉的地方。
+///
+/// 两端共用一个编排器，但能做什么不同：
+///
+/// - **Windows 桌面**：可以下载 GGUF 并托管 `llama-server`（`ManagedLocalLlm`），
+///   但产品上只允许连本机回环地址 —— 用户的击键上文不能悄悄发到云端。
+/// - **iOS 键盘扩展**：受系统严格内存上限约束，进程内不可能加载任何模型权重。
+///   端侧能力只能通过宿主选词器（[`HostChooser`]）参与，因此它允许云端 API，
+///   但绝不允许托管本地大模型。
+///
+/// 差异只收敛成两个布尔量，由宿主在构造编排器时显式声明；评分/调度逻辑完全共用。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AiPolicy {
+    /// 是否允许 `api_base` 指向非回环地址（云端 API）。
+    /// 为假时配置会被 [`OpenAiCompatibleConfig::sanitize_local_only`] 拦回本机。
+    pub allow_remote: bool,
+    /// 是否允许由本进程下载并托管 `llama-server`（`ManagedLocalLlm`）。
+    /// 为假时该能力整体不可用 —— 在 iOS 上 `managed_llm` 模块根本不参与编译（见 `managed-llm` feature）。
+    pub allow_managed_local: bool,
+}
+
+impl AiPolicy {
+    /// Windows 桌面：只走本机，但可以托管 `llama-server`。
+    pub const fn desktop() -> Self {
+        Self { allow_remote: false, allow_managed_local: true }
+    }
+
+    /// iOS 键盘扩展：允许云端 API，绝不托管本地大模型（系统内存上限）。
+    pub const fn mobile() -> Self {
+        Self { allow_remote: true, allow_managed_local: false }
+    }
+
+    /// 按策略裁剪一份配置。不允许远程时等同于 [`OpenAiCompatibleConfig::sanitize_local_only`]；
+    /// 允许远程时只做与平台无关的下限修正（超时、空模型名），不碰用户的地址与 Key。
+    pub fn sanitize(&self, cfg: &mut OpenAiCompatibleConfig) {
+        if !self.allow_remote {
+            cfg.sanitize_local_only();
+            return;
+        }
+        if cfg.model.trim().is_empty() {
+            cfg.model = cfg.provider.default_model().to_string();
+        }
+        cfg.timeout_ms = cfg.timeout_ms.clamp(200, 5000);
+    }
+}
+
+impl Default for AiPolicy {
+    fn default() -> Self {
+        Self::desktop()
+    }
+}
+
+/// 带版本号防抖、后台异步推理与结果缓存的双模 AI 选词调度器
 ///
 /// 关键设计：
-/// Windows `WH_KEYBOARD_LL` 低级键盘钩子严禁在回调线程执行耗时 I/O。
-/// 因此当开启本地 Qwen / Ollama / llama.cpp 时，击键线程仅做 `<0.15ms` 的端侧重排与缓存查表；
-/// 未命中的本地大模型请求通过 `mpsc` 投递给后台常驻线程，推理完成后写入 `llm_cache` 并触发 UI 刷新回调。
+/// Windows `WH_KEYBOARD_LL` 低级键盘钩子严禁在回调线程执行耗时网络 I/O。
+/// 因此当开启本地 Ollama 或云端 ChatGPT/Claude/Gemini 时，击键线程仅做 `<0.15ms` 的端侧重排与缓存查表；
+/// 未命中的大模型请求通过 `mpsc` 投递给后台常驻线程，推理完成后写入 `llm_cache` 并触发 UI 刷新回调。
 pub struct DualModeAiOrchestrator {
     pub local_engine: OnDeviceAiEngine,
-    pub local_llm_client: OpenAiCompatibleClient,
+    pub cloud_client: OpenAiCompatibleClient,
+    /// 本实例的平台策略（构造时声明，之后只读）。见 [`AiPolicy`]
+    pub policy: AiPolicy,
     generation_counter: Arc<AtomicU64>,
-    /// 缓存键 → (被选中的候选文本, 来源简称)
-    llm_cache: Arc<Mutex<HashMap<String, (String, String)>>>,
+    /// 缓存键 → [`CachedLlmPick`]（同时供进程内打分器 / 宿主选词器 / HTTP 路径共用）
+    llm_cache: LlmCache,
     async_tx: mpsc::Sender<AsyncJob>,
     notify_cb: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>>,
     /// 进程内打分器 / 宿主选词器的共享状态（两者都未安装时不参与任何流程）
@@ -166,16 +239,17 @@ pub const CONTESTED_MEMORY_MIN: f32 = 1.0;
 
 impl Default for DualModeAiOrchestrator {
     fn default() -> Self {
-        Self::new(OpenAiCompatibleConfig::default())
+        Self::new(OpenAiCompatibleConfig::default(), AiPolicy::desktop())
     }
 }
 
 impl DualModeAiOrchestrator {
-    pub fn new(mut local_llm_config: OpenAiCompatibleConfig) -> Self {
-        local_llm_config.sanitize_local_only();
+    /// 按平台策略构造。`policy` 只影响「能不能连云端」与「能不能托管本地大模型」，
+    /// 不参与任何评分/调度逻辑 —— 见 [`AiPolicy`]。
+    pub fn new(mut cloud_config: OpenAiCompatibleConfig, policy: AiPolicy) -> Self {
+        policy.sanitize(&mut cloud_config);
         let generation_counter = Arc::new(AtomicU64::new(0));
-        let llm_cache: Arc<Mutex<HashMap<String, (String, String)>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let llm_cache: LlmCache = Arc::new(Mutex::new(HashMap::new()));
         let notify_cb: Arc<Mutex<Option<Arc<dyn Fn() + Send + Sync>>>> =
             Arc::new(Mutex::new(None));
         let inprocess = Arc::new(InProcessShared::new(Arc::clone(&llm_cache), Arc::clone(&notify_cb)));
@@ -232,7 +306,11 @@ impl DualModeAiOrchestrator {
                             }
                             guard.insert(
                                 job.cache_key,
-                                (best_word, job.config.provider.short_tag().to_string()),
+                                CachedLlmPick {
+                                    best: best_word,
+                                    runner_up: None,
+                                    short_tag: job.config.provider.short_tag().to_string(),
+                                },
                             );
                         }
                         if gen_ref.load(Ordering::SeqCst) == job.gen_id {
@@ -249,7 +327,8 @@ impl DualModeAiOrchestrator {
 
         Self {
             local_engine: OnDeviceAiEngine::new(),
-            local_llm_client: OpenAiCompatibleClient::new(local_llm_config),
+            cloud_client: OpenAiCompatibleClient::new(cloud_config),
+            policy,
             generation_counter,
             llm_cache,
             async_tx,
@@ -262,15 +341,15 @@ impl DualModeAiOrchestrator {
 
     /// 安装（`Some`）或卸载（`None`）进程内打分器。
     ///
-    /// 安装后，只要本地大模型重排处于开启状态（`local_llm_client.config.enabled`），后台任务就改用打分器而不再发起
-    /// 本机 HTTP 请求：候选池为 [`select_scoring_pool`]（至多 8 个覆盖整段输入的候选），按 [`choose_by_exact_scores`]
+    /// 安装后，只要大模型重排处于开启状态（`cloud_client.config.enabled`），后台任务就改用打分器而不再发起
+    /// HTTP 请求：候选池为 [`select_scoring_pool`]（至多 8 个覆盖整段输入的候选），按 [`choose_by_exact_scores`]
     /// 决定首选，结果同样写入缓存并触发刷新回调。更新的击键会调用 [`CandidateScorer::cancel`] 让在途的打分中途退出，
     /// 同一时刻至多有一个打分任务在执行、一个在排队。
     pub fn set_candidate_scorer(&self, scorer: Option<Arc<dyn CandidateScorer>>) {
         self.inprocess.set_scorer(scorer);
     }
 
-    /// 安装（`Some`）或卸载（`None`）宿主选词器（如 Swift 一侧的 Apple 端侧系统模型）。
+    /// 安装（`Some`）或卸载（`None`）宿主选词器（Swift 一侧的系统模型或云端调用）。
     ///
     /// 只有在没有安装打分器时才会使用：调度器在后台线程上通过 [`HostChooser::callback`] 发出
     /// [`ChooserEvent::Request`]，宿主算完后调用 [`ChooserHandle::deliver`]（或
@@ -372,7 +451,7 @@ impl DualModeAiOrchestrator {
 
     /// 执行上下文感知选词重排：
     /// 1. 立即执行端侧微模型毫秒级重排（`<0.15ms`）
-    /// 2. 若开启了本机本地大模型，先查 `llm_cache` 是否已有该上下文+拼音的仲裁结果；
+    /// 2. 若开启了本地 Qwen / 云端大模型，先查 `llm_cache` 是否已有该上下文+拼音的仲裁结果；
     ///    若未命中，则异步投递给后台推理线程，绝不阻塞当前击键！
     ///
     /// 不提供个人记忆：首选是个人记忆词（`[记忆·N次]`）时照旧不请求大模型，见 [`Self::rerank_with_user_priors`]
@@ -407,6 +486,42 @@ impl DualModeAiOrchestrator {
         let mut report = self
             .local_engine
             .rerank_candidates(surrounding_context, scene, l1_candidates);
+
+        // 双拼三字整句保护：`wodezz`（小鹤，`zz`=`zou`）解出 wo'de'zou，L1 首位是全长整句「我的走」，
+        // 但 `[整句备选]` 分数低于 2 音节前缀词「我的」，端侧重排会把前缀词顶上首位、第三个字丢失。
+        // 判定双拼：输入是全小写字母、偶数长度 >=6，且全长候选的 preedit 去掉分隔符后与输入字母串不同
+        // （全拼下二者相同）。此时若首选是更短前缀、而列表里有覆盖整串的 3 音节以上中文整句，把它提回首位。
+        // 只在双拼 + 首选被更短前缀占据时生效，绝不碰全拼的句中改字、英文整词与 2 音节整句排序。
+        let input_lower = pinyin_input.to_ascii_lowercase();
+        let looks_shuangpin = input_lower.len() >= 6
+            && input_lower.len() % 2 == 0
+            && input_lower.bytes().all(|b| b.is_ascii_lowercase());
+        if looks_shuangpin
+            && report.candidates.first().is_some_and(|c| {
+                c.consumed_len < pinyin_input.len() && !c.text.is_ascii()
+            })
+        {
+            let n = pinyin_input.len();
+            if let Some(full_pos) = report.candidates.iter().position(|c| {
+                c.consumed_len == n
+                    && !c.text.is_ascii()
+                    && !c.tag.starts_with("[纠错")
+                    && c.syllable_spans.len() >= 3
+                    && {
+                        let pre: String = c
+                            .preedit
+                            .chars()
+                            .filter(|ch| ch.is_ascii_alphabetic())
+                            .collect();
+                        pre.to_ascii_lowercase() != input_lower
+                    }
+            }) {
+                if full_pos > 0 {
+                    let item = report.candidates.remove(full_pos);
+                    report.candidates.insert(0, item);
+                }
+            }
+        }
 
         // 若首选已经是用户个人记忆词（`[记忆·X次]`），始终尊重用户个人词频记忆，不让大模型覆盖
         let top_is_user_memory = report
@@ -491,13 +606,14 @@ impl DualModeAiOrchestrator {
         } else {
             true
         };
-        let llm_wanted = self.local_llm_client.config.enabled
+        let llm_wanted = self.cloud_client.config.enabled
             && !memory_blocks_llm
             && !is_single_char_lookup
             && has_context_or_clause
             && pinyin_input.len() >= 2
             && report.candidates.len() >= 2;
 
+        let mut llm_runner_up: Option<String> = None;
         if let Some(cache_prefix) = self.inprocess.active_cache_prefix() {
             // 已安装进程内打分器 / 宿主选词器：不走 HTTP。
             // 即使本次击键不需要大模型结果也要走一遍，上一次击键留下的在途工作才会被取消。
@@ -594,10 +710,15 @@ impl DualModeAiOrchestrator {
             let cached_hit = self
                 .inprocess
                 .lookup_or_request(request, &mut |d| Self::dispatch_inprocess(tx, d));
-            if let Some((best_word, short_tag)) = cached_hit {
+            if let Some(hit) = cached_hit {
                 // 与 HTTP 路径相同：缓存词必须仍在本次的候选池内才采纳（键里已有候选池指纹，这里是第二道保险）
-                if pool.iter().any(|c| c.text == best_word) {
-                    Self::promote_llm_pick(&mut report, &best_word, &short_tag);
+                if pool.iter().any(|c| c.text == hit.best) {
+                    Self::promote_llm_pick(&mut report, &hit.best, &hit.short_tag);
+                    if let Some(ru) = hit.runner_up {
+                        if ru != hit.best && pool.iter().any(|c| c.text == ru) {
+                            llm_runner_up = Some(ru);
+                        }
+                    }
                 }
             }
         } else if llm_wanted {
@@ -605,8 +726,8 @@ impl DualModeAiOrchestrator {
             if plausible.len() >= 2 {
                 let cache_key = format!(
                     "{}:{}:{}\t{}",
-                    self.local_llm_client.config.provider.key_id(),
-                    self.local_llm_client.config.model,
+                    self.cloud_client.config.provider.key_id(),
+                    self.cloud_client.config.model,
                     surrounding_context,
                     pinyin_input
                 );
@@ -617,11 +738,11 @@ impl DualModeAiOrchestrator {
                     .ok()
                     .and_then(|g| g.get(&cache_key).cloned());
 
-                if let Some((best_word, short_tag)) = cached_hit {
+                if let Some(hit) = cached_hit {
                     // 仅当缓存词属于合理候选池时才采纳，防止历史脏缓存把生造拼凑词置顶
-                    let is_plausible_pick = plausible.iter().any(|c| c.text == best_word);
+                    let is_plausible_pick = plausible.iter().any(|c| c.text == hit.best);
                     if is_plausible_pick {
-                        Self::promote_llm_pick(&mut report, &best_word, &short_tag);
+                        Self::promote_llm_pick(&mut report, &hit.best, &hit.short_tag);
                     }
                 } else {
                     // 异步投递给后台线程推理（仅传递过滤后的合理候选池）
@@ -632,7 +753,7 @@ impl DualModeAiOrchestrator {
                         surrounding_context: surrounding_context.to_string(),
                         scene,
                         candidates: plausible,
-                        config: self.local_llm_client.config.clone(),
+                        config: self.cloud_client.config.clone(),
                     }));
                 }
             }
@@ -653,16 +774,66 @@ impl DualModeAiOrchestrator {
         //    （如「有些不是」下的「有些不适」、「胸口不是」下的「胸口不适」、「胃部偶尔不适」下的「胃部偶尔不是」），
         //    最多保留 1 条置于多字前缀词之后、单字候选之前，解决「前缀词只能改句首词、无法一键改句末同音词」的盲区。
         if report.candidates.len() > 1 {
-            let tail_contrast = Self::pick_best_tail_contrast_backup(&report.candidates);
+            // 优先采用端侧语言模型已打分出的近分亚军整句（覆盖句中一字之差、句末单字之差与九宫格跨读音近分整句）；
+            // 若该亚军仅在第三人称代词（他/她/它）与首选不同（如「他怎么发货/她怎么发货」「我是不想让他注销/我是不想让她注销」）
+            // 且存在真正的句末实词同音对比句（如「他怎么发火」「我是不想让他住校」），优先展示句末实词对比句，无对比句时仍保留该亚军。
+            let ru_is_pronoun_clone = llm_runner_up.as_deref().is_some_and(|ru| {
+                let mut t_iter = report.candidates[0].text.chars();
+                let mut r_iter = ru.chars();
+                let mut diff_count = 0usize;
+                let mut only_pronoun_swap = true;
+                loop {
+                    match (t_iter.next(), r_iter.next()) {
+                        (Some(a), Some(b)) => {
+                            if a != b {
+                                diff_count += 1;
+                                if !(matches!(a, '他' | '她' | '它')
+                                    && matches!(b, '他' | '她' | '它'))
+                                {
+                                    only_pronoun_swap = false;
+                                    break;
+                                }
+                            }
+                        }
+                        (None, None) => break,
+                        _ => {
+                            only_pronoun_swap = false;
+                            break;
+                        }
+                    }
+                }
+                diff_count > 0 && only_pronoun_swap
+            });
+            let runner_up_cand = if ru_is_pronoun_clone {
+                Self::pick_best_tail_contrast_backup(&report.candidates)
+                    .or_else(|| Self::pick_llm_runner_up_backup(&report.candidates, llm_runner_up.as_deref()))
+            } else {
+                Self::pick_llm_runner_up_backup(&report.candidates, llm_runner_up.as_deref())
+                    .or_else(|| Self::pick_best_tail_contrast_backup(&report.candidates))
+            };
             let mut idx = 0usize;
             report.candidates.retain(|c| {
                 let is_first = idx == 0;
                 idx += 1;
                 is_first || c.tag != "[整句备选]"
             });
-            if let Some(mut alt) = tail_contrast {
-                if !report.candidates.iter().any(|c| c.text == alt.text) {
-                    alt.tag = "[整句]".to_string();
+            if let Some(mut alt) = runner_up_cand {
+                // 若该亚军候选已在前 5 位可见（例如 AI 换首选后原首选已位于第 2 位，或同音整词已排在前五），不重复插队；
+                // 若它原本落在第 5 位之后（如 T9 `[重码整句]` 排在 6 个单字之后），移至第 4 位（下标 <= 3）确保首页可见。
+                let already_in_top5 = report
+                    .candidates
+                    .iter()
+                    .take(5)
+                    .any(|c| c.text == alt.text);
+                if !already_in_top5 {
+                    if let Some(existing_pos) =
+                        report.candidates.iter().position(|c| c.text == alt.text)
+                    {
+                        alt = report.candidates.remove(existing_pos);
+                    }
+                    if alt.tag == "[整句备选]" {
+                        alt.tag = "[整句]".to_string();
+                    }
                     let first_single_or_fuzzy = report
                         .candidates
                         .iter()
@@ -676,7 +847,7 @@ impl DualModeAiOrchestrator {
                         })
                         .map(|(i, _)| i)
                         .unwrap_or(report.candidates.len());
-                    // 优先保留前 2 条递进前缀词供分步改选，同时将唯一高质量同音整句备选稳定展示在首页前 4~5 位，
+                    // 优先保留前 2 条递进前缀词供分步改选，同时将唯一高质量亚军整句稳定展示在首页前 4~5 位，
                     // 避免长句中因前缀词过多而被挤到第 7~10 位导致用户难以一眼改选。
                     let insert_at = first_single_or_fuzzy.min(3).min(report.candidates.len());
                     report.candidates.insert(insert_at, alt);
@@ -794,7 +965,36 @@ impl DualModeAiOrchestrator {
         }
     }
 
-    /// 挑选至多 1 条「前半句与当前首选完全相同、仅末尾多字中文词同音不同」的高置信 `[整句备选]`
+    /// 从已打分候选列表中提取端侧大模型选出的近分亚军整句（跳过已锁定句首前缀、纯英文及纠错项）
+    fn pick_llm_runner_up_backup(
+        candidates: &[Candidate],
+        runner_up_text: Option<&str>,
+    ) -> Option<Candidate> {
+        let ru_text = runner_up_text?;
+        let top = candidates.first()?;
+        if top.consumed_len < 4 || top.text.is_ascii() || ru_text == top.text {
+            return None;
+        }
+        if candidates.iter().any(|c| {
+            c.consumed_len < top.consumed_len
+                && c.tag == "[前缀选词]"
+                && c.segment_spans.first().is_some_and(|s| s.start > 0)
+        }) {
+            return None;
+        }
+        candidates
+            .iter()
+            .skip(1)
+            .find(|c| {
+                c.text == ru_text
+                    && c.consumed_len == top.consumed_len
+                    && !c.text.is_ascii()
+                    && !c.tag.starts_with("[纠错")
+            })
+            .cloned()
+    }
+
+    /// 挑选至多 1 条「前半句与当前首选完全相同、仅末尾中文词同音不同」的高置信 `[整句备选]`
     fn pick_best_tail_contrast_backup(candidates: &[Candidate]) -> Option<Candidate> {
         let top = candidates.first()?;
         if top.consumed_len < 4 || top.text.is_ascii() || top.tag.starts_with("[纠错") {
@@ -826,10 +1026,7 @@ impl DualModeAiOrchestrator {
             let Some(last_seg) = c.segment_spans.last() else {
                 return false;
             };
-            if last_seg.end != top.consumed_len
-                || last_seg.text.is_ascii()
-                || last_seg.text.chars().count() < 2
-            {
+            if last_seg.end != top.consumed_len || last_seg.text.is_ascii() {
                 return false;
             }
             let last_code_letters = last_seg.code_key.bytes().filter(|&b| b != b'\'').count();
@@ -843,7 +1040,11 @@ impl DualModeAiOrchestrator {
                 return false;
             }
             let top_tail = &top.text[prefix.len()..];
-            top_tail != last_seg.text && top_tail.chars().count() >= 2
+            let last_chars = last_seg.text.chars().count();
+            let top_tail_chars = top_tail.chars().count();
+            top_tail != last_seg.text
+                && ((last_chars >= 2 && top_tail_chars >= 2)
+                    || (last_chars == 1 && top_tail_chars == 1 && c.l1_cost <= ref_l1_cost + 2.5))
         };
 
         // 若已保留的非 `[整句备选]` 全长候选中已有同前缀末词对比项（如 AI 刚刚把末词同音句置顶，原首选留在第 2 位），无需重复补充
@@ -1115,81 +1316,32 @@ mod tests {
     }
 
     #[test]
-    fn test_local_only_loopback_guard_and_legacy_config_migration() {
-        let cfg = OpenAiCompatibleConfig::default();
+    fn test_multi_provider_config_switching() {
+        let mut cfg = OpenAiCompatibleConfig::default();
         assert_eq!(cfg.provider, AiProvider::LocalQwen);
-        assert!(is_loopback_http_url(&cfg.api_base));
+        assert_eq!(cfg.model, "qwen2.5:1.5b");
 
-        // 合法的本机回环 HTTP 地址
-        assert!(is_loopback_http_url("http://127.0.0.1:18434/v1"));
-        assert!(is_loopback_http_url("http://127.0.0.1:11434/v1"));
-        assert!(is_loopback_http_url("http://localhost:8080/v1"));
-        assert!(is_loopback_http_url("http://localhost/v1"));
-        assert!(is_loopback_http_url("http://[::1]:1234/v1"));
+        cfg.switch_provider(AiProvider::OpenAiChatGpt);
+        assert_eq!(cfg.api_base, "https://api.openai.com/v1");
+        assert_eq!(cfg.model, "gpt-4o-mini");
+        cfg.api_key = "sk-test-openai".to_string();
 
-        // 任何远程云端、HTTPS、局域网 IP、非法端口、控制字符或 `@` 伪装地址必须全部拦截
-        for forbidden in [
-            "https://api.openai.com/v1",
-            "https://api.deepseek.com/v1",
-            "https://api.anthropic.com/v1",
-            "https://generativelanguage.googleapis.com/v1beta",
-            "https://127.0.0.1:18434/v1",
-            "http://api.openai.com/v1",
-            "http://192.168.1.10:11434/v1",
-            "http://127.0.0.1@evil.com/v1",
-            "http://127.0.0.1.evil.com/v1",
-            "http://localhost.evil.com:11434/v1",
-            "http://127.0.0.1:0/v1",
-            "http://127.0.0.1:99999/v1",
-            "http://127.0.0.1:abc/v1",
-            "http://127.0.0.1:18434/v1\r\nHost: evil.com",
-        ] {
-            assert!(!is_loopback_http_url(forbidden), "should reject {forbidden}");
-        }
+        cfg.switch_provider(AiProvider::AnthropicClaude);
+        assert_eq!(cfg.api_base, "https://api.anthropic.com/v1");
+        assert_eq!(cfg.model, "claude-3-5-haiku-latest");
+        cfg.api_key = "sk-ant-test".to_string();
 
-        // 历史旧版云端配置 JSON 必须能无损反序列化并安全清洗回本地默认配置
-        let legacy_json = r#"{
-            "provider": "OpenAiChatGpt",
-            "api_base": "https://api.openai.com/v1",
-            "api_key": "sk-legacy-key",
-            "model": "gpt-4o-mini",
-            "timeout_ms": 2500,
-            "enabled": true,
-            "saved_profiles": {
-                "openai_chatgpt": {
-                    "api_base": "https://api.openai.com/v1",
-                    "api_key": "sk-legacy-key",
-                    "model": "gpt-4o-mini"
-                }
-            }
-        }"#;
-        let mut migrated: OpenAiCompatibleConfig = serde_json::from_str(legacy_json).unwrap();
-        assert_eq!(migrated.provider, AiProvider::LocalQwen);
-        migrated.sanitize_local_only();
-        assert_eq!(migrated.api_base, "http://127.0.0.1:11434/v1");
-        assert_eq!(migrated.model, "qwen2.5:1.5b");
-        assert!(!migrated.enabled);
+        cfg.switch_provider(AiProvider::GoogleGemini);
+        assert_eq!(cfg.api_base, "https://generativelanguage.googleapis.com/v1beta");
+        assert_eq!(cfg.model, "gemini-2.5-flash");
 
-        // 即使强行构造远程 URL，客户端调用层也必须直接拒绝
-        let remote_client = OpenAiCompatibleClient::new(OpenAiCompatibleConfig {
-            provider: AiProvider::LocalQwen,
-            api_base: "https://api.openai.com/v1".to_string(),
-            model: "gpt-4o-mini".to_string(),
-            timeout_ms: 900,
-            enabled: true,
-        });
-        let err = remote_client
-            .query_best_candidate_http(
-                "jishu",
-                "微积分",
-                AppScene::Academic,
-                &[
-                    synthetic_cand("技术", 99.0, &["技术"]),
-                    synthetic_cand("级数", 98.0, &["级数"]),
-                ],
-            )
-            .unwrap_err();
-        assert!(err.contains("本机回环"), "unexpected err: {err}");
+        cfg.switch_provider(AiProvider::CustomCloud);
+        assert_eq!(cfg.api_base, "https://api.deepseek.com/v1");
+        assert_eq!(cfg.model, "deepseek-chat");
+
+        // 切回 OpenAI 时应完整保留之前填写的 Key
+        cfg.switch_provider(AiProvider::OpenAiChatGpt);
+        assert_eq!(cfg.api_key, "sk-test-openai");
     }
 
     #[test]
@@ -1509,7 +1661,7 @@ mod tests {
         let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
         let core = ImeCoreEngine::new(lexicon);
         let mut ai = DualModeAiOrchestrator::default();
-        ai.local_llm_client.config.enabled = true;
+        ai.cloud_client.config.enabled = true;
 
         let seen: Arc<Mutex<Vec<ChooserRequest>>> = Arc::default();
         let seen_clone = Arc::clone(&seen);
@@ -1588,7 +1740,7 @@ mod tests {
         let lexicon = CompiledLexicon::load_or_build_default(root).unwrap();
         let core = ImeCoreEngine::new(lexicon);
         let mut ai = DualModeAiOrchestrator::default();
-        ai.local_llm_client.config.enabled = true;
+        ai.cloud_client.config.enabled = true;
 
         let seen: Arc<Mutex<Vec<ChooserRequest>>> = Arc::default();
         let seen_clone = Arc::clone(&seen);

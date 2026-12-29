@@ -42,8 +42,8 @@ Keyboard/
     ChoiceModel.swift            选词模型协议（测试里换假模型）
     AppleChoiceModel.swift       FoundationModels 引导生成选词（只用端侧模型）
     AppleModelChooser.swift      一次一个请求、新请求取消旧请求、引擎作废的请求立即停下、1.5 秒超时
-    LocalModelLoader.swift       本地 GGUF 模型：后台加载、换模型先卸旧的、加载前一刻查内存（110MB 门槛）、
-                                 内存警告卸载
+    LocalModelLoader.swift       本地 GGUF 模型：后台加载、换模型先卸旧的、加载前一刻查内存（按模型最低可用内存门槛）、
+                                 内存压力分级软裁剪/硬卸载，以及冷却后有限次自动恢复
     AIController.swift           按 IMESettings.aiMode 接线
   UI/                            UIKit 视图，手动排布，无 SwiftUI（含空闲工具栏快捷设置按钮与二级面板 QuickSettingsPanelView）
 ```
@@ -118,13 +118,29 @@ App/
 在 Apple 和关闭模式下会把引擎里的本地模型卸掉（哪怕加载器记的状态是加载失败）。
 
 本地模型的内存：键盘扩展超过约 177MB 会被系统杀掉。加载前（在加载队列上、已有模型先卸掉之后）
-`os_proc_available_memory()` 低于 110MB 就不加载，工具栏显示「内存不足」；收到内存警告立刻卸载，
-本次显示期间不再重试。模拟器里键盘扩展没有内存上限（`os_proc_available_memory()` 为 0），
+`os_proc_available_memory()` 低于模型最低可用内存门槛（默认 95 MiB，按 `ModelCatalog` 各模型配置）就不加载，
+工具栏显示「内存不足」；收到系统级 `.warning` 内存压力或 UIKit 内存警告时，若键盘进程剩余可用内存仍
+`>= 48 MiB`，仅裁剪推理上下文并归还空闲堆页、保留已加载模型；仅在 `< 48 MiB` 或 `.critical` 压力时才硬卸载。
+硬卸载后经过 8 秒冷却，若剩余内存回升至「模型门槛 + 16 MiB」以上，会在下一次字母按键或语音上屏时自动恢复
+（同一次键盘显示期间最多重试 2 次；重新呼出键盘后重置计数）。模拟器里键盘扩展没有内存上限（`os_proc_available_memory()` 为 0），
 `LocalModelLoader.systemAvailableMemory` 在模拟器上当作不受限，所以模拟器里也能加载、能测。
 
 **调试构建的内存读数**：DEBUG 构建在键盘工具栏状态行末尾显示「已用 / 上限 MB」。已用是
 `phys_footprint`（`ime_phys_footprint()`，系统判定是否超限的那个数），上限 = 已用 + `os_proc_available_memory()`；
 模拟器没有上限，只显示已用。
+
+**离线语音识别双引擎**：键盘内语音输入支持两种本地离线引擎，可在主 App「输入设置 › 语音识别方式」自由切换：
+- **Apple 系统离线语音（默认）**：优先使用 iOS 26 新一代端到端模型 `SpeechTranscriber`（仅在不支持或未安装时回退 `DictationTranscriber`），关闭 WebRTC 通话级降噪以避免削弱近场字头；免下载、几乎不占键盘内存、边说边出字。
+- **本地离线语音模型（SenseVoice-Small Q4_K，按需下载约 182 MB）**：精简版 `SenseVoice.cpp`（MIT）核心位于 `Aux/SenseVoice/`，直接复用 `AIPinyinAux` 内已链接的 `ImeLlama.xcframework`（`ggml`），通过只读 `mmap` 加载权重（洁净文件页不计 `phys_footprint`），去掉 Silero VAD 与冗余 softmax 张量并经由 `VoiceAudioChunker` 控制单次推理 ≤ 5.5 秒（停顿处提前出字，长句在能量谷底切分），识别结束后立即释放计算图缓冲，与本地 LLM 选词/整理互斥驻留，峰值稳控在 177 MiB 红线以内。
+
+**离线语音整理 LoRA 适配器**：面向 `Qwen2.5-0.5B-Instruct` 微调的中文语音整理 LoRA 适配器
+`Resources/qwen2.5-0.5b-voice-polish-lora.gguf`（Apache-2.0，`r=8` `Q8_0`，`6.66 MiB`）直接打进键盘扩展资源包，
+用户在宿主 App 下载好 Qwen2.5 选词底座后自动启用，无需二次下载。推理链为「`VoiceRulePolisher` 预清洗 →
+在语音整理生成期间临时挂载 LoRA（`llama_adapter_lora_init`）并在生成结束后立即释放、绝不污染选词打分 →
+`VoicePolishGuard` + `VoicePolishEditGuard`（仅放行同音/模糊音等长替换及合规删除，拒收后回退 `VoiceRulePolisher`）」。
+`project.yml` 的 Release 构建后检查会强制核验 `AIPinyinKeyboard.appex` 内必须包含非空 LoRA 文件；
+可复现训练、评测与发布门槛（15/15 PASS，详见 `tools/voice_polish/release/manifest.json`）见 `tools/voice_polish/README.md`。
+注意：`VoicePolishEditGuard` 是在第 1 次查看 120 条留出测试集结果后为从机制上阻断跨音篡改与误删而加入的确定性规格护栏（未针对测试集做二次训练）。
 
 ## 构建
 
@@ -157,20 +173,15 @@ scripts/build-rust.sh            # 或 scripts/build-rust.sh --no-llama：不含
 
 ### 词库：首次启动时下载
 
-完整词库（`merged_lexicon.bin`，58 MB）由雾凇拼音编译而来。雾凇拼音是 GPL-3.0-only，所以 Release 构建
-不把它打进安装包（`project.yml` 里键盘 target 的 `EXCLUDED_SOURCE_FILE_NAMES`），由 App 第一次打开时下载
-（背景见 `ime-ios-research/词库协议调研.md`）：
+完整词库（`merged_lexicon.bin`，约 232 MB）由雾凇拼音全量词表（`8105 + base + ext + tencent + others`，其中无注音的 `tencent` 经 `tools/lexicon/rime_encode.py` 按 Rime ScriptEncoder 兼容规则自动注音并结合 ARPA 1-gram 校准权重，以 `SUPPLEMENT_SOURCE_SCALE=0.5` 冻结基线归一化后融合，共约 188 万中文词条 + 2.1 万英文词条）与 Fcitx5 `libime` 100 万统计二元语法（`LGPL-2.1+`）编译而来。雾凇拼音是 GPL-3.0-only，所以 Release 构建不把它打进安装包（`project.yml` 里键盘 target 的 `EXCLUDED_SOURCE_FILE_NAMES`），由 App 在 Wi‑Fi 下自动下载（蜂窝网络或个人热点下先询问，背景见 `ime-ios-research/词库协议调研.md`）：
 
-- **发布包**：`scripts/package-lexicon.sh <版本>` 先校验词库，再用系统的 `compression_tool` 压成 xz（约 12 MB），
+- **发布包**：`scripts/package-lexicon.sh <版本>` 先校验词库，再用系统的 `compression_tool` 压成 xz（约 45 MB），
   解压回来逐字节比对，写出 `build/lexicon-release/<版本>/manifest.json`，并打印要抄进
-  `Shared/LexiconCatalog.swift` 的大小和 SHA-256；同时打一个自成一体的源码包（编译用的全部词表、编译工具
-  `crates/ime-lexicon` 的源码、GPL-3.0 全文），并把它解到临时目录离线重编一遍，核对编出的文件逐字节相同。
+  `Shared/LexiconCatalog.swift` 的大小和 SHA-256；同时打一个自成一体的源码包（编译用的全部词表、`data/upstream/` 原始词表、提取与注音脚本 `tools/lexicon/`、编译工具 `crates/ime-lexicon` 的源码、GPL-3.0 与 LGPL-2.1+ 全文），并把它解到临时目录离线重编一遍，核对编出的文件逐字节相同。
   两个文件上传到 GitHub Release（标签 `lexicon-<版本>`，不要设成 Latest，免得盖掉 Windows 版的发布）。
-  版本号形如 `2026.11.12`，同一天第二版写 `2026.11.12.2`。当前是 `lexicon-2026.11.12.2`（2026-11-12 发布，
-  编译结果可复现）；`lexicon-2026.11.12` 是它之前的一版，留着没删。
+  版本号形如 `2026.11.29`，同一天第二版写 `2026.11.29.2`。当前是 `lexicon-2026.11.29.2`（1.0.2 使用）；之前的 `lexicon-2026.11.29`、`lexicon-2026.11.27`（1.0.1）和 `lexicon-2026.11.12.2`（1.0.0）保留供老版本用户下载，不要删除。
   注意：发布之前访问过的下载地址，GitHub 会把 404 缓存约一分钟，所以先发布、再装要下载它的构建。
-- **App**：`AppModel.ensureLexicon()` 在 App 打开、回到前台时检查，没装好就下载（另一条后台 URLSession，
-  `BackgroundDownloadTransport.lexicon`）。下载管理器和本地模型共用（`DownloadManager`）：核对压缩包的大小和 SHA-256，
+- **App**：`AppModel.ensureLexicon()` 在 App 打开、回到前台及从蜂窝网络切回 Wi‑Fi 时检查：若为非按流量计费网络（Wi‑Fi）且未装好就自动下载（另一条后台 URLSession，`BackgroundDownloadTransport.lexicon`）；若当前为蜂窝网络或个人热点，则不自动下载，在首页「词库」一栏提示用户并允许点击按钮用流量手动下载。下载管理器和本地模型共用（`DownloadManager`）：核对压缩包的大小和 SHA-256，
   后台解压，再核对解压后的大小和 SHA-256，改名成 `App Group/…/Lexicon/merged_lexicon-<版本>.bin`。
   首页的「词库」一栏显示进度、失败原因和重试。新版本装好后删掉旧版本。
 - **键盘**：`EngineFactory.lexiconSource()` 按「下载的完整词库 → 调试构建自带的完整词库 → 基础词库」找。
@@ -180,7 +191,7 @@ scripts/build-rust.sh            # 或 scripts/build-rust.sh --no-llama：不含
   `tools/lexicon/aosp_to_rime.py` 转成 `data/fallback/aosp_pinyin.dict.yaml`（来源和校验值见 `data/fallback/README.md`），
   `scripts/build-fallback-lexicon.sh`（`build-rust.sh` 也会调用）编译成 `Resources/fallback_lexicon.bin`（4.4 MB），
   打进所有构建。完整词库下完之前键盘用它，状态栏提示去 App 里下载完整词库。
-- **协议全文**：打进安装包的第三方内容（AOSP 词库、Unicode CLDR、llama.cpp）的协议文本在 `App/Licenses/`，
+- **协议全文**：打进安装包的第三方内容（AOSP 词库、Unicode CLDR、llama.cpp、Qwen2.5 语音整理适配器 Apache-2.0、SenseVoice MIT / FunASR v1.1）的协议文本在 `App/Licenses/`，
   「关于」页的「协议全文」里能看。
 - **调试**：调试构建的键盘自带完整词库，App 不自动下载；但以前下载过（App Group 里有任何版本）就照样自动更新到
   当前版本。启动参数 `-forceLexiconDownload` 强制下载，`-lexiconURL <地址>` 换下载地址（比如本机
@@ -221,7 +232,7 @@ scripts/enable-keyboard.sh 'iPhone 18 Pro'
 - 最后重启模拟器。
 
 在 iPhone 18 Pro 和一台新开的 iPhone 17e 上验证过：装好 App、跑脚本，键盘就是当前键盘，不用点任何东西。
-「允许完全访问」不用开，键盘的一切功能在没有完全访问时都能用（只是没有按键音和触感）。
+中英文打字、完整词库和端侧 AI 选词无需开启「允许完全访问」即可使用；开启后额外解锁键盘内离线语音输入、按键音与触感反馈，以及从快捷面板跳转回主应用和同步开关。
 
 ## 测试
 
@@ -384,9 +395,13 @@ UI 测试报「Timed out while enabling automation mode」时，在手机的 设
   还没写盘的学习。
 - **引擎在少数情况下给不出候选**：在已锁定的多音节片段里再次改选之后，偶尔没有任何候选（Rust 侧的已知问题）。
   这时空格、回车、标点都照常上屏「已选定的词 + 剩余字母」，不会卡住。
-- **本地模型卸载后内存不回到加载前**：Mac 上实测卸载后 phys_footprint 仍比基线高十几到四十多 MiB（见 `ime_ffi.h`），
-  真机上换模型时 110MB 门槛可能因此不过，工具栏会如实显示「内存不足」，下次键盘出现再试。
-- **按键音和触感**要「允许完全访问」；没有完全访问时其余功能都正常。
+- **本地模型卸载后内存不回到加载前**：分配器不还给系统的页会留下十几到四十多 MiB（Mac 上实测，见 `ime_ffi.h`）。
+  键盘收起时现在一律让引擎走一遍 Nova 卸载（不再看 Swift 侧的 `isNovaLoaded`），没装模型的引擎也会顺手清掉
+  上一个控制器留下的 `SHARED_NOVA`，所以 tree_lm 的权重与前缀树 KV 不会再长期挂在键盘进程里；
+  分配器那部分仍要靠系统内存压力或进程重启回收，长时间使用后 Nova 的加载门槛（Lite 20MiB / 12 层 32MiB）
+  仍可能过不去：这时空格左上角会显示 `Lite⚠内存`（角标现在失败态也有内容），状态行同时给一句话，
+  完整原因在 `trace.log` 的 `nova.lowMemory`。
+- **离线语音输入、按键音与触感反馈、快捷面板跳转主 App 及开关同步**需要「允许完全访问」；没有完全访问时中英文输入、完整词库与端侧 AI 选词均正常。
 - **宿主 App** 暂时允许横屏，只是为了测键盘的横屏布局；正式 App 可以改回只竖屏
   （那样横屏测试就得换别的宿主）。
 - Safari 的地址栏是搜索框不是网址框，键盘在那里保持中文，这是对的。

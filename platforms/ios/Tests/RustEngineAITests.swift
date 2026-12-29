@@ -230,9 +230,47 @@ final class RustEngineAITests: XCTestCase {
         XCTAssertEqual(controller.pager.candidates.first?.text, "实验")
         controller.resetComposition()
 
-        // 再打开：模型的答案回来后按空格上屏的就是它
+        // 无上文时敲 9 字母口语短语 shayexing：L1 已锁定「啥也行」，零差值门槛的 Apple 选词器不应无上下文强行介入覆盖
+        output.hostText = ""
+        controller.hostTextDidChange()
         settings.aiMode = .apple
         ai.apply(settings)
+        model.behavior = .answer("傻也行")
+        let beforeNoCtx = model.requests.count
+        "shayexing".forEach { controller.typeLetter($0) }
+        try? await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(model.requests.count, beforeNoCtx, "无上文短双段词组不应触发 Apple 选词器")
+        XCTAssertEqual(controller.pager.candidates.first?.text, "啥也行")
+        controller.resetComposition()
+
+        // 有上文时（如「随便」），选词器正常收到请求，但「傻也行」已被统计桥接剪枝出候选池，不会顶掉「啥也行」
+        output.hostText = "随便"
+        controller.hostTextDidChange()
+        "shayexing".forEach { controller.typeLetter($0) }
+        for _ in 0..<40 where model.requests.last?.context != "随便" {
+            try? await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.requests.last?.context, "随便")
+        XCTAssertFalse(model.requests.last?.candidates.contains("傻也行") ?? true)
+        XCTAssertEqual(controller.pager.candidates.first?.text, "啥也行")
+        controller.resetComposition()
+
+        // 即使有上文（如「买个」），luodijigui 经右向中心语「落地柜」缩合验证后只剩唯一合理整句「落地机柜」，
+        // 音译人名拼凑项「罗迪机柜」已被剪枝，不会向端侧选词器发起多余请求，更不会被改选为「罗迪机柜」
+        output.hostText = "买个"
+        controller.hostTextDidChange()
+        model.behavior = .answer("罗迪机柜")
+        let beforeLuodi = model.requests.count
+        "luodijigui".forEach { controller.typeLetter($0) }
+        try? await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(model.requests.count, beforeLuodi)
+        XCTAssertEqual(controller.pager.candidates.first?.text, "落地机柜")
+        controller.resetComposition()
+
+        // 再换回明确上文：模型的答案回来后按空格上屏的就是它
+        output.hostText = context
+        controller.hostTextDidChange()
+        model.behavior = .answer("誓言")
         let again = expectation(description: "重新打开后模型的答案再次排到首位")
         again.assertForOverFulfill = false
         controller.onChange = {
@@ -266,7 +304,8 @@ final class RustEngineAITests: XCTestCase {
 
     func testLocalModelLoadsThroughTheLoaderAndPicksByContext() async throws {
         let url = try modelURL()
-        let loader = LocalModelLoader(availableMemory: { .max })
+        var memory: UInt64 = .max
+        let loader = LocalModelLoader(availableMemory: { memory })
         let loadedState = expectation(description: "模型加载完成")
         loader.onStateChange = { state in
             if state == .loaded { loadedState.fulfill() }
@@ -302,7 +341,8 @@ final class RustEngineAITests: XCTestCase {
         // 不上屏（上屏会形成个人记忆，下面要看的是卸载后规则重排的结果）
         engine.reset()
 
-        // 内存警告：卸载，回到规则重排
+        // 低内存警告：硬卸载，回到规则重排
+        memory = 30 * 1024 * 1024
         loader.didReceiveMemoryWarning(engine: engine)
         XCTAssertEqual(loader.state, .unloadedForMemory)
         let unloaded = expectation(description: "模型已卸载")
@@ -315,5 +355,44 @@ final class RustEngineAITests: XCTestCase {
         XCTAssertEqual(type("shiyan").visibleCandidates.first?.text, "实验")
         try? await Task.sleep(for: .milliseconds(300))
         XCTAssertEqual(engine.refreshAfterAI().visibleCandidates.first?.text, "实验", "卸载之后只剩规则重排")
+    }
+
+    func testLocalModelRemainsCachedAcrossEngineDeinitUntilReleased() throws {
+        let url = try modelURL()
+        engine = nil
+        RustEngine.releaseMemoryCaches()
+        XCTAssertFalse(RustEngine.isLocalModelCached())
+        XCTAssertFalse(RustEngine.isLocalModelCached(at: url))
+
+        do {
+            let first = try RustEngineTests.makeEngine()
+            try first.loadLocalModel(at: url)
+            XCTAssertTrue(RustEngine.isLocalModelCached())
+            XCTAssertTrue(RustEngine.isLocalModelCached(at: url))
+            RustEngine.trimLocalModelContext()
+            first.prepareForAsyncDispose()
+        }
+
+        XCTAssertTrue(RustEngine.isLocalModelCached(at: url),
+                      "控制器与 RustEngine 销毁后 SHARED_LLM 应保留模型本体供下次呼出复用")
+
+        do {
+            let second = try RustEngineTests.makeEngine()
+            let started = CFAbsoluteTimeGetCurrent()
+            try second.loadLocalModel(at: url)
+            let reuseSeconds = CFAbsoluteTimeGetCurrent() - started
+            XCTAssertTrue(second.isLocalModelLoaded)
+            XCTAssertLessThan(reuseSeconds, 0.05, "命中进程级 SHARED_LLM 复用应在毫秒级完成")
+
+            // 仍有活跃引擎挂载模型时，releaseMemoryCaches 只归还分配器空闲页，保留 SHARED_LLM
+            RustEngine.releaseMemoryCaches()
+            XCTAssertTrue(RustEngine.isLocalModelCached(at: url))
+            second.prepareForAsyncDispose()
+        }
+
+        // 无活跃持有者时执行 releaseMemoryCaches 会彻底清空 SHARED_LLM
+        RustEngine.releaseMemoryCaches()
+        XCTAssertFalse(RustEngine.isLocalModelCached())
+        XCTAssertFalse(RustEngine.isLocalModelCached(at: url))
     }
 }

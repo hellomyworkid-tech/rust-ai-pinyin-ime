@@ -9,16 +9,31 @@ build = "build.rs"
 default = []
 # 启用进程内 llama.cpp 打分（需先运行 scripts/build_llama.sh，或通过环境变量指向已有的 llama.cpp 静态库）
 llama = ["dep:cc"]
+# 运行时按需经 dlopen 加载包含垫片与 llama.cpp 的动态框架（iOS 键盘扩展冷启动不映射 C++ 与 llama.cpp）
+llama-dlopen = []
+# 星语 tree_lm 前缀树后端：GGUF 直读，完整支持 156 张量模型（含 ent/seg 辅助头），
+# 需要链接 nova_tree_shim.dll / libnova_tree_shim.dylib
+nova-tree = ["dep:libloading"]
 
 [dependencies]
 # 打分文本构造规则（`ime_ai::lm_text`）与打分器接口（`ime_ai::CandidateScorer`）定义在 ime-ai；
 # 依赖方向是 ime-llm → ime-ai，ime-ai 本身不依赖 llama.cpp
 ime-ai = { path = "../ime-ai" }
+# tree_lm 垫片按运行时路径 dlopen，避免给所有构建引入 C++ / ggml 链接依赖
+libloading = { version = "0.8", optional = true }
 thiserror.workspace = true
 
 [build-dependencies]
 cc = { version = "1", optional = true }
 
+[dev-dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
 [[example]]
 name = "lmscore_bench"
+required-features = ["llama"]
+
+[[example]]
+name = "gen_bench"
 required-features = ["llama"]

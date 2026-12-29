@@ -1,0 +1,352 @@
+# 编译 iOS 安装包（.ipa）。
+#
+# 手动触发：Actions → iOS IPA → Run workflow，选 Release 或 Debug。
+# 推 ios-* 分支也会自动编一次（Debug）：Swift 在本机（Windows）没有编译器，
+# 只有这个工作流能证明它编得过，所以拿它当「提交前必须过的编译闸门」用。
+# 打标签 ios-v* 也会触发（Release），并把 ipa 挂到该 tag 的 release 上。
+#
+# 三样产物都不在版本库里，这里现场补齐（见 platforms/ios/scripts/build-rust.sh 的说明）：
+#   1. third_party/llama/ImeLlama.xcframework  —— AIPinyinAux 硬依赖，shim 直接调 llama_*，
+#      所以不能用 build-rust.sh 的 --no-llama。用固定提交从源码编，结果按脚本哈希缓存。
+#   2. data/compiled/merged_lexicon.bin        —— 词库，从上游 release 下 xz 解压并核对 SHA-256。
+#      Release 构建不把它打进键盘（GPL-3.0-only，由 App 首次启动时下载）；Debug 会打进去。
+#   3. Resources/fallback_lexicon.bin          —— 由 build-rust.sh 从库里的 data/fallback 编出来。
+#
+# 签名：默认不出签名（CODE_SIGNING_ALLOWED=NO），产出未签名 ipa，只能用于检查内容或交给
+# 重签工具。要出可直接装机的 ipa，配好下面四个 secret，构建会自动改成 Xcode 自动签名：
+#   IOS_TEAM_ID          开发者团队 ID（project.yml 里默认写死 83KV7ZY77L，需要换成自己的）
+#   APPSTORE_KEY_ID      App Store Connect API Key 的 Key ID
+#   APPSTORE_ISSUER_ID   Issuer ID
+#   APPSTORE_PRIVATE_KEY 私钥内容（.p8 全文，含 BEGIN/END 行）
+# 注意 App 与键盘扩展共用 App Group group.com.zengji.aipinyin，签名时必须在你自己的
+# 开发者账号下存在同名的 App Group，否则键盘读不到词库。改 App Group 要同时改
+# platforms/ios/project.yml 与 platforms/ios/Shared/AppGroup.swift。
+
+name: iOS IPA
+
+on:
+  workflow_dispatch:
+    inputs:
+      configuration:
+        description: '构建配置。Release 不打完整词库（App 首次启动时下载）；Debug 会把 243 MB 词库打进 ipa'
+        type: choice
+        options: [Release, Debug]
+        default: Release
+  push:
+    # 推分支就跑一次，让「Swift 改完到底编不编得过」在推送当时就有答案。
+    # 只跟 ios-* 前缀：iOS 工程只在这些分支上（main 上没有 platforms/ios/project.yml，
+    # 跑了也会被下面的守卫步骤拦住）。
+    branches:
+      - 'ios-*'
+    tags:
+      - 'ios-v*'
+
+# 同一分支/标签上重复触发时，取消上一次还没跑完的构建（llama 编译很贵，不要堆着跑）
+concurrency:
+  group: ios-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: write
+
+jobs:
+  ipa:
+    # 部署目标是 iOS 26.0，需要 Xcode 26+，动态选择可用的 Xcode 26+
+    runs-on: macos-26
+    # 冷缓存时 llama.cpp 要编两份（真机 + 模拟器），留足时间
+    timeout-minutes: 120
+
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      LEXICON_VERSION: '2026.12.05'
+      LEXICON_URL: 'https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/releases/download/lexicon-2026.12.05/merged_lexicon-2026.12.05.bin.xz'
+      # 解压后（键盘 mmap 的那个文件）的 SHA-256，与 platforms/ios/Shared/LexiconCatalog.swift 里的 installedSHA256 一致
+      LEXICON_SHA256: 'b8e2c7d1b90558c501c931c29c0698bb0b53b5cea90d9d25c2d3a9ffa035d52a'
+      # 星语 Nova Lite：.novaplugin 就是 zip，里面 model.gguf 解压后即为进程内整句生成要用的裸 GGUF。
+      # 两个哈希分别锁插件包与包内模型，避免上游换包后悄悄换权重（评测成绩要可复现）。
+      NOVA_LITE_PLUGIN_URL: 'https://github.com/nova-ime/nova-model/releases/download/nova-1/nova-1-lite.novaplugin'
+      NOVA_LITE_PLUGIN_SHA256: 'a40a601db4da9eb63765c602923c8cc4dd00fbb4171413890bc9de6859d95206'
+      NOVA_LITE_GGUF_SHA256: '77e88db3a790baac8aad4b89c949b97cc134a18f65c6fe2198f769a9eed59bd6'
+      # 星语 v1 完整 gpt2.gguf（12 层，156 张量，含 ent/seg 附加头）：tree_lm 后端直接加载，
+      # 与 PC 同款前缀树，是准确率追平星语的关键。iOS 只内置这一份完整版，不再内置裁剪版——
+      # 裁剪版仅供 llama.cpp 回退路径用（默认不走 tree_lm 失败才回退），再内置一份要多占约 105MB。
+      # 哈希锁住上游权重，评测成绩才可复现。
+      NOVA_GPT2_URL: 'https://github.com/nova-ime/nova-model/releases/download/v1/gpt2.gguf'
+      NOVA_GPT2_RAW_SHA256: 'b72e0c8728e05454677373c700aba7860c8595c589d73b39683e3de2671708e3'
+      # 手动触发用弹窗里选的；打 tag 出包用 Release；分支推送用 Debug（不做 LTO / 剥离，编得快，
+      # 产物里还带完整词库，可以直接装机验证）
+      CONFIGURATION: ${{ inputs.configuration || (startsWith(github.ref, 'refs/tags/') && 'Release' || 'Debug') }}
+      HAS_SIGNING: ${{ startsWith(github.ref, 'refs/tags/ios-v') && secrets.APPSTORE_KEY_ID != '' && secrets.APPSTORE_ISSUER_ID != '' && secrets.APPSTORE_PRIVATE_KEY != '' && secrets.IOS_TEAM_ID != '' }}
+
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # 词库源码包和 llama 源码都在别的仓库里，但这里只需要本仓库的完整历史
+          fetch-depth: 1
+
+      # 本文件同时放在 main（默认分支）和 ios-shuangpin-migration 上：GitHub 只让默认分支上的
+      # 工作流出现「Run workflow」按钮，而 iOS 工程只在 ios-shuangpin-migration 上。
+      # 在 main 上直接跑会在后面报一堆看不懂的错，这里先拦住
+      - name: 确认分支上有 iOS 工程
+        run: |
+          if [ ! -f platforms/ios/project.yml ]; then
+            echo "error: 当前 ref（$GITHUB_REF_NAME）上没有 platforms/ios/project.yml。" >&2
+            echo "这个工作流要在 ios-shuangpin-migration 分支上运行：Run workflow 时把分支切到 ios-shuangpin-migration。" >&2
+            exit 1
+          fi
+          echo "分支 $GITHUB_REF_NAME 上的 iOS 版本：$(grep -m1 MARKETING_VERSION platforms/ios/project.yml | tr -d ' ')"
+
+      - name: 选择稳定 Xcode 与安装工具链
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import os, re
+          candidates = []
+          for path in Path('/Applications').glob('Xcode_*.app'):
+              match = re.fullmatch(r'Xcode_([0-9.]+)\.app', path.name)
+              if match:
+                  version = tuple(map(int, match[1].split('.')))
+                  if version >= (26,): candidates.append((version, str(path)))
+          if not candidates: raise SystemExit('Xcode 26+ is required')
+          with open(os.environ['GITHUB_ENV'], 'a') as env:
+              print('DEVELOPER_DIR=' + max(candidates)[1] + '/Contents/Developer', file=env)
+          PY
+          for tool in ninja cmake xcodegen; do
+            command -v "$tool" >/dev/null || brew install "$tool"
+          done
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+
+      - name: 打印工具链版本
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          cargo -V
+          rustc -V
+          cmake --version | head -1
+          ninja --version
+          xcodegen --version
+
+
+      # llama.cpp 的静态库。缓存键用 build_llama.sh 的内容哈希：脚本里写着固定提交号，
+      # 改提交号会自然换一个缓存。缓存里不含 build/ 目录（见下面 rm），只留源码和成品库
+      - name: 缓存 llama.cpp
+        id: cache-llama
+        uses: actions/cache@v4
+        with:
+          path: third_party/llama
+          key: llama-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVELOPER_DIR }}-${{ hashFiles('scripts/build_llama.sh') }}
+
+      - name: 编译 llama.cpp（缓存未命中时）
+        if: steps.cache-llama.outputs.cache-hit != 'true'
+        run: bash scripts/build_llama.sh ios ios-sim xcframework
+
+      # 无论命中与否都清掉中间产物，否则 post-job 保存缓存时会把几个 GB 的 build/ 一起塞进去
+      - name: 清理 llama.cpp 中间产物
+        run: rm -rf third_party/llama/build
+
+      - name: 校验 llama 产物
+        run: |
+          test -f third_party/llama/ImeLlama.xcframework/Info.plist
+          du -sh third_party/llama/ImeLlama.xcframework
+
+      - name: 缓存词库
+        id: cache-lexicon
+        uses: actions/cache@v4
+        with:
+          path: data/compiled/merged_lexicon.bin
+          key: lexicon-${{ env.LEXICON_VERSION }}
+
+      - name: 下载词库（缓存未命中时）
+        if: steps.cache-lexicon.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p data/compiled
+          curl -fL --connect-timeout 20 --max-time 300 --retry 4 --retry-all-errors --retry-max-time 600 -o "$RUNNER_TEMP/lexicon.bin.xz" "$LEXICON_URL"
+          # macOS 默认没有 xz 命令，用 python 的 lzma 解压
+          python3 - "$RUNNER_TEMP/lexicon.bin.xz" data/compiled/merged_lexicon.bin <<'PY'
+          import lzma, shutil, sys
+          with lzma.open(sys.argv[1], 'rb') as src, open(sys.argv[2], 'wb') as dst:
+              shutil.copyfileobj(src, dst, 1 << 20)
+          PY
+          rm -f "$RUNNER_TEMP/lexicon.bin.xz"
+
+      - name: 校验词库
+        run: |
+          set -euo pipefail
+          actual="$(shasum -a 256 data/compiled/merged_lexicon.bin | cut -d' ' -f1)"
+          echo "解压后 $actual"
+          if [ "$actual" != "$LEXICON_SHA256" ]; then
+            echo "error: 词库 SHA-256 与 LexiconCatalog.swift 里记录的不一致" >&2
+            exit 1
+          fi
+          du -h data/compiled/merged_lexicon.bin
+
+      # Nova Lite 的 GGUF 不进版本库（66MB），这里从星语模型仓库的 .novaplugin（zip）里取，
+      # 校验 SHA-256 后交给 build-rust.sh 拷进键盘 bundle。自签 / 无 App Group 时靠这份内置文件工作。
+      - name: 取星语 Nova Lite 模型（.novaplugin → model.gguf）
+        run: |
+          set -euo pipefail
+          curl -fL --connect-timeout 20 --max-time 300 --retry 4 --retry-all-errors --retry-max-time 600 -o "$RUNNER_TEMP/nova-1-lite.novaplugin" "$NOVA_LITE_PLUGIN_URL"
+          actual_plugin="$(shasum -a 256 "$RUNNER_TEMP/nova-1-lite.novaplugin" | cut -d' ' -f1)"
+          if [ "$actual_plugin" != "$NOVA_LITE_PLUGIN_SHA256" ]; then
+            echo "error: Nova Lite 插件包 SHA-256 不符（$actual_plugin）" >&2
+            exit 1
+          fi
+          python3 - "$RUNNER_TEMP/nova-1-lite.novaplugin" "$RUNNER_TEMP/nova-1-lite.gguf" "$NOVA_LITE_GGUF_SHA256" <<'PY'
+          import hashlib, sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              data = z.read('model.gguf')
+          if hashlib.sha256(data).hexdigest() != sys.argv[3]:
+              raise SystemExit('error: 包内 model.gguf SHA-256 不符')
+          if data[:4] != b'GGUF':
+              raise SystemExit('error: 包内 model.gguf 不是 GGUF')
+          with open(sys.argv[2], 'wb') as f:
+              f.write(data)
+          print('model.gguf', len(data), 'bytes')
+          PY
+          echo "NOVA_LITE_MODEL=$RUNNER_TEMP/nova-1-lite.gguf" >> "$GITHUB_ENV"
+          du -h "$RUNNER_TEMP/nova-1-lite.gguf"
+
+      # 星语 v1 完整 gpt2.gguf（12 层，156 张量，含 ent/seg 辅助头）：iOS 默认走 tree_lm
+      # 后端（完整张量直读，与 PC 同款前缀树），内置这一份即可。不再内置裁剪版（148 张量，
+      # 仅供 llama.cpp 回退用），省约 105MB 包体积；回退路径找不到裁剪版时会拒载，属已知取舍。
+      - name: 取星语 Nova-1 GPT-2 完整模型（v1 gpt2.gguf → 内置键盘）
+        run: |
+          set -euo pipefail
+          curl -fL --connect-timeout 20 --max-time 300 --retry 4 --retry-all-errors --retry-max-time 600 -o "$RUNNER_TEMP/gpt2.raw.gguf" "$NOVA_GPT2_URL"
+          actual_raw="$(shasum -a 256 "$RUNNER_TEMP/gpt2.raw.gguf" | cut -d' ' -f1)"
+          if [ "$actual_raw" != "$NOVA_GPT2_RAW_SHA256" ]; then
+            echo "error: 原始 gpt2.gguf SHA-256 不符（$actual_raw）" >&2
+            exit 1
+          fi
+          # 完整 156 张量版：tree_lm 后端专用（默认），保留原始文件名 nova-1-gpt2.gguf。
+          echo "NOVA_GPT2_MODEL=$RUNNER_TEMP/gpt2.raw.gguf" >> "$GITHUB_ENV"
+          du -h "$RUNNER_TEMP/gpt2.raw.gguf"
+
+      - name: 编译 Rust 引擎并打包 ImeFFI.xcframework
+        run: zsh platforms/ios/scripts/build-rust.sh
+
+
+      - name: 生成 Xcode 工程
+        working-directory: platforms/ios
+        run: |
+          xcodegen generate
+          ls -d AIPinyin.xcodeproj
+
+      - name: 在可用 iPhone 模拟器运行单元测试
+        working-directory: platforms/ios
+        continue-on-error: true
+        timeout-minutes: 20
+        run: |
+          set -euo pipefail
+          device=$(xcrun simctl list devices available -j | python3 -c '
+          import json,sys
+          devices=json.load(sys.stdin)["devices"]
+          print(next(d["udid"] for k in sorted(devices, reverse=True) if "iOS-" in k and int(k.split("iOS-")[1].split("-")[0]) >= 26 for d in devices[k] if d["name"].startswith("iPhone")))')
+          xcodebuild test -skipPackagePluginValidation -skipMacroValidation \
+            -project AIPinyin.xcodeproj -scheme AIPinyin -only-testing:AIPinyinTests \
+            -destination "platform=iOS Simulator,id=$device" CODE_SIGNING_ALLOWED=NO
+
+      - name: 写入 App Store Connect API Key
+        if: env.HAS_SIGNING == 'true'
+        env:
+          APPSTORE_PRIVATE_KEY: ${{ secrets.APPSTORE_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/asc"
+          printf '%s\n' "$APPSTORE_PRIVATE_KEY" > "$RUNNER_TEMP/asc/AuthKey.p8"
+          chmod 600 "$RUNNER_TEMP/asc/AuthKey.p8"
+
+      - name: 归档（未签名）
+        if: env.HAS_SIGNING != 'true'
+        run: |
+          set -euo pipefail
+          xcodebuild archive -skipPackagePluginValidation -skipMacroValidation \
+            -project platforms/ios/AIPinyin.xcodeproj \
+            -scheme AIPinyin \
+            -configuration "$CONFIGURATION" \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/AIPinyin.xcarchive \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            | tee "$RUNNER_TEMP/archive.log"
+
+      - name: 归档（自动签名）
+        if: env.HAS_SIGNING == 'true'
+        env:
+          IOS_TEAM_ID: ${{ secrets.IOS_TEAM_ID }}
+          APPSTORE_KEY_ID: ${{ secrets.APPSTORE_KEY_ID }}
+          APPSTORE_ISSUER_ID: ${{ secrets.APPSTORE_ISSUER_ID }}
+        run: |
+          set -euo pipefail
+          xcodebuild archive -skipPackagePluginValidation -skipMacroValidation \
+            -project platforms/ios/AIPinyin.xcodeproj \
+            -scheme AIPinyin \
+            -configuration "$CONFIGURATION" \
+            -destination 'generic/platform=iOS' \
+            -archivePath build/AIPinyin.xcarchive \
+            -allowProvisioningUpdates \
+            -authenticationKeyPath "$RUNNER_TEMP/asc/AuthKey.p8" \
+            -authenticationKeyID "$APPSTORE_KEY_ID" \
+            -authenticationKeyIssuerID "$APPSTORE_ISSUER_ID" \
+            DEVELOPMENT_TEAM="$IOS_TEAM_ID" \
+            CODE_SIGN_STYLE=Automatic \
+            | tee "$RUNNER_TEMP/archive.log"
+
+      - name: 打成 ipa
+        id: package
+        run: |
+          set -euo pipefail
+          APP="build/AIPinyin.xcarchive/Products/Applications/AIPinyin.app"
+          test -d "$APP" || { echo "error: 没有 $APP" >&2; find build -maxdepth 5 >&2; exit 1; }
+
+          VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Info.plist")"
+          BUILD="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Info.plist")"
+          if [ "$HAS_SIGNING" = "true" ]; then SUFFIX="signed"; else SUFFIX="unsigned"; fi
+          NAME="AIPinyin-${VERSION}-${BUILD}-${CONFIGURATION}-${SUFFIX}"
+
+          # ipa 就是一个含 Payload/ 的 zip。用 ditto 而不是 zip：它会保留 .app 里的符号链接和扩展属性
+          OUT="$PWD/build"
+          rm -rf "$OUT/ipa" && mkdir -p "$OUT/ipa/Payload"
+          cp -R "$APP" "$OUT/ipa/Payload/"
+          ( cd "$OUT/ipa" && ditto -c -k --sequesterRsrc --keepParent Payload "$OUT/$NAME.ipa" )
+
+          echo "name=$NAME" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          du -h "build/$NAME.ipa"
+
+          # 确认扩展和 Aux 框架都在包里
+          unzip -l "build/$NAME.ipa" | grep -E 'PlugIns/|Frameworks/AIPinyinAux' || {
+            echo "error: ipa 里没有键盘扩展或 AIPinyinAux.framework" >&2; exit 1; }
+
+      - name: 上传 ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.package.outputs.name }}
+          path: build/${{ steps.package.outputs.name }}.ipa
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: 归档日志
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: archive-log
+          path: ${{ runner.temp }}/archive.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: 挂到 tag 的 release 上
+        if: startsWith(github.ref, 'refs/tags/ios-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF#refs/tags/}"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "$TAG" --generate-notes
+          gh release upload "$TAG" "build/${{ steps.package.outputs.name }}.ipa" --clobber

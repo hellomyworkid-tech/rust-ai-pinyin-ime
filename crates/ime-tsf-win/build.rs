@@ -10,7 +10,39 @@ use std::path::PathBuf;
 
 const RT_ICON: u32 = 3;
 const RT_GROUP_ICON: u32 = 14;
+const RT_MANIFEST: u32 = 24;
 const LANG_NEUTRAL: u32 = 0;
+
+/// 进程清单。除了常规信息，关键是 `gdiScaling`：
+///
+/// 这个进程是 DPI 未感知的（候选框和状态栏沿用原来的坐标体系，不做手工换算）。
+/// 未感知的窗口在高缩放下会被 DWM 当成一张 96 DPI 的位图整体拉伸，文字因此发虚 ——
+/// 用户看到的「候选栏不够清晰」就是它。
+///
+/// 打开 `gdiScaling` 之后，缩放交给 GDI 子系统：坐标空间放大到物理像素，
+/// 文字按目标尺寸重新栅格化（而不是插值放大），圆角矩形等图元也在物理像素上画。
+/// 代码一行不用改 —— 所有坐标、`GetSystemMetrics`、鼠标消息仍然是虚拟化的那一套。
+///
+/// 设置窗不受影响：它是建在 PER_MONITOR_AWARE_V2 线程上下文里的，
+/// 窗口自身的 DPI 感知优先，`gdiScaling` 只管未感知的窗口。
+const APP_MANIFEST: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0">
+  <assemblyIdentity type="win32" name="RustAiPinyinIme.GlobalService" version="1.0.0.0" processorArchitecture="amd64"/>
+  <application xmlns="urn:schemas-microsoft-com:asm.v3">
+    <windowsSettings>
+      <dpiAware xmlns="http://schemas.microsoft.com/SMI/2005/WindowsSettings">false</dpiAware>
+      <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">unaware</dpiAwareness>
+      <gdiScaling xmlns="http://schemas.microsoft.com/SMI/2017/WindowsSettings">true</gdiScaling>
+    </windowsSettings>
+  </application>
+  <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
+    <application>
+      <!-- Windows 10 / 11 -->
+      <supportedOS Id="{8e0f7a12-bfb3-4fe8-b9a5-48fd50a15a9a}"/>
+    </application>
+  </compatibility>
+</assembly>
+"#;
 
 struct IconImage {
     width: u8,
@@ -226,6 +258,14 @@ fn main() {
         ty: RT_GROUP_ICON,
         id: 1,
         data: group,
+    });
+
+    // 进程清单（ID 必须是 1）。链接器合并 .rsrc 后，PE 里就有了资源形式的内嵌清单，
+    // 不需要额外的外部 .manifest 文件
+    leaves.push(Leaf {
+        ty: RT_MANIFEST,
+        id: 1,
+        data: APP_MANIFEST.as_bytes().to_vec(),
     });
 
     let (section, relocs) = build_rsrc_section(&leaves);

@@ -1,0 +1,21 @@
+LIBRARY nova_tree_shim
+EXPORTS
+    nova_tree_abi_version
+    nova_tree_load
+    nova_tree_free
+    nova_tree_reset
+    nova_tree_release_context
+    nova_tree_epoch
+    nova_tree_vocab_size
+    nova_tree_head_dim
+    nova_tree_max_pos
+    nova_tree_token
+    nova_tree_token_id
+    nova_tree_begin
+    nova_tree_root
+    nova_tree_free_session
+    nova_tree_append
+    nova_tree_logprob
+    nova_tree_has_ent
+    nova_tree_has_seg
+    nova_tree_set_cancel
