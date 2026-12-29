@@ -975,6 +975,41 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertFalse(predictions.isHidden)
     }
 
+    /// 「恢复语音」夹在联想和麦克风之间，联想照常显示；展开快捷设置时让开
+    func testHeldVoicePillSitsBetweenPredictionsAndVoiceButton() throws {
+        for width in [375, 390, 393, 402, 420, 430, 440] as [CGFloat] {
+            let toolbar = IdleToolbarView(frame: CGRect(x: 0, y: 0, width: width, height: 50))
+            func button(_ label: String) throws -> UIButton {
+                try XCTUnwrap(toolbar.subviews.compactMap { $0 as? UIButton }.first { $0.accessibilityLabel == label })
+            }
+            var taps = 0
+            toolbar.onRestoreHeldVoice = { taps += 1 }
+            toolbar.setVoiceControl(visible: true, active: false)
+            toolbar.setIdlePredictions(["攻势", "权利", "记忆"])
+            let pill = try button("恢复未上屏的语音")
+            XCTAssertTrue(pill.isHidden)
+
+            toolbar.setHeldVoiceVisible(true)
+            toolbar.layoutIfNeeded()
+            let predictions = try XCTUnwrap(toolbar.subviews.first { $0.accessibilityIdentifier == "idlePredictionScroll" })
+            XCTAssertFalse(pill.isHidden)
+            XCTAssertFalse(predictions.isHidden)
+            XCTAssertGreaterThan(predictions.frame.width, 60, "\(width)")
+            XCTAssertLessThanOrEqual(predictions.frame.maxX, pill.frame.minX, "\(width)")
+            XCTAssertLessThanOrEqual(pill.frame.maxX, try button("语音输入").frame.minX, "\(width)")
+            XCTAssertGreaterThanOrEqual(pill.frame.width, try XCTUnwrap(pill.titleLabel).intrinsicContentSize.width)
+            pill.sendActions(for: .touchUpInside)
+            XCTAssertEqual(taps, 1)
+
+            toolbar.setPanelOpen(true)
+            XCTAssertTrue(pill.isHidden)
+            toolbar.setPanelOpen(false)
+            XCTAssertFalse(pill.isHidden)
+            toolbar.setHeldVoiceVisible(false)
+            XCTAssertTrue(pill.isHidden)
+        }
+    }
+
     /// 每条提示在每种宽度的手机上都放得下，不会截断；关不掉的提示没有 ×
     func testNoticeTextFitsOnEveryPhone() throws {
         let lexicon = [LexiconCatalog.current], model = ModelCatalog.all[0]

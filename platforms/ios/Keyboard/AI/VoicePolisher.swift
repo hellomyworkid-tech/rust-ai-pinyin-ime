@@ -511,7 +511,10 @@ final class FallbackVoicePolisher: VoicePolishing {
             await running.task.value(until: timing.deadline)
         }
         for unit in units where finished[unit] == nil && timing.deadline > .now && !Task.isCancelled {
-            finished[unit] = await polishWithModels(unit, timing: timing)
+            let result = await polishWithModels(unit, timing: timing)
+            // 等的时候被取消（语音被打断）：endDictation() 已经清空过，这次凑合的结果不能再写回去顶替下一次
+            guard !Task.isCancelled else { break }
+            finished[unit] = result
         }
         let late = units.count { finished[$0] == nil }
         Self.logger.info("voice_polish_chain units=\(units.count) ahead=\(ahead) late=\(late)")

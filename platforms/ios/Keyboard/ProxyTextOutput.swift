@@ -3,6 +3,8 @@ import UIKit
 /// 把 TextOutput 接到 UIInputViewController 的 textDocumentProxy 上
 final class ProxyTextOutput: TextOutput {
     private weak var controller: UIInputViewController?
+    /// 键盘往输入框里写字之前调用
+    var willInsert: (() -> Void)?
 
     init(controller: UIInputViewController) {
         self.controller = controller
@@ -17,7 +19,10 @@ final class ProxyTextOutput: TextOutput {
     }
 
     func insertText(_ text: String) {
-        MainActor.assumeIsolated { controller?.textDocumentProxy.insertText(text) }
+        MainActor.assumeIsolated {
+            willInsert?()
+            controller?.textDocumentProxy.insertText(text)
+        }
     }
 
     func deleteBackward() {

@@ -591,6 +591,17 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
                 finishEnabled: true,
                 hint: "已暂停 · 点继续或右上角发送"
             )
+        case .interrupted(let failure):
+            showRecordingUI(
+                pauseSymbol: "play.fill",
+                pauseEnabled: true,
+                pauseProminent: true,
+                waveMode: .paused,
+                dotColor: KeyboardTheme.voicePausedDot,
+                finishSymbol: "arrow.up",
+                finishEnabled: true,
+                hint: failure == nil ? "录音已中断 · 点继续或右上角发送" : "后面的话没有录上 · 点继续或右上角发送"
+            )
         case .finalizing:
             showRecordingUI(
                 pauseSymbol: "waveform",
@@ -677,7 +688,7 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
             KeyboardSymbolCache.image(named: pauseSymbol, pointSize: isLandscape ? 13 : 15, weight: .semibold),
             for: .normal
         )
-        pauseButton.accessibilityLabel = state.phase == .paused ? "继续录音" : "暂停录音"
+        pauseButton.accessibilityLabel = state.phase.waitsToContinue ? "继续录音" : "暂停录音"
 
         waveformView.setMode(waveMode)
         statusDotView.backgroundColor = dotColor

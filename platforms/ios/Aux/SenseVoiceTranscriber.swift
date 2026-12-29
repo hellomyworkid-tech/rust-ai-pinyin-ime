@@ -445,9 +445,10 @@ final class SenseVoiceTranscriber {
     }
 
     func cancel() async {
+        // 正在收尾时也要停：排着的解码不再跑，收尾那边会自己释放
+        runtime.markCancelled()
         guard !isFinished else { return }
         isFinished = true
-        runtime.markCancelled()
         chunker.reset()
         span = OpenSpan()
         decodeTailTask?.cancel()

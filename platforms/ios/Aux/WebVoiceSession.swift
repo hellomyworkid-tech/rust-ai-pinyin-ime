@@ -240,6 +240,8 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
     private var isDrainingJS = false
     private var activeEngineKind: VoiceEngineKind = .apple
     private var transcriber: (any VoiceStreamingTranscribing)?
+    /// 正在收尾的识别器：收尾途中取消，让 SenseVoice 停下、放掉内存（Apple 的识别收尾时取消不了，会自己收完）
+    private var finishingTranscriber: (any VoiceStreamingTranscribing)?
     private var prepareTask: Task<Void, Never>?
     private var maxDurationTimer: Timer?
     private var currentMaxDuration: TimeInterval = 180
@@ -445,6 +447,7 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
         guard generation == gen, isActive, isFinishing, !isDrainingJS else { return }
         if let activeTranscriber = transcriber {
             transcriber = nil
+            finishingTranscriber = activeTranscriber
             let engineName = activeEngineKind == .senseVoice ? "senseVoice" : "apple"
             let rxPackets = receivedPCMPackets
             let rxSamples = receivedPCMSamples
@@ -454,7 +457,9 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
             let trackInfo = trackSettingsSummary
             Task { @MainActor [weak self] in
                 let outcome = await activeTranscriber.finishWithOutcome()
-                guard let self, self.generation == gen else { return }
+                guard let self else { return }
+                if self.finishingTranscriber === activeTranscriber { self.finishingTranscriber = nil }
+                guard self.generation == gen else { return }
                 let resolvedStatus: VoiceFinishStatus
                 if outcome.transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && rxSamples == 0 {
                     resolvedStatus = .noAudioCaptured
@@ -586,9 +591,10 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
         if notifyJS {
             webView?.evaluateJavaScript("window.__aipyStop && window.__aipyStop()", completionHandler: nil)
         }
-        if let activeTranscriber = transcriber {
+        if let active = transcriber ?? finishingTranscriber {
             transcriber = nil
-            Task { await activeTranscriber.cancel() }
+            finishingTranscriber = nil
+            Task { await active.cancel() }
         }
     }
 

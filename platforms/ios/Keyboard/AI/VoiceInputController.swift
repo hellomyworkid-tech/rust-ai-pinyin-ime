@@ -91,13 +91,23 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         case paused
         case finalizing
         case polishing
+        /// 录音已经停了，文字还在，等用户继续、完成或取消。有值表示录音没能进行下去
+        case interrupted(VoiceFailure?)
         case failed(VoiceFailure)
 
-        /// 从开始收音到文字上屏（或取消、失败）之前
+        /// 从开始收音到文字上屏（或取消、失败、被打断）之前。被打断后不知道要等多久，先放掉整理用的模型
         var isDictating: Bool {
             switch self {
             case .preparing, .listening, .paused, .finalizing, .polishing: true
-            case .idle, .failed: false
+            case .idle, .interrupted, .failed: false
+            }
+        }
+
+        /// 录音停着，点一下就接着录
+        var waitsToContinue: Bool {
+            switch self {
+            case .paused, .interrupted: true
+            default: false
             }
         }
     }
@@ -130,6 +140,8 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     private let polishEnabled: () -> Bool
     private let asrMode: () -> IMESettings.VoiceASRMode
     private let senseVoiceModelPath: () -> String?
+    /// 被打断后最多等识别收尾这么久，过了就留下已经显示的文字
+    private let keepResultLimit: Duration
     private var session: AuxVoiceSession?
     private var polishGeneration: UInt64 = 0
     private var polishTask: Task<Void, Never>?
@@ -142,6 +154,11 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
     private var listeningSegmentStart: Date?
     private var accumulatedListeningTime: TimeInterval = 0
     private var pendingPartialNotice: String?
+    /// 开始这次录音之前就有的文字（被打断后接着说）
+    private var keptText = ""
+    /// 说话时被打断：识别收尾以后留着文字，不上屏
+    private var keepsResult = false
+    private var keepResultTask: Task<Void, Never>?
 
     private(set) var phase: Phase = .idle {
         didSet {
@@ -150,7 +167,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
                 polishAheadTask?.cancel()
                 polishAheadTask = nil
             }
-            // 不管怎么结束（上屏、取消、失败），都放掉模型占的内存
+            // 不管怎么结束（上屏、取消、失败、被打断），都放掉模型占的内存
             if oldValue.isDictating, !phase.isDictating { polisher?.endDictation() }
         }
     }
@@ -181,7 +198,8 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         senseVoiceModelPath: @escaping () -> String? = {
             let model = VoiceASRModelCatalog.defaultModel
             return model.isDownloaded ? model.localURL?.path : nil
-        }
+        },
+        keepResultLimit: Duration = .seconds(3)
     ) {
         self.makeSession = makeSession
         self.availableMemory = availableMemory
@@ -193,17 +211,24 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         self.polishEnabled = polishEnabled
         self.asrMode = asrMode
         self.senseVoiceModelPath = senseVoiceModelPath
+        self.keepResultLimit = keepResultLimit
         super.init()
     }
 
     func begin(hasFullAccess: Bool) {
+        resetElapsedClock()
+        transcript = ""
+        keptText = ""
         guard hasFullAccess else {
-            transcript = ""
-            phase = .failed(.noFullAccess)
-            onChange?()
+            fail(.noFullAccess)
             return
         }
+        startRecording()
+    }
 
+    /// 开始录音。已有的文字（被打断后接着说）留着，新说的接在后面
+    private func startRecording() {
+        keptText = transcript
         let mode = asrMode()
         activeASRMode = mode
 
@@ -216,17 +241,13 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             if !canKeepModel() || shortOfMemory() {
                 evictHeavyModels()
                 if shortOfMemory() {
-                    transcript = ""
-                    phase = .failed(.lowMemory)
-                    onChange?()
+                    fail(.lowMemory)
                     return
                 }
             }
         case .senseVoice:
             guard let path = senseVoiceModelPath(), !path.isEmpty else {
-                transcript = ""
-                phase = .failed(.senseVoiceModelNotInstalled)
-                onChange?()
+                fail(.senseVoiceModelNotInstalled)
                 return
             }
             resolvedModelPath = path
@@ -237,9 +258,7 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             }
             let afterEvict = availableMemory()
             if afterEvict > 0 && afterEvict < Self.senseVoiceMinRequiredBytes {
-                transcript = ""
-                phase = .failed(.senseVoiceLowMemory)
-                onChange?()
+                fail(.senseVoiceLowMemory)
                 return
             }
         }
@@ -251,21 +270,13 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             session = created
             activeSession = created
         } else {
-            transcript = ""
-            phase = .failed(.other("语音组件加载失败"))
-            onChange?()
+            fail(.other("语音组件加载失败"))
             return
         }
 
-        if polishEnabled(), let polisher {
-            availabilityRefreshTask?.cancel()
-            availabilityRefreshTask = Task { _ = await polisher.refreshAvailability() }
-        }
-
-        resetElapsedClock()
+        refreshPolisherAvailability()
         pendingPartialNotice = nil
         finishRequestedAt = nil
-        transcript = ""
         phase = .preparing
         // 先通知界面展示语音面板并挂载 captureView，再启动隐藏 WKWebView 收音
         onChange?()
@@ -277,6 +288,24 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             engineMode: engineKind.rawValue,
             modelPath: resolvedModelPath
         )
+    }
+
+    private func refreshPolisherAvailability() {
+        guard polishEnabled(), let polisher else { return }
+        availabilityRefreshTask?.cancel()
+        availabilityRefreshTask = Task { _ = await polisher.refreshAvailability() }
+    }
+
+    /// 出错也不丢已有的文字：有字就停在「已中断」，没有才显示出错卡片
+    private func fail(_ failure: VoiceFailure) {
+        if transcript.isEmpty {
+            resetElapsedClock()
+            phase = .failed(failure)
+        } else {
+            pauseElapsedClock()
+            phase = .interrupted(failure)
+        }
+        onChange?()
     }
 
     func togglePause() {
@@ -291,6 +320,8 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             resumeElapsedClock()
             session?.setPaused(false)
             onChange?()
+        case .interrupted:
+            startRecording()
         default:
             break
         }
@@ -320,6 +351,11 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
                 onNotice?(notice)
             }
             onChange?()
+        case .interrupted:
+            finishRequestedAt = .now
+            let notice = pendingPartialNotice
+            pendingPartialNotice = nil
+            conclude(correct(transcript), notice: notice)
         case .failed:
             resetElapsedClock()
             pendingPartialNotice = nil
@@ -341,6 +377,10 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         polishTask?.cancel()
         polishTask = nil
         pendingPartialNotice = nil
+        keepsResult = false
+        keepResultTask?.cancel()
+        keepResultTask = nil
+        keptText = ""
         resetElapsedClock()
         session?.cancel()
         guard phase != .idle || !transcript.isEmpty else { return }
@@ -354,6 +394,80 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         availabilityRefreshTask = nil
         cancel()
         session = nil
+    }
+
+    // MARK: - 被打断
+
+    /// 宿主失活（下拉控制中心、通知中心，切走应用）：停止录音，文字留在面板上，不上屏。
+    /// 第一次请求麦克风权限时弹出的系统窗口也会走到这里，所以准备阶段不动
+    func hostWillResignActive() {
+        switch phase {
+        case .listening, .paused:
+            pauseElapsedClock()
+            keepResult()
+            phase = .finalizing
+            onChange?()
+            session?.finish()
+        case .finalizing:
+            if !keepsResult { keepResult() }
+        case .polishing:
+            polishGeneration &+= 1
+            polishTask?.cancel()
+            polishTask = nil
+            phase = .interrupted(nil)
+            onChange?()
+        case .failed:
+            cancel()
+        case .idle, .preparing, .interrupted:
+            break
+        }
+    }
+
+    private func keepResult() {
+        keepsResult = true
+        keepResultTask?.cancel()
+        keepResultTask = Task { [weak self, keepResultLimit] in
+            try? await Task.sleep(for: keepResultLimit)
+            guard let self, !Task.isCancelled else { return }
+            session?.cancel()
+            endKeeping("")
+        }
+    }
+
+    /// `text` 为空表示没有等到最后的结果：留着已经显示的
+    private func endKeeping(_ text: String) {
+        keepsResult = false
+        keepResultTask?.cancel()
+        keepResultTask = nil
+        if !text.isEmpty { transcript = text }
+        if transcript.isEmpty {
+            resetElapsedClock()
+            phase = .idle
+        } else {
+            phase = .interrupted(nil)
+        }
+        onChange?()
+    }
+
+    /// 键盘收起或换了输入框：交出已识别的文字，结束这次语音
+    func endKeepingText() -> String? {
+        let text = transcript
+        cancel()
+        return text.isEmpty ? nil : text
+    }
+
+    /// 接回之前留下的文字。不开麦克风，等用户点继续或完成
+    func restore(_ text: String) {
+        guard phase == .idle, !text.isEmpty else { return }
+        activeASRMode = asrMode()
+        resetElapsedClock()
+        pendingPartialNotice = nil
+        keptText = ""
+        transcript = text
+        phase = .interrupted(nil)
+        // 新的控制器里整理器还不知道本地模型能不能用：现在就问，免得接回来的文字不经整理直接上屏
+        refreshPolisherAvailability()
+        onChange?()
     }
 
     // MARK: - 录制计时
@@ -404,11 +518,16 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
 
     private var acceptsSessionCallbacks: Bool {
         switch phase {
-        case .idle, .failed, .polishing:
+        case .idle, .failed, .polishing, .interrupted:
             return false
         case .preparing, .listening, .paused, .finalizing:
             return true
         }
+    }
+
+    /// 接在被打断之前的文字后面。中文之间多出来的空格由规范化去掉
+    private func afterKept(_ text: String) -> String {
+        keptText.isEmpty ? text : keptText + " " + text
     }
 
     func voiceSessionDidBeginListening() {
@@ -421,14 +540,16 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
 
     func voiceSessionDidUpdateTranscript(settled: String, pending: String) {
         guard acceptsSessionCallbacks else { return }
+        let settled = afterKept(settled)
         transcript = VoiceTextNormalizer.normalize(settled + pending)
         onChange?()
         latestTranscript = (settled, pending)
-        guard polishAheadTask == nil, let polisher, polishEnabled() else { return }
+        guard !keepsResult, polishAheadTask == nil, let polisher, polishEnabled() else { return }
         polishAheadTask = Task { [weak self] in
             try? await Task.sleep(for: Self.polishAheadInterval)
             guard let self, !Task.isCancelled else { return }
             polishAheadTask = nil
+            guard !keepsResult else { return }
             let (settled, pending) = latestTranscript
             // 和说完时整理的是同一份文字（规范化、按个人词库纠错之后），整理好的句子才接得上
             let text = correct(VoiceTextNormalizer.normalize(settled + pending))
@@ -448,12 +569,24 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
 
     func voiceSessionDidFinish(transcript text: String, status: Int) {
         guard acceptsSessionCallbacks else { return }
-        resetElapsedClock()
         let finishStatus = VoiceFinishStatus(rawValue: status) ?? .ok
-        let base = correct(VoiceTextNormalizer.normalize(text))
-        guard !base.isEmpty else {
+        let heard = VoiceTextNormalizer.normalize(text)
+        let full = VoiceTextNormalizer.normalize(afterKept(text))
+        let partialNotice = (finishStatus == .partialRecognitionFailure) ? "部分语音片段未识别" : nil
+        if keepsResult {
+            pendingPartialNotice = partialNotice
+            endKeeping(heard.isEmpty ? "" : full)
+            return
+        }
+        let base = correct(full)
+        // 这次录音显示过字、最后却没有结果：也算出错，不能只上屏之前留下的那段
+        let lostShownText = heard.isEmpty && transcript != keptText
+        // 接着说的这一段没有收到声音，或识别、音频处理失败了（还没显示过字）：也要让用户知道，不能悄悄只上屏前一段
+        let recordingFailed = heard.isEmpty
+            && (finishStatus == .nativeRecognitionFailed || finishStatus == .audioProcessingFailed
+                || finishStatus == .noAudioCaptured)
+        guard !base.isEmpty, !lostShownText, !recordingFailed else {
             pendingPartialNotice = nil
-            transcript = ""
             let emptyFailure: VoiceFailure
             switch finishStatus {
             case .noAudioCaptured:
@@ -467,12 +600,15 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
             case .noValidText, .ok, .partialRecognitionFailure:
                 emptyFailure = .noValidText
             }
-            phase = .failed(emptyFailure)
-            onChange?()
+            fail(emptyFailure)
             return
         }
+        conclude(base, notice: partialNotice)
+    }
 
-        let partialNotice = (finishStatus == .partialRecognitionFailure) ? "部分语音片段未识别" : nil
+    /// 录音和识别都结束了：该整理的整理，然后上屏
+    private func conclude(_ base: String, notice partialNotice: String?) {
+        resetElapsedClock()
         let contentLen = VoicePolishGuard.contentCount(base)
 
         if polishEnabled(),
@@ -541,7 +677,6 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
 
     func voiceSessionDidFail(code: Int, message: String) {
         guard acceptsSessionCallbacks else { return }
-        resetElapsedClock()
         let failure: VoiceFailure
         switch VoiceErrorCode(rawValue: code) {
         case .unsupported:
@@ -555,7 +690,6 @@ final class VoiceInputController: NSObject, AuxVoiceSessionDelegate {
         case .captureFailed, .recognitionFailed, .webContentTerminated, .none:
             failure = .other(message)
         }
-        phase = .failed(failure)
-        onChange?()
+        if keepsResult { endKeeping("") } else { fail(failure) }
     }
 }

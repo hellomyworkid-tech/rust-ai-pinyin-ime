@@ -50,6 +50,29 @@ final class VoicePolisherChainTests: XCTestCase {
         XCTAssertTrue(done(), what, line: line)
     }
 
+    /// 整理到一半被取消（语音被打断）：这次凑合的结果不能留下来，下一次还要问模型
+    func testCancelledPolishLeavesNothingBehind() async {
+        let apple = StubModel(available: true)
+        let local = StubModel(available: false)
+        let chain = FallbackVoicePolisher(apple: apple, local: local)
+        let text = "嗯那个我明天，不对，后天下午三点到"
+        // 像真的模型那样：被取消就算失败
+        apple.answer = { _, _ in
+            try? await Task.sleep(for: .seconds(5))
+            return .failed
+        }
+        let first = Task { await chain.polish(text) }
+        await wait("第一次整理问到了模型") { apple.calls.count == 1 }
+        first.cancel()
+        chain.endDictation()
+        _ = await first.value
+
+        apple.answer = { _, _ in .polished("我后天下午三点到。") }
+        let out = await chain.polish(text)
+        XCTAssertEqual(apple.calls.count, 2)
+        XCTAssertEqual(out, "我后天下午三点到。")
+    }
+
     func testFallbackUsesAppleWhenAvailableAndAccepted() async {
         let apple = StubModel(available: true, result: "我后天下午三点到。")
         let local = StubModel(available: true, result: "不应该走到本地")

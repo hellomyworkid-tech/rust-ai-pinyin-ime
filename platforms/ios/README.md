@@ -39,6 +39,7 @@ Keyboard/
     KeyboardLayout.swift / KeyboardGeometry.swift / GridPacking.swift   键位、排布、候选网格排法
     ShiftState.swift / FieldTraits.swift / CompositionModel.swift
     PendingCompositionStore.swift 按 documentIdentifier 暂存未完成组合快照（切应用、截图、收起键盘后回到同一输入框继续选字）
+    HeldDictations.swift         被打断、还没上屏的语音文字：只在内存里，按输入框类型和光标前的文字认回，给「恢复语音」按钮用
     KeyboardNotice.swift         空闲时该不该提示：没有完整词库、词库或本地模型有新版；点 × 忽略的版本
   AI/
     ChoiceModel.swift            选词模型协议（测试里换假模型）

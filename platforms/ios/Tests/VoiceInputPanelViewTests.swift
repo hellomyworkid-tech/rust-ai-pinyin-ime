@@ -107,7 +107,7 @@ final class VoiceInputPanelViewTests: XCTestCase {
         panel.apply(.init(phase: .listening, transcript: text))
         panel.layoutIfNeeded()
         let whileListening = panel.transcriptMaxOffsetY
-        for phase in [VoiceInputController.Phase.paused, .finalizing] {
+        for phase in [VoiceInputController.Phase.paused, .finalizing, .interrupted(nil)] {
             panel.apply(.init(phase: phase, transcript: text))
             panel.layoutIfNeeded()
             XCTAssertGreaterThan(panel.transcriptMaxOffsetY, whileListening, "\(phase)：文字区应当变矮")
@@ -162,6 +162,40 @@ final class VoiceInputPanelViewTests: XCTestCase {
             XCTAssertEqual(panel.displayedTranscriptText, "已暂停录音")
             XCTAssertEqual(panel.displayedTimerText, "1:05")
             XCTAssertTrue(panel.displayedHintText.contains("已暂停"))
+        }
+    }
+
+    /// 被打断或后半段没录上：字还在，能接着说，也能直接发送；说明一行放得下
+    func testInterruptedKeepsTheTextAndOffersContinueAndFinish() throws {
+        let text = "明天下午三点在公司开会"
+        for (failure, hint) in [
+            (nil, "录音已中断 · 点继续或右上角发送"),
+            (.noSpeechDetected, "后面的话没有录上 · 点继续或右上角发送"),
+        ] as [(VoiceInputController.VoiceFailure?, String)] {
+            let panel = VoiceInputPanelView(frame: CGRect(x: 0, y: 0, width: 375, height: 266))
+            var tapped: [String] = []
+            panel.onTogglePause = { tapped.append("继续") }
+            panel.onFinish = { tapped.append("完成") }
+            panel.apply(.init(phase: .interrupted(failure), transcript: text, elapsedSeconds: 65))
+            panel.layoutIfNeeded()
+
+            XCTAssertEqual(panel.displayedTranscriptText, text)
+            XCTAssertEqual(panel.displayedHintText, hint)
+            XCTAssertEqual(panel.displayedTimerText, "1:05")
+            XCTAssertFalse(panel.isRetryButtonVisible)
+
+            let label = try XCTUnwrap(Self.find(UILabel.self, in: panel) { $0.text == hint })
+            XCTAssertFalse(label.isHidden)
+            XCTAssertGreaterThanOrEqual(label.frame.width, (hint as NSString).size(withAttributes: [.font: label.font!]).width)
+
+            let resume = try XCTUnwrap(Self.find(UIButton.self, in: panel) { $0.accessibilityLabel == "继续录音" })
+            let finish = try XCTUnwrap(Self.find(UIButton.self, in: panel) { $0.accessibilityLabel == "完成并上屏" })
+            for button in [resume, finish] {
+                XCTAssertTrue(button.isEnabled)
+                XCTAssertFalse(button.isHidden)
+                button.sendActions(for: .touchUpInside)
+            }
+            XCTAssertEqual(tapped, ["继续", "完成"])
         }
     }
 

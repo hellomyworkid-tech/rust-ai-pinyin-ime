@@ -95,6 +95,10 @@ final class KeyboardViewController: UIInputViewController {
             } else {
                 self.pendingVoiceOriginal = nil
             }
+            // 新说的一段写进了这个输入框：开始说话时这里认得出的、还留着的那些不再给（它们只由「恢复语音」接回）。
+            // 从「恢复语音」接回来的一段上屏时这个集合是空的：用户刚用过按钮，别的留着的照常给
+            self.declinedHeldVoice.formUnion(self.declinesOnCommit)
+            self.declinesOnCommit = []
             self.input.commitVoiceTranscript(text)
             if self.isVisible {
                 self.aiStorage?.restoreLocalModelIfYielded()
@@ -115,24 +119,129 @@ final class KeyboardViewController: UIInputViewController {
     private var temporaryNotice: String?
     private var temporaryNoticeClearTask: Task<Void, Never>?
     /// 刚刚通过语音整理上屏的文本与整理前原文；仅在下一次输入/切换输入框/点击还原前保留，供工具栏一键还原
-    private var pendingVoiceOriginal: (committed: String, original: String)?
+    private var pendingVoiceOriginal: (committed: String, original: String)? {
+        didSet {
+            voiceOriginalDisturbed = false
+            voiceOriginalSetAt = ProcessInfo.processInfo.systemUptime
+        }
+    }
+    /// 上屏以后宿主那边动过文字或光标，而且当时光标前读不到完整的那段上屏文字。
+    /// 长文只读得到末尾一段，前半段有没有被改过看不出来，所以这之后不再只凭末尾还原
+    private var voiceOriginalDisturbed = false
+    private var voiceOriginalSetAt: TimeInterval = 0
+    /// 有的宿主会把键盘自己写的字也报一遍，而且先报一次旧的上下文：刚上屏的这段时间里的通知不算
+    private static let voiceOriginalEchoWindow: TimeInterval = 0.5
+
+    /// 宿主报告同一个输入框里文字或光标变了
+    private func noteHostChangeForVoiceOriginal() {
+        guard let pending = pendingVoiceOriginal, !voiceOriginalDisturbed,
+              ProcessInfo.processInfo.systemUptime - voiceOriginalSetAt > Self.voiceOriginalEchoWindow else { return }
+        // 这里不认「只对得上末尾」：看不见的前半段可能就是这次改的
+        if VoiceOriginalRestore.deletionCount(
+            committed: pending.committed,
+            contextBefore: textDocumentProxy.documentContextBeforeInput,
+            allowPartial: false
+        ) == nil {
+            voiceOriginalDisturbed = true
+        }
+    }
 
     private func restorePendingVoiceOriginal() {
         guard let pending = pendingVoiceOriginal else { return }
+        let disturbed = voiceOriginalDisturbed
         pendingVoiceOriginal = nil
         feedback.keyDown()
         let proxy = textDocumentProxy
-        guard let before = proxy.documentContextBeforeInput,
-              before.hasSuffix(pending.committed) else {
+        guard let deletions = VoiceOriginalRestore.deletionCount(
+            committed: pending.committed,
+            contextBefore: proxy.documentContextBeforeInput,
+            allowPartial: !disturbed
+        ) else {
             showTemporaryNotice("内容已变化，无法还原原文")
             return
         }
-        for _ in 0..<pending.committed.count {
+        for _ in 0..<deletions {
             proxy.deleteBackward()
         }
         proxy.insertText(pending.original)
         input.hostTextDidChange()
         showTemporaryNotice("已还原语音原文")
+    }
+
+    /// 这次语音开始时输入框的样子：收起或换输入框时，文字记在它名下
+    private var voiceAnchor: HeldDictations.Anchor?
+    /// 现在这个输入框认得出的、留着没上屏的语音（render 时更新）
+    private var matchingHeldVoice: UUID?
+    /// 给过「恢复语音」，用户却在这个输入框里另外写了字或重新说了一段：换输入框之前不再给。
+    /// 文字不删：空输入框之间分不清，这里未必是当初说话的那个；留到过期，回到原来的输入框还能恢复
+    private var declinedHeldVoice: Set<UUID> = []
+
+    private func currentAnchor() -> HeldDictations.Anchor {
+        HeldDictations.Anchor(documentID: documentID ?? currentDocumentID, traits: currentTraits(),
+                              contextBefore: textDocumentProxy.documentContextBeforeInput)
+    }
+
+    /// 新说的一段开始时，这个输入框里认得出的那些留着的语音；这一段上屏以后它们在这里不再给。
+    /// 开始时就记下：说话途中光标可能移走，到上屏时已经认不出来了
+    private var declinesOnCommit: Set<UUID> = []
+
+    private func beginVoice() {
+        let anchor = currentAnchor()
+        voiceAnchor = anchor
+        declinesOnCommit = HeldDictations.shared.isEmpty ? [] : Set(HeldDictations.shared.matches(anchor))
+        // 按钮上正给着的那一条也算：用户看见了它，却另说一段
+        if let id = matchingHeldVoice { declinesOnCommit.insert(id) }
+        voice.begin(hasFullAccess: effectiveHasFullAccess)
+    }
+
+    /// 没上屏的语音文字记在开始说话的那个输入框名下。返回记下的那一条的编号
+    @discardableResult
+    private func holdVoice() -> UUID? {
+        let text = voiceStorage?.endKeepingText()
+        let anchor = voiceAnchor
+        voiceAnchor = nil
+        guard let text else { return nil }
+        return HeldDictations.shared.hold(text, at: anchor ?? currentAnchor())
+    }
+
+    /// 打开语音面板，放回留着的文字，不录音
+    private func restoreHeldVoice() {
+        guard let id = matchingHeldVoice, let held = HeldDictations.shared.take(id) else {
+            matchingHeldVoice = nil
+            showTemporaryNotice("语音内容已过期")
+            return
+        }
+        matchingHeldVoice = nil
+        pendingVoiceOriginal = nil
+        temporaryNotice = nil
+        temporaryNoticeClearTask?.cancel()
+        setSettingsExpanded(false)
+        declinesOnCommit = []
+        // 这里未必是当初说话的输入框（只是看上去一样）。光标前的文字仍按原来那段记：
+        // 用户看了一眼、没点完成就去了别的输入框的话，回到原来的输入框还认得出来
+        let anchor = held.anchor.carried(to: currentAnchor())
+        voiceAnchor = anchor
+        voice.restore(held.text)
+    }
+
+    /// 这个输入框里认得出的、还留着的语音，换输入框或收起键盘之前不再给
+    private func declineHeldVoiceHere() {
+        guard !HeldDictations.shared.isEmpty else { return }
+        declinedHeldVoice.formUnion(HeldDictations.shared.matches(currentAnchor()))
+    }
+
+    /// 用户在给出「恢复语音」的输入框里另外写了字：这个输入框里不再给了
+    private func declineHeldVoice() {
+        guard let id = matchingHeldVoice else { return }
+        // 给出的这一条本身先记上：写字之前键盘可能已经改了光标前的字（句号改成点），那时按文字已经认不出它
+        declinedHeldVoice.insert(id)
+        declineHeldVoiceHere()
+        matchingHeldVoice = nil
+        // 英文字母和标点上屏后不会刷新界面：等这个字写进去再刷新一次，把按钮和「有语音未上屏」收掉
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.isViewLoaded else { return }
+            self.render()
+        }
     }
 
     private func showTemporaryNotice(_ note: String) {
@@ -300,7 +409,7 @@ final class KeyboardViewController: UIInputViewController {
                 self.pendingVoiceOriginal = nil
                 self.temporaryNotice = nil
                 self.temporaryNoticeClearTask?.cancel()
-                self.voice.begin(hasFullAccess: self.effectiveHasFullAccess)
+                self.beginVoice()
                 self.render()
             }
         }
@@ -318,6 +427,13 @@ final class KeyboardViewController: UIInputViewController {
         rootView.toolbar.onRestoreOriginal = { [weak self] in
             self?.restorePendingVoiceOriginal()
         }
+        rootView.toolbar.onRestoreHeldVoice = { [weak self] in
+            guard let self else { return }
+            self.ensureSettingsLoaded()
+            self.feedback.keyDown()
+            self.restoreHeldVoice()
+            self.render()
+        }
         rootView.toolbar.onToggleVoice = { [weak self] in
             guard let self else { return }
             self.ensureSettingsLoaded()
@@ -329,7 +445,9 @@ final class KeyboardViewController: UIInputViewController {
                 self.setSettingsExpanded(false)
                 self.temporaryNotice = nil
                 self.temporaryNoticeClearTask?.cancel()
-                self.voice.begin(hasFullAccess: self.effectiveHasFullAccess)
+                // 留着的语音只由「恢复语音」按钮接回：这里未必是当初说话的输入框，不能把它并进新说的话里。
+                // 这里也不收掉按钮：新的这段没说成（启动失败、没说话、取消）的话，按钮还在；说成了，上屏时才收
+                self.beginVoice()
             }
             self.render()
         }
@@ -391,7 +509,9 @@ final class KeyboardViewController: UIInputViewController {
             self.render()
         }
 
-        input.output = ProxyTextOutput(controller: self)
+        let output = ProxyTextOutput(controller: self)
+        output.willInsert = { [weak self] in self?.declineHeldVoice() }
+        input.output = output
         input.onChange = { [weak self] in self?.render() }
         input.onEngineCreated = { [weak self] engine in self?.ai.attach(engine) }
         input.onEngineDropped = { [weak self] in self?.aiStorage?.detachEngine() }
@@ -406,11 +526,8 @@ final class KeyboardViewController: UIInputViewController {
                         self.resignedWhileVisible = true
                     }
                     self.hostInterrupted = true
-                    // 首次请求麦克风权限弹出系统授权框时也会触发 willResignActive：
-                    // 保留 .preparing 阶段等待用户授权返回；已处于收音/识别/整理态时立即中止
-                    if let vc = self.voiceStorage, vc.isActive, vc.phase != .preparing {
-                        vc.cancel()
-                    }
+                    // 停止录音、留下文字
+                    self.voiceStorage?.hostWillResignActive()
                     self.saveCurrentComposition()
                     if self.rootView.isSettingsExpanded {
                         self.setSettingsExpanded(false)
@@ -480,7 +597,12 @@ final class KeyboardViewController: UIInputViewController {
         }
         // 只有「键盘原本可见、经历过 willResignActive 且未重走 viewWillAppear」时才在这里补做设置与模型恢复；
         // 正常呼出滑入动画尾声迟到的 DidBecomeActive 不重复读盘或重置冷加载倒计时
-        guard isVisible, !appearSetupPending, resignedWhileVisible else { return }
+        guard isVisible, !appearSetupPending else { return }
+        guard resignedWhileVisible else {
+            // 有留着的语音：宿主恢复以后再认一次输入框，不用等按键才出现「恢复语音」
+            if !HeldDictations.shared.isEmpty { render() }
+            return
+        }
         resignedWhileVisible = false
         didRegisterWithCoordinator = true
         LocalModelCoordinator.shared.controllerWillAppear(ObjectIdentifier(self))
@@ -580,7 +702,8 @@ final class KeyboardViewController: UIInputViewController {
                 || self.rootView.keyboard.config.nineKey != self.input.isT9ModeActive
                 || self.rootView.unfoldedNineKey
                 || self.settings.portraitIdleNextWordBar
-                || self.notice != nil {
+                || self.notice != nil
+                || !HeldDictations.shared.isEmpty {
                 self.render()
             }
             if self.pendingCompositions.mayHaveEntries {
@@ -617,7 +740,8 @@ final class KeyboardViewController: UIInputViewController {
         resignedWhileVisible = false
         hostInterrupted = true
         pendingVoiceOriginal = nil
-        voiceStorage?.cancel()
+        holdVoice()
+        declinedHeldVoice = []
         rootView.keyboard.cancelActiveTouches()
         saveCurrentComposition()
         pendingDeferredRestore = nil
@@ -664,6 +788,7 @@ final class KeyboardViewController: UIInputViewController {
         } else {
             LocalModelCoordinator.shared.handleUIKitMemoryWarning()
         }
+        // 面板开着时不能放：releaseSession() 会取消语音，丢掉还没上屏的文字
         if voiceStorage?.isActive != true {
             voiceStorage?.releaseSession()
         }
@@ -689,6 +814,16 @@ final class KeyboardViewController: UIInputViewController {
             syncField(policy: policy)
         } else {
             hostInterrupted = false
+            // 说话时用户移动了光标或改了字：留下文字时按新的位置记。
+            // 光标前还是以原来记下的那段结尾的不动：宿主只是又报了一遍，或者这段文字是从「恢复语音」接回来的、
+            // 原本记在看上去一样的另一个输入框名下（见 restoreHeldVoice）
+            if isVisible, !resignedWhileVisible, let origin = voiceAnchor, voiceStorage?.isActive == true {
+                let now = origin.carried(to: currentAnchor())
+                if now != origin {
+                    voiceAnchor = now
+                }
+            }
+            noteHostChangeForVoiceOriginal()
             input.hostTextDidChange()
             render()
         }
@@ -753,7 +888,12 @@ final class KeyboardViewController: UIInputViewController {
 
     private func syncField(policy: RestorePolicy = .immediate) {
         pendingVoiceOriginal = nil
-        voiceStorage?.cancel()
+        let newID = currentDocumentID
+        // 只有确实换了输入框才结束语音；同一个输入框只是属性变了，或之前还不知道标识，接着说
+        let heldVoice: UUID? = documentID != nil && newID != documentID ? holdVoice() : nil
+        if newID != documentID { declinedHeldVoice = [] }
+        // 语音面板开着时不恢复拼音，否则面板被盖住而麦克风还开着；留到下一次按字母键
+        let policy = voiceStorage?.isActive == true ? RestorePolicy.deferAll : policy
         pendingDeferredRestore = nil
         let previousDocID = documentID
         let wasInterrupted = hostInterrupted
@@ -761,8 +901,10 @@ final class KeyboardViewController: UIInputViewController {
         saveCurrentComposition()
 
         let newTraits = currentTraits()
-        let newID = currentDocumentID
         traits = newTraits
+        // 语音还在继续：以后要认回的是属性变了以后的这个输入框
+        voiceAnchor?.documentID = newID
+        voiceAnchor?.traits = newTraits
         // 先把 documentID 置空，避免 beginField 内部 resetComposition 触发 render 时误删即将接管的记录
         documentID = nil
         shift.reset()
@@ -822,6 +964,10 @@ final class KeyboardViewController: UIInputViewController {
         }
         input.beginField(newTraits, restoring: snapshot)
         documentID = newID
+        // 新输入框里给不出刚留下的这一段（给出的可能是更早留下的另一段）：告诉用户它还在
+        if let heldVoice, isVisible, HeldDictations.shared.match(currentAnchor()) != heldVoice {
+            showTemporaryNotice("语音已保留，回到原输入框可恢复")
+        }
     }
 
     // MARK: - 刷新界面
@@ -903,6 +1049,10 @@ final class KeyboardViewController: UIInputViewController {
         if rootView.keyboard.isTrackpadActive {
             status = "左右滑动移动光标"
         }
+        // 要向宿主读光标前的文字：没有留着的语音时不读，键盘出现的首帧之前也不读
+        matchingHeldVoice = voiceStorage?.isActive == true || HeldDictations.shared.isEmpty || !isVisible || appearSetupPending
+            ? nil
+            : HeldDictations.shared.match(currentAnchor(), excluding: declinedHeldVoice)
         let voiceActive = voiceStorage?.isActive == true && !composing
         rootView.isVoiceActive = voiceActive
         if voiceActive, let vc = voiceStorage {
@@ -924,20 +1074,24 @@ final class KeyboardViewController: UIInputViewController {
         }
         let showSettings = !composing && !voiceActive && rootView.isSettingsExpanded
         let showSymbols = page == .symbols
-        let canRestoreVoiceOriginal = pendingVoiceOriginal != nil
-            && !composing
+        let canOfferVoicePill = !composing
             && !voiceActive
             && !showSettings
             && !showSymbols
             && !rootView.keyboard.isTrackpadActive
+        let canRestoreVoiceOriginal = canOfferVoicePill && pendingVoiceOriginal != nil
+        let canOfferHeldVoice = canOfferVoicePill && !canRestoreVoiceOriginal && matchingHeldVoice != nil
         if canRestoreVoiceOriginal && temporaryNotice == nil {
             status = "已整理语音"
+        } else if canOfferHeldVoice && temporaryNotice == nil {
+            status = "有语音未上屏"
         }
         #if DEBUG
         status += Self.memoryStatus
         #endif
         rootView.toolbar.setStatus(status)
         rootView.toolbar.setRestoreOriginalVisible(canRestoreVoiceOriginal)
+        rootView.toolbar.setHeldVoiceVisible(canOfferHeldVoice)
         rootView.toolbar.setVoiceControl(visible: settings.voiceInput && !composing, active: voiceActive)
         let unfoldedAccessory: IdleToolbarView.UnfoldedAccessory
         if !unfolded {
@@ -960,8 +1114,10 @@ final class KeyboardViewController: UIInputViewController {
             && !rootView.keyboard.isTrackpadActive
             && temporaryNotice == nil
             && !canRestoreVoiceOriginal
-        rootView.toolbar.setNotice(isIdle ? notice : nil)
-        if isIdle, notice != nil { prepareNoticeLink() }
+        // 有「恢复语音」时先不显示提示：状态文字要说明有语音没上屏
+        let showsNotice = isIdle && !canOfferHeldVoice
+        rootView.toolbar.setNotice(showsNotice ? notice : nil)
+        if showsNotice, notice != nil { prepareNoticeLink() }
         rootView.isSymbolPanelVisible = showSymbols
         if showSymbols {
             rootView.symbolPanel.apply(.init(category: symbolCategory, isLocked: isSymbolPanelLocked, landscape: landscape))

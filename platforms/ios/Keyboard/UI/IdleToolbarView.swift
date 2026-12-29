@@ -14,12 +14,14 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
     private let settingsButton = SafeHitButton(type: .system)
     private let statusLabel = UILabel()
     private let restoreOriginalButton = SafeHitButton(type: .system)
+    private let heldVoiceButton = SafeHitButton(type: .system)
     private let voiceButton = SafeHitButton(type: .system)
     private let splitButton = SafeHitButton(type: .system)
     private let dismissButton = UIButton(type: .system)
 
     var onToggleSettings: (() -> Void)?
     var onRestoreOriginal: (() -> Void)?
+    var onRestoreHeldVoice: (() -> Void)?
     var onToggleVoice: (() -> Void)?
     var onToggleSplit: (() -> Void)?
     var onDismiss: (() -> Void)?
@@ -30,6 +32,7 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
 
     private var isPanelOpen = false
     private var showsRestoreOriginal = false
+    private var showsHeldVoice = false
     private var showsVoiceButton = false
     private var isVoiceActive = false
     private var unfoldedAccessory: UnfoldedAccessory = .hidden
@@ -68,17 +71,10 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
         statusLabel.minimumScaleFactor = 0.8
         addSubview(statusLabel)
 
-        restoreOriginalButton.setTitle("还原原文", for: .normal)
-        restoreOriginalButton.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
-        restoreOriginalButton.setTitleColor(KeyboardTheme.pinnedText, for: .normal)
-        restoreOriginalButton.backgroundColor = KeyboardTheme.panelCard
-        restoreOriginalButton.layer.cornerRadius = 12
-        restoreOriginalButton.layer.cornerCurve = .continuous
-        restoreOriginalButton.accessibilityLabel = "还原语音原文"
-        restoreOriginalButton.accessibilityIdentifier = "voiceRestoreOriginalButton"
-        restoreOriginalButton.isHidden = true
+        setUpPill(restoreOriginalButton, title: "还原原文", label: "还原语音原文", identifier: "voiceRestoreOriginalButton")
         restoreOriginalButton.addAction(UIAction { [weak self] _ in self?.onRestoreOriginal?() }, for: .touchUpInside)
-        addSubview(restoreOriginalButton)
+        setUpPill(heldVoiceButton, title: "恢复语音", label: "恢复未上屏的语音", identifier: "voiceRestoreHeldButton")
+        heldVoiceButton.addAction(UIAction { [weak self] _ in self?.onRestoreHeldVoice?() }, for: .touchUpInside)
 
         voiceButton.addAction(UIAction { [weak self] _ in self?.onToggleVoice?() }, for: .touchUpInside)
         addSubview(voiceButton)
@@ -102,6 +98,20 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    /// 麦克风左边的胶囊按钮：「还原原文」和「恢复语音」用同一个位置，不会同时出现
+    private func setUpPill(_ button: SafeHitButton, title: String, label: String, identifier: String) {
+        button.setTitle(title, for: .normal)
+        button.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
+        button.setTitleColor(KeyboardTheme.pinnedText, for: .normal)
+        button.backgroundColor = KeyboardTheme.panelCard
+        button.layer.cornerRadius = 12
+        button.layer.cornerCurve = .continuous
+        button.accessibilityLabel = label
+        button.accessibilityIdentifier = identifier
+        button.isHidden = true
+        addSubview(button)
     }
 
     func setStatus(_ text: String) {
@@ -131,6 +141,13 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
     func setRestoreOriginalVisible(_ visible: Bool) {
         guard visible != showsRestoreOriginal else { return }
         showsRestoreOriginal = visible
+        applyAppearance()
+    }
+
+    /// 和「还原原文」不同，旁边的下一词联想照常显示
+    func setHeldVoiceVisible(_ visible: Bool) {
+        guard visible != showsHeldVoice else { return }
+        showsHeldVoice = visible
         applyAppearance()
     }
 
@@ -298,6 +315,7 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
             settingsButton.accessibilityLabel = "返回键盘"
 
             restoreOriginalButton.isHidden = true
+            heldVoiceButton.isHidden = true
             voiceButton.isHidden = true
             splitButton.isHidden = true
 
@@ -318,6 +336,7 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
             settingsButton.accessibilityLabel = "快捷设置"
 
             restoreOriginalButton.isHidden = !showsRestoreOriginal
+            heldVoiceButton.isHidden = !showsHeldVoice
             voiceButton.isHidden = !showsVoiceButton
             if showsVoiceButton {
                 let symbol = isVoiceActive ? "mic.fill" : "mic"
@@ -401,20 +420,22 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
         } else {
             voiceButton.frame = .zero
         }
-        if !restoreOriginalButton.isHidden {
+        for pill in [restoreOriginalButton, heldVoiceButton] {
+            guard !pill.isHidden else {
+                pill.frame = .zero
+                continue
+            }
             let pillH = max(24, min(28, bounds.height - 10))
             let pillY = floor((bounds.height - pillH) / 2)
             let pillW: CGFloat = 68
-            restoreOriginalButton.bottomDeadZone = deadZone > 0 ? 3 : 0
-            restoreOriginalButton.frame = CGRect(
+            pill.bottomDeadZone = deadZone > 0 ? 3 : 0
+            pill.frame = CGRect(
                 x: trailingLimitX - pillW - 4,
                 y: pillY,
                 width: pillW,
                 height: pillH
             )
-            trailingLimitX = restoreOriginalButton.frame.minX
-        } else {
-            restoreOriginalButton.frame = .zero
+            trailingLimitX = pill.frame.minX
         }
         let labelX = settingsButton.frame.maxX + 4
         let middleRect = CGRect(
