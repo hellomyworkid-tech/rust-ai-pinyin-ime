@@ -848,6 +848,8 @@ final class KeyboardViewController: UIInputViewController {
             t9RailMode = .punctuation(T9SideRailView.chinesePunctuation)
         }
 
+        // 展开态的九宫格只占半边：切中英时按键区要换位置，而位置要到下一次布局才生效
+        let keypadMoves = rootView.unfoldedNineKey != unfoldedNineKey
         rootView.unfoldedNineKey = unfoldedNineKey
         rootView.nineKeyRightHanded = settings.nineKeyRightHanded
         // 组合中途由直板展开为双区九宫格时，立即同步清除旧的候选网格展开状态，防止不可见的 isGridExpanded 持续拦截异步 AI 改选
@@ -869,6 +871,8 @@ final class KeyboardViewController: UIInputViewController {
         config.shuangpin = chinese ? settings.activeShuangpinScheme : nil
         config.isComposing = composing
         rootView.keyboard.apply(config)
+        // 新的键面先按旧位置排了一遍：当场布局，免得这一拍里落下的手指按错键
+        if keypadMoves { rootView.layoutIfNeeded() }
 
         rootView.isComposing = composing
         if composing {

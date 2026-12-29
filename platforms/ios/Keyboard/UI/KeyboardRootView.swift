@@ -314,10 +314,11 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         voicePanelIfLoaded?.isHidden = !showVoice
         t9CandidatePanelIfLoaded?.isHidden = !showT9Panel
         // 语音态保留底层键盘与顶栏渲染供毛玻璃虚化透出，仅屏蔽底层交互
-        keyboard.isHidden = showGrid || showSettings || showSymbols
-        keyboard.isUserInteractionEnabled = !showVoice
         toolbar.isUserInteractionEnabled = !showVoice
         t9CandidatePanelIfLoaded?.isUserInteractionEnabled = !showVoice
+        // 按键区放在最后：盖住它会作废在途触摸，退出光标模式时控制器会当场重画，那时别的视图要已经就位
+        keyboard.isHidden = showGrid || showSettings || showSymbols
+        keyboard.isUserInteractionEnabled = !showVoice
         if keyboard.isHidden || showVoice { preview.hide() }
     }
 

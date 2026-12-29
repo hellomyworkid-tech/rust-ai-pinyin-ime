@@ -30,6 +30,8 @@ final class InputController {
     private(set) var view = IMEView.idle
     private(set) var pager = CandidatePager()
     private(set) var context = ContextTracker()
+    /// 空闲时滑动空格移光标用的宿主光标位置
+    private var hostCursor = HostCursorTracker()
     /// 折叠屏展开态九宫格或竖屏空闲下一词条展示的上下文联想 / 高频起手词
     private(set) var idlePredictions: [String] = []
     private var lastIdlePredictionKey: String?
@@ -193,6 +195,7 @@ final class InputController {
     func beginField(_ traits: FieldTraits, restoring snapshot: String? = nil) {
         resetComposition()
         context.invalidate()
+        hostCursor = HostCursorTracker()
         idlePredictions = []
         lastIdlePredictionKey = nil
         activeIdlePredictionLimit = nil
@@ -224,6 +227,8 @@ final class InputController {
 
     /// 宿主那边的文字或光标变了：本地上文作废，下次开始输入时重读
     func hostTextDidChange() {
+        let correction = hostCursor.hostDidChange(at: now(), read: readHostCursorContext)
+        if correction != 0 { output?.adjustTextPosition(byCharacterOffset: correction) }
         context.invalidate()
         lastIdlePredictionKey = nil
         idlePredictionGeneration &+= 1
@@ -458,7 +463,7 @@ final class InputController {
 
     /// 空格触控板左右移动光标：
     /// - 正在拼音组合时按音节左右移动拼音光标（方便滑动定位要改写的音节），到达首尾边界后立即停止，避免无意义的重复解码与触感抖动；
-    /// - 空闲时直接移动宿主输入框光标，并作废本地上文缓存以便下次输入重新读取新光标处的上文。
+    /// - 空闲时按完整的字移动宿主输入框光标（不停在表情中间），并作废本地上文缓存以便下次输入重新读取新光标处的上文。
     /// 返回本次调用是否实际产生了光标移动。
     @discardableResult
     func moveCursor(byCharacterOffset offset: Int) -> Bool {
@@ -490,7 +495,9 @@ final class InputController {
             }
             return moved
         }
-        output?.adjustTextPosition(byCharacterOffset: offset)
+        let hostOffset = hostCursor.move(steps: offset, at: now(), read: readHostCursorContext)
+        guard hostOffset != 0 else { return false }
+        output?.adjustTextPosition(byCharacterOffset: hostOffset)
         context.invalidate()
         pendingRetroactiveDot = false
         return true
@@ -648,7 +655,13 @@ final class InputController {
         apply(result, passThrough: passThrough)
     }
 
+    private func readHostCursorContext() -> HostCursorTracker.Context {
+        HostCursorTracker.Context(before: output?.documentContextBeforeInput,
+                                  after: output?.documentContextAfterInput)
+    }
+
     private func prepareContext(for engine: IMEEngine) {
+        hostCursor.invalidate()
         idlePredictionGeneration &+= 1
         lastKeyRequestedAI = false
         if !context.isFresh {
@@ -695,6 +708,7 @@ final class InputController {
 
     private func insert(_ text: String) {
         guard !text.isEmpty else { return }
+        hostCursor.invalidate()
         if pendingRetroactiveDot {
             pendingRetroactiveDot = false
             if context.text?.last == "。", PunctuationMap.shouldRetroactivelyUpgradeDot(followedBy: text) {
@@ -710,6 +724,7 @@ final class InputController {
 
     private func deleteBackward() {
         pendingRetroactiveDot = false
+        hostCursor.invalidate()
         output?.deleteBackward()
         context.didDeleteBackward()
     }

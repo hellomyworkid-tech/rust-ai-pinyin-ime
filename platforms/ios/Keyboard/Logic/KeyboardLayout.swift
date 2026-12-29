@@ -56,10 +56,11 @@ struct KeySpec: Equatable {
         }
     }
 
-    /// 参与多指连打提前提交的输入键（包含九宫格数字字母键）
+    /// 参与多指连打提前提交的输入键（包含九宫格数字字母键和空格）。
+    /// 回车、中英、换页键不参与：提前生效会把消息发出去，或者换掉另一指正按着的键
     var isTypableKey: Bool {
         switch action {
-        case .letter, .t9Key, .t9Separator, .symbol, .literal: return true
+        case .letter, .t9Key, .t9Separator, .symbol, .literal, .space: return true
         default: return false
         }
     }

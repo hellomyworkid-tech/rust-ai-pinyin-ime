@@ -12,6 +12,10 @@ final class ProxyTextOutput: TextOutput {
         MainActor.assumeIsolated { controller?.textDocumentProxy.documentContextBeforeInput }
     }
 
+    var documentContextAfterInput: String? {
+        MainActor.assumeIsolated { controller?.textDocumentProxy.documentContextAfterInput }
+    }
+
     func insertText(_ text: String) {
         MainActor.assumeIsolated { controller?.textDocumentProxy.insertText(text) }
     }

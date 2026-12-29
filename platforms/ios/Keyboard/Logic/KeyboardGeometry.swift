@@ -509,23 +509,40 @@ struct KeyboardTouchTracker {
         var lastPoint: CGPoint
         var isSwipedUp: Bool
         var consumed: Bool
+        /// 第几个按下的。`tracked` 是无序的表，连打时要按这个先后提交
+        let order: Int
     }
 
-    var specs: [KeySpec] = []
-    var frames: [KeyboardGeometry.KeyFrame] = []
+    /// 键位表和排布只能一起换（见 `updateKeys`），免得一个是新页面的、另一个还是旧页面的
+    private(set) var specs: [KeySpec]
+    private(set) var frames: [KeyboardGeometry.KeyFrame]
     /// 触控板每步横向滑动阈值（pt）
     var trackpadStepWidth: CGFloat = KeyboardTouchTracker.defaultTrackpadStepWidth
     private var tracked: [AnyHashable: TrackedTouch] = [:]
+    private var nextTouchOrder = 0
     private var pendingSpaceTrackpadID: AnyHashable?
     private var activeTrackpadTouchID: AnyHashable?
     private var trackpadLastX: CGFloat = 0
     private var trackpadRemainderX: CGFloat = 0
 
+    init(specs: [KeySpec] = [], frames: [KeyboardGeometry.KeyFrame] = []) {
+        self.specs = specs
+        self.frames = frames
+    }
+
     var isTrackpadActive: Bool { activeTrackpadTouchID != nil }
 
     var pressedKeyIndices: Set<Int> {
         if isTrackpadActive { return [] }
-        return Set(tracked.values.filter { !$0.consumed || specs[$0.keyIndex].action == .backspace || specs[$0.keyIndex].action == .shift || specs[$0.keyIndex].action == .globe }.map(\.keyIndex))
+        return Set(tracked.values.filter { state in
+            guard let action = keySpec(at: state.keyIndex)?.action else { return false }
+            return !state.consumed || action == .backspace || action == .shift || action == .globe
+        }.map(\.keyIndex))
+    }
+
+    /// 按序号取键。序号可能是换键位之前留下的，对不上就当没有这个键，不能越界
+    private func keySpec(at index: Int) -> KeySpec? {
+        specs.indices.contains(index) ? specs[index] : nil
     }
 
     /// 有手指正按在字母键（或九宫格数字键）上，抬起来就会打出一个字母。上划改打符号时不算
@@ -548,6 +565,22 @@ struct KeyboardTouchTracker {
         max(8, (swipeUpActivateDistance * 0.55).rounded())
     }
 
+    /// 这一点按下去是不是空格键
+    func isSpaceKey(at point: CGPoint) -> Bool {
+        guard let index = keyIndex(at: point) else { return false }
+        return keySpec(at: index)?.action == .space
+    }
+
+    /// 同一批到达的几个按下该按什么顺序处理（返回下标）：早的在前；时间分不出先后时空格在后——
+    /// 「字母、空格」几乎同时落下是常事，反过来的少见，而排在前面的键会先上屏
+    static func beginOrder(times: [Double], isSpace: [Bool]) -> [Int] {
+        times.indices.sorted { a, b in
+            if times[a] != times[b] { return times[a] < times[b] }
+            if isSpace[a] != isSpace[b] { return isSpace[b] }
+            return a < b
+        }
+    }
+
     func keyIndex(at point: CGPoint) -> Int? {
         if let hit = frames.firstIndex(where: { $0.touchFrame.contains(point) }) { return hit }
         guard let nearest = frames.indices.min(by: { distance(point, frames[$0].frame) < distance(point, frames[$1].frame) }) else {
@@ -563,8 +596,8 @@ struct KeyboardTouchTracker {
         return dx * dx + dy * dy
     }
 
-    private func effectiveAction(for state: TrackedTouch) -> KeyAction {
-        let spec = specs[state.keyIndex]
+    private func effectiveAction(for state: TrackedTouch) -> KeyAction? {
+        guard let spec = keySpec(at: state.keyIndex) else { return nil }
         if state.isSwipedUp, let swipeUp = spec.swipeUpAction {
             return swipeUp
         }
@@ -612,8 +645,8 @@ struct KeyboardTouchTracker {
     }
 
     private func recordTriggered(_ state: TrackedTouch, into out: inout Outcome) {
+        guard let action = effectiveAction(for: state) else { return }
         let idx = out.triggered.count
-        let action = effectiveAction(for: state)
         out.triggered.append(action)
         if case .t9Key = action, let hint = t9NeighborHint(for: state) {
             out.triggeredT9Hints[idx] = hint
@@ -621,8 +654,7 @@ struct KeyboardTouchTracker {
     }
 
     private func preview(for index: Int, swipedUp: Bool) -> Preview? {
-        guard index < specs.count else { return nil }
-        let spec = specs[index]
+        guard let spec = keySpec(at: index) else { return nil }
         if swipedUp, let swipeUp = spec.swipeUpAction {
             return Preview(keyIndex: index, action: swipeUp)
         }
@@ -630,12 +662,18 @@ struct KeyboardTouchTracker {
         return Preview(keyIndex: index, action: spec.action)
     }
 
+    /// 气泡对应的那根手指还按着。键触发时界面可能已经换页、把触摸作废，那时气泡不能再出来
+    func isHolding(_ preview: Preview) -> Bool {
+        tracked.values.contains {
+            !$0.consumed && $0.keyIndex == preview.keyIndex && effectiveAction(for: $0) == preview.action
+        }
+    }
+
     mutating func begin(id: AnyHashable, at point: CGPoint) -> Outcome {
         var out = Outcome()
         // 光标触控板激活期间忽略其他手指的误触，防止拖动光标时误打字
         guard !isTrackpadActive else { return out }
-        guard let index = keyIndex(at: point), index < specs.count else { return out }
-        let spec = specs[index]
+        guard let index = keyIndex(at: point), let spec = keySpec(at: index) else { return out }
 
         // 第二指按下时立即取消空格长按倒计时，避免双手快速连打误入触控板
         if pendingSpaceTrackpadID != nil {
@@ -643,13 +681,18 @@ struct KeyboardTouchTracker {
             out.cancelSpaceTrackpad = true
         }
 
-        // 多指连打：新手指按下时，先让还按着的字符键按当前姿态（普通或已上划）生效
-        for (otherID, state) in tracked where !state.consumed && specs[state.keyIndex].isTypableKey {
+        // 多指连打：新手指按下时，先让还按着的字符键和空格按当前姿态（普通或已上划）、照按下的先后生效
+        let held = tracked
+            .filter { !$0.value.consumed && keySpec(at: $0.value.keyIndex)?.isTypableKey == true }
+            .sorted { $0.value.order < $1.value.order }
+        for (otherID, state) in held {
             tracked[otherID]?.consumed = true
             recordTriggered(state, into: &out)
         }
 
-        tracked[id] = TrackedTouch(keyIndex: index, anchorPoint: point, lastPoint: point, isSwipedUp: false, consumed: false)
+        tracked[id] = TrackedTouch(keyIndex: index, anchorPoint: point, lastPoint: point,
+                                   isSwipedUp: false, consumed: false, order: nextTouchOrder)
+        nextTouchOrder += 1
         out.didTouchDown = true
         switch spec.action {
         case .globe:
@@ -684,8 +727,7 @@ struct KeyboardTouchTracker {
         guard let id = pendingSpaceTrackpadID,
               var state = tracked[id],
               !state.consumed,
-              state.keyIndex < specs.count,
-              specs[state.keyIndex].action == .space else {
+              keySpec(at: state.keyIndex)?.action == .space else {
             pendingSpaceTrackpadID = nil
             return out
         }
@@ -718,10 +760,9 @@ struct KeyboardTouchTracker {
             return out
         }
         guard !isTrackpadActive else { return out }
-        guard var state = tracked[id], !state.consumed else { return out }
+        guard var state = tracked[id], !state.consumed, let spec = keySpec(at: state.keyIndex) else { return out }
         state.lastPoint = point
         tracked[id] = state
-        let spec = specs[state.keyIndex]
         if spec.action == .globe {
             out.forwardGlobe = true
             return out
@@ -769,9 +810,10 @@ struct KeyboardTouchTracker {
 
         // 横向或向下滑到别的字符键时换键（带 3pt 边界防抖，避免按在键缝附近轻微晃动时误跳邻键）
         guard spec.showsPreview,
+              frames.indices.contains(state.keyIndex),
               !frames[state.keyIndex].touchFrame.insetBy(dx: -3, dy: 0).contains(point),
               let index = keyIndex(at: point), index != state.keyIndex,
-              specs[index].showsPreview else { return out }
+              keySpec(at: index)?.showsPreview == true else { return out }
         state.keyIndex = index
         state.anchorPoint = point
         state.isSwipedUp = false
@@ -792,14 +834,14 @@ struct KeyboardTouchTracker {
             out.trackpadEnded = true
         }
         guard let state = tracked.removeValue(forKey: id) else { return out }
-        let spec = specs[state.keyIndex]
-        if spec.action == .backspace { out.stopBackspaceRepeat = true }
-        if spec.action == .globe {
+        let action = keySpec(at: state.keyIndex)?.action
+        if action == .backspace { out.stopBackspaceRepeat = true }
+        if action == .globe {
             out.forwardGlobe = true
         } else if trigger, !state.consumed {
             recordTriggered(state, into: &out)
         }
-        if !tracked.values.contains(where: { (specs[$0.keyIndex].showsPreview || $0.isSwipedUp) && !$0.consumed }) {
+        if !tracked.values.contains(where: { !$0.consumed && ($0.isSwipedUp || keySpec(at: $0.keyIndex)?.showsPreview == true) }) {
             out.hidePreview = true
         }
         return out
@@ -812,18 +854,19 @@ struct KeyboardTouchTracker {
         trackpadRemainderX = 0
     }
 
-    /// 原位更新规格表（例如九宫格空闲↔组合态切换仅改变「@#/分词」与「换行/重输」两键），
-    /// 保留位置与主动作未变的在途触摸，确保空闲起手双指重叠连打绝不吞掉第二键。
-    mutating func updateSpecsPreservingUnchangedTouches(_ newSpecs: [KeySpec]) {
+    /// 换键位表和排布，两样总是同一个页面的。保留位置与主动作未变的在途触摸
+    /// （例如九宫格空闲↔组合态切换仅改变「@#/分词」与「换行/重输」两键），确保空闲起手双指重叠连打绝不吞掉第二键。
+    mutating func updateKeys(specs newSpecs: [KeySpec], frames newFrames: [KeyboardGeometry.KeyFrame]) {
         let oldSpecs = specs
         specs = newSpecs
+        frames = newFrames
         guard oldSpecs.count == newSpecs.count else {
             cancelAll()
             return
         }
         for (id, state) in Array(tracked) {
             let idx = state.keyIndex
-            if idx >= newSpecs.count || oldSpecs[idx].action != newSpecs[idx].action {
+            if !newSpecs.indices.contains(idx) || oldSpecs[idx].action != newSpecs[idx].action {
                 tracked.removeValue(forKey: id)
                 if pendingSpaceTrackpadID == id { pendingSpaceTrackpadID = nil }
                 if activeTrackpadTouchID == id { activeTrackpadTouchID = nil }

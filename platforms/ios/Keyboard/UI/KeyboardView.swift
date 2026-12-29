@@ -84,11 +84,11 @@ final class KeyboardView: UIView {
             self.delegate?.keyboardViewDidTouchDownKey(self)
         }
         rail.onSelectPunctuation = { [weak self] symbol in
-            guard let self else { return }
+            guard let self, !self.isCovered else { return }
             self.delegate?.keyboardView(self, didSelectT9Punctuation: symbol)
         }
         rail.onSelectSyllable = { [weak self] option in
-            guard let self else { return }
+            guard let self, !self.isCovered else { return }
             self.delegate?.keyboardView(self, didSelectT9Syllable: option)
         }
         addSubview(rail)
@@ -166,30 +166,23 @@ final class KeyboardView: UIView {
                 let sampleBounds = bounds.width > 0 && bounds.height > 0
                     ? bounds
                     : CGRect(x: 0, y: 0, width: 390, height: 216)
-                specs = KeyboardGeometry.layoutNineKey(
+                installSpecs(KeyboardGeometry.layoutNineKey(
                     page: newConfig.page,
                     showsGlobe: newConfig.showsGlobe,
                     isComposing: newConfig.isComposing,
                     in: sampleBounds
-                ).specs
+                ).specs)
             } else if newConfig.split {
                 rows = []
                 splitRows = KeyboardLayout.splitRows(for: newConfig.page, chineseMode: newConfig.chineseMode,
                                                      showsGlobe: newConfig.showsGlobe)
-                specs = splitRows.flatMap { $0.left + $0.right }
+                installSpecs(splitRows.flatMap { $0.left + $0.right })
             } else {
                 splitRows = []
                 rows = KeyboardLayout.rows(for: newConfig.page, chineseMode: newConfig.chineseMode,
                                            showsGlobe: newConfig.showsGlobe)
-                specs = rows.flatMap { $0 }
+                installSpecs(rows.flatMap { $0 })
             }
-            while keyViews.count < specs.count {
-                let view = KeyView()
-                addSubview(view)
-                keyViews.append(view)
-            }
-            for (i, view) in keyViews.enumerated() { view.isHidden = i >= specs.count }
-            setNeedsLayout()
         } else if nineKeyComposingChanged {
             // 九宫格空闲↔组合态切换时键位排布完全不变，仅「@#/分词」与「换行/重输」两键动作变化：
             // 就地更新规格与键面，保留在途数字键触摸，防止空闲起手双指重叠连打吞掉第二键。
@@ -204,11 +197,10 @@ final class KeyboardView: UIView {
             ).specs
             if updatedSpecs.count == specs.count {
                 specs = updatedSpecs
-                touchTracker.updateSpecsPreservingUnchangedTouches(updatedSpecs)
+                touchTracker.updateKeys(specs: updatedSpecs, frames: keyFrames)
             } else {
                 cancelAllTouches()
-                specs = updatedSpecs
-                setNeedsLayout()
+                installSpecs(updatedSpecs)
             }
         }
         if newConfig.nineKey {
@@ -241,6 +233,24 @@ final class KeyboardView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
+        arrangeKeys()
+    }
+
+    /// 换一套键：键帽、排布和触摸状态机当场一起换好，不等下一次排布。
+    /// 已经排着队的触摸会赶在排布之前派发，那时还用旧页面的排布就会按错键
+    private func installSpecs(_ newSpecs: [KeySpec]) {
+        specs = newSpecs
+        while keyViews.count < specs.count {
+            let view = KeyView()
+            addSubview(view)
+            keyViews.append(view)
+        }
+        for (i, view) in keyViews.enumerated() { view.isHidden = i >= specs.count }
+        arrangeKeys()
+    }
+
+    /// 按现在的键位和大小排布所有键，并同步给触摸状态机
+    private func arrangeKeys() {
         if config.nineKey {
             leftBankPlate.isHidden = true
             rightBankPlate.isHidden = true
@@ -285,8 +295,7 @@ final class KeyboardView: UIView {
             }
             keyFrames = KeyboardGeometry.layout(rows: rows, in: bounds, metrics: metrics)
         }
-        touchTracker.specs = specs
-        touchTracker.frames = keyFrames
+        touchTracker.updateKeys(specs: specs, frames: keyFrames)
         for (i, frame) in keyFrames.enumerated() where i < keyViews.count {
             keyViews[i].frame = frame.frame
         }
@@ -473,9 +482,19 @@ final class KeyboardView: UIView {
     // MARK: - 触摸
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        for touch in touches {
-            applyOutcome(touchTracker.begin(id: ObjectIdentifier(touch), at: touch.location(in: self)), event: event)
+        // 同一批到的几个按下，系统给的是没有先后的集合
+        let begun = touches.map { (touch: $0, point: $0.location(in: self)) }
+        let order = KeyboardTouchTracker.beginOrder(times: begun.map(\.touch.timestamp),
+                                                    isSpace: begun.map { touchTracker.isSpaceKey(at: $0.point) })
+        for index in order {
+            beginTouch(id: ObjectIdentifier(begun[index].touch), at: begun[index].point, event: event)
         }
+    }
+
+    private func beginTouch(id: AnyHashable, at point: CGPoint, event: UIEvent?) {
+        // 面板盖上来之前就排着队的按下，盖住以后才派发到这里
+        guard !isCovered else { return }
+        applyOutcome(touchTracker.begin(id: id, at: point), event: event)
     }
 
     override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent?) {
@@ -498,7 +517,7 @@ final class KeyboardView: UIView {
 
     /// 供单元测试按触摸标识直接驱动真实 `KeyboardView` 触摸与 `apply(_:)` 重入闭环（与 `touchesBegan/Moved/Ended` 共用同一条 `applyOutcome` 路径）
     func dispatchTouchBegin(id: AnyHashable, at point: CGPoint) {
-        applyOutcome(touchTracker.begin(id: id, at: point), event: nil)
+        beginTouch(id: id, at: point, event: nil)
     }
 
     func dispatchTouchMove(id: AnyHashable, to point: CGPoint) {
@@ -519,11 +538,12 @@ final class KeyboardView: UIView {
         if outcome.stopBackspaceRepeat {
             stopRepeating()
         }
-        if outcome.startSpaceTrackpad {
-            startSpaceTrackpadTimer()
-        }
+        // 先停后开：按下第二个空格时，一次结果里既要停掉前一个空格的计时，又要给这一个开始计时
         if outcome.cancelSpaceTrackpad {
             stopSpaceTrackpadTimer()
+        }
+        if outcome.startSpaceTrackpad {
+            startSpaceTrackpadTimer()
         }
         if outcome.trackpadActivated {
             setTrackpadActive(true)
@@ -543,9 +563,9 @@ final class KeyboardView: UIView {
         }
         notifyLetterComing(again: !outcome.triggered.isEmpty)
         syncPressedStates()
-        if let p = outcome.preview {
+        if let p = outcome.preview, touchTracker.isHolding(p) {
             showPreview(for: p.keyIndex, action: p.action)
-        } else if outcome.hidePreview {
+        } else if outcome.preview != nil || outcome.hidePreview {
             preview?.hide()
         }
     }
@@ -618,9 +638,10 @@ final class KeyboardView: UIView {
     }
 
     private func showPreview(for index: Int, action: KeyAction) {
-        let allowsPreview = specs[index].showsPreview || specs[index].swipeUpAction == action
         guard let preview, let container = preview.superview,
-              allowsPreview, let title = actionTitle(for: action) else {
+              specs.indices.contains(index), keyViews.indices.contains(index),
+              specs[index].showsPreview || specs[index].swipeUpAction == action,
+              let title = actionTitle(for: action) else {
             preview?.hide()
             return
         }
@@ -643,6 +664,21 @@ final class KeyboardView: UIView {
     private func stopRepeating() {
         repeatTimer?.invalidate()
         repeatTimer = nil
+    }
+
+    // MARK: - 被面板盖住
+
+    /// 按键区看不见或者关掉了交互（被设置、候选网格、符号、语音等面板盖住）
+    private var isCovered: Bool { isHidden || !isUserInteractionEnabled }
+
+    // 系统不会因为视图隐藏或关掉交互就取消已经按下的手指。在这里统一作废，以后加新面板也不会漏：
+    // 不然按住退格时打开面板，连删会在用户看不见的地方一直删
+    override var isHidden: Bool {
+        didSet { if isHidden, !oldValue { cancelAllTouches() } }
+    }
+
+    override var isUserInteractionEnabled: Bool {
+        didSet { if !isUserInteractionEnabled, oldValue { cancelAllTouches() } }
     }
 
     override func didMoveToWindow() {

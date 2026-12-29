@@ -253,8 +253,9 @@ final class InputControllerTests: XCTestCase {
         XCTAssertFalse(controller.context.isFresh, "移动光标后必须作废本地上文缓存")
 
         output.hostText = "今天天"
+        let readsBeforeTyping = output.contextReads
         type("b")
-        XCTAssertEqual(output.contextReads, 2, "光标移动后下次输入应重新读取宿主上文")
+        XCTAssertEqual(output.contextReads, readsBeforeTyping + 1, "光标移动后下次输入应重新读取宿主上文")
         XCTAssertEqual(engine.contexts.last, "今天天")
     }
 

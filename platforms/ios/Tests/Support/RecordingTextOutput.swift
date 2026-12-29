@@ -11,6 +11,8 @@ final class RecordingTextOutput: TextOutput {
     private(set) var operations: [Operation] = []
     /// 宿主输入框里光标前的全部文本
     var hostText = ""
+    /// 光标后的全部文本
+    var hostTextAfter = ""
     /// 宿主只给这么长的上文（真机大约两三百字）
     var contextWindow = 250
     /// 模拟宿主拿不到上文的情况
@@ -20,6 +22,10 @@ final class RecordingTextOutput: TextOutput {
     var documentContextBeforeInput: String? {
         contextReads += 1
         return contextUnavailable ? nil : String(hostText.suffix(contextWindow))
+    }
+
+    var documentContextAfterInput: String? {
+        contextUnavailable ? nil : String(hostTextAfter.prefix(contextWindow))
     }
 
     func insertText(_ text: String) {
@@ -35,6 +41,10 @@ final class RecordingTextOutput: TextOutput {
     func adjustTextPosition(byCharacterOffset offset: Int) {
         guard offset != 0 else { return }
         operations.append(.moveCursor(offset))
+        let units = Array(hostText.utf16) + Array(hostTextAfter.utf16)
+        let cursor = min(max(hostText.utf16.count + offset, 0), units.count)
+        hostText = String(decoding: units[..<cursor], as: UTF16.self)
+        hostTextAfter = String(decoding: units[cursor...], as: UTF16.self)
     }
 
     var inserted: [String] {
