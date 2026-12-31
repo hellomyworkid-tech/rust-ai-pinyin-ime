@@ -5,16 +5,28 @@
 //!    - 捆绑 Ollama 会额外安装系统托盘服务与数百 MB 冗余运行时；
 //!    - 将模型直接打入安装器会导致每次更新小程序都要重拷 1GB 文件。
 //! 2. **最优解：「轻量安装包 + 设置内一键高速下载 GGUF 模型与 Vulkan GPU 引擎 + 随输入法自动启停」**
-//!    - **推理引擎**：采用官方 `llama-server.exe` (Vulkan GPU 加速版，仅 ~35MB)，直接调用 Windows 自带的
+//!    - **推理引擎**：采用官方 `llama-server.exe` (Vulkan GPU 加速版，仅 ~37MB)，直接调用 Windows 自带的
 //!      NVIDIA RTX 4070 / AMD / Intel Arc 显卡驱动 (`vulkan-1.dll`) 进行 `-ngl 99` 全层 GPU 卸载，无需安装龐大的 CUDA Toolkit！
-//!    - **模型源**：直接对接国内阿里云魔搭社区（ModelScope）高速 CDN 直链，满速下载 `Qwen2.5-0.5B-Instruct` (398MB)
-//!      或 `Qwen2.5-1.5B-Instruct` (986MB)，下载完成后由输入法静默托管在 `127.0.0.1:18434` 端口，真正开箱即用！
+//!    - **模型源**：直接对接国内阿里云魔搭社区（ModelScope）高速 CDN 直链，满速下载 `Qwen2.5-0.5B-Instruct` (491MB)
+//!      或 `Qwen2.5-1.5B-Instruct` (1.12GB)，下载完成后由输入法静默托管在 `127.0.0.1:18434` 端口，真正开箱即用！
+//! 3. **没有核对过的文件不用**：引擎和模型的大小、SHA-256 写在 `published.rs` 里，下载后先核对再解压，
+//!    每次启动引擎前再核对一遍它要用的文件（见 `store.rs`）。所以第三方加速站给错文件也不会被运行。
 
+mod published;
+mod sha256;
+mod store;
+#[cfg(test)]
+mod tests;
+
+use published::{Published, ENGINE_CPU_ZIP, ENGINE_FILES, ENGINE_VULKAN_ZIP, QWEN_05B, QWEN_15B};
 use std::fs;
 use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
+use store::{in_chinese_text, DownloadSource, FetchError, LlmStore, System, VerifiedEngine, VerifiedModel, ENGINE_EXE};
 
 #[cfg(target_os = "windows")]
 use std::os::windows::process::CommandExt;
@@ -29,9 +41,9 @@ pub const MANAGED_LLM_BASE_URL: &str = "http://127.0.0.1:18434/v1";
 /// 内置一键下载模型档位
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BuiltinModelTier {
-    /// 极速轻量版：Qwen2.5-0.5B-Instruct-Q4_K_M (~398 MB)，适合快速下载、核显/CPU/独显通用
+    /// 极速轻量版：Qwen2.5-0.5B-Instruct-Q4_K_M (~491 MB)，适合快速下载、核显/CPU/独显通用
     Qwen05B,
-    /// 旗舰高准版：Qwen2.5-1.5B-Instruct-Q4_K_M (~986 MB)，适合 RTX 4070 等独显，中英代码词汇量最佳
+    /// 旗舰高准版：Qwen2.5-1.5B-Instruct-Q4_K_M (~1.12 GB)，适合 RTX 4070 等独显，中英代码词汇量最佳
     Qwen15B,
 }
 
@@ -52,8 +64,8 @@ impl BuiltinModelTier {
 
     pub fn display_name(self) -> &'static str {
         match self {
-            Self::Qwen05B => "Qwen2.5-0.5B 极速内置版 (约 398MB)",
-            Self::Qwen15B => "Qwen2.5-1.5B 旗舰内置版 (约 986MB · RTX4070 推荐)",
+            Self::Qwen05B => "Qwen2.5-0.5B 极速内置版 (约 491MB)",
+            Self::Qwen15B => "Qwen2.5-1.5B 旗舰内置版 (约 1.12GB · RTX4070 推荐)",
         }
     }
 
@@ -72,13 +84,23 @@ impl BuiltinModelTier {
         Self::ALL.into_iter().find(|t| t.model_id() == model.trim())
     }
 
-    pub fn expected_bytes(self) -> u64 {
+    /// 下载大小，给用户看的
+    pub fn size_text(self) -> &'static str {
         match self {
-            Self::Qwen05B => 397_800_000,
-            Self::Qwen15B => 986_000_000,
+            Self::Qwen05B => "491 MB",
+            Self::Qwen15B => "1.12 GB",
         }
     }
 
+    /// 官方发布的模型文件应有的大小和 SHA-256
+    fn published(self) -> &'static Published {
+        match self {
+            Self::Qwen05B => &QWEN_05B,
+            Self::Qwen15B => &QWEN_15B,
+        }
+    }
+
+    /// 各个地址给的是同一个文件
     pub fn download_urls(self) -> &'static [&'static str] {
         match self {
             Self::Qwen05B => &[
@@ -93,11 +115,27 @@ impl BuiltinModelTier {
     }
 }
 
-const LLAMA_SERVER_ZIP_URLS: &[&str] = &[
-    "https://ghfast.top/https://github.com/ggml-org/llama.cpp/releases/download/b11803/llama-b11803-bin-win-vulkan-x64.zip",
-    "https://github.com/ggml-org/llama.cpp/releases/download/b11803/llama-b11803-bin-win-vulkan-x64.zip",
-    "https://github.com/ggml-org/llama.cpp/releases/download/b11803/llama-b11803-bin-win-cpu-x64.zip",
+/// 引擎压缩包的地址。第三方加速站排在前面（大陆直连 GitHub 很慢），给的文件不对就换下一个
+const ENGINE_SOURCES: &[DownloadSource] = &[
+    DownloadSource {
+        url: "https://gh-proxy.org/https://github.com/ggml-org/llama.cpp/releases/download/b11803/llama-b11803-bin-win-vulkan-x64.zip",
+        file: ENGINE_VULKAN_ZIP,
+    },
+    DownloadSource {
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b11803/llama-b11803-bin-win-vulkan-x64.zip",
+        file: ENGINE_VULKAN_ZIP,
+    },
+    DownloadSource {
+        url: "https://github.com/ggml-org/llama.cpp/releases/download/b11803/llama-b11803-bin-win-cpu-x64.zip",
+        file: ENGINE_CPU_ZIP,
+    },
 ];
+
+/// 核对、下载、启动一次只做一件：启动时的核对还没做完，用户就可能在设置里点了下载
+static BUSY: Mutex<()> = Mutex::new(());
+
+/// 自动启动时，这个档位的文件没有通过校验（按 `BuiltinModelTier as usize` 取）
+static REJECTED: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 pub struct ManagedLocalLlm;
 
@@ -110,21 +148,19 @@ impl ManagedLocalLlm {
         base.join("RustAiPinyinIME").join("local_llm")
     }
 
-    pub fn engine_exe_path() -> PathBuf {
-        Self::root_dir().join("llama-server.exe")
+    fn store() -> LlmStore {
+        LlmStore::new(Self::root_dir())
     }
 
-    pub fn model_path(tier: BuiltinModelTier) -> PathBuf {
-        Self::root_dir().join("models").join(tier.filename())
-    }
-
-    /// 检查某档位内置模型与引擎是否均已下载就绪
+    /// 检查某档位内置模型与引擎的文件是否都在。只看文件在不在，不核对内容（界面绘制时会调用）
     pub fn is_tier_downloaded(tier: BuiltinModelTier) -> bool {
-        let exe_ok = Self::engine_exe_path().exists();
-        let model_ok = fs::metadata(Self::model_path(tier))
-            .map(|m| m.len() > 100 * 1024 * 1024)
-            .unwrap_or(false);
-        exe_ok && model_ok
+        let store = Self::store();
+        store.has_engine() && store.model_path(tier.filename()).exists()
+    }
+
+    /// 这个档位的文件没有通过校验，没有自动启动，要用户重新下载
+    pub fn needs_redownload(tier: BuiltinModelTier) -> bool {
+        REJECTED[tier as usize].load(Ordering::Relaxed)
     }
 
     /// 检查内置推理服务端口 (`127.0.0.1:18434`) 当前是否在线
@@ -146,12 +182,12 @@ impl ManagedLocalLlm {
         }
     }
 
-    /// 若用户之前已下载并启用了内置模型，在输入法启动时静默拉起 `llama-server.exe`
+    /// 若用户之前已下载并启用了内置模型，在输入法启动时静默拉起 `llama-server.exe`。
+    ///
+    /// 先核对再启动，不联网。旧版本下载时没有核对过的文件也在这里核对，对得上就接着用；
+    /// 对不上就不启动，由设置页提示重新下载。
     pub fn auto_start_if_configured(api_base: &str, model_name: &str, enabled: bool) {
         if !enabled || !api_base.contains("18434") {
-            return;
-        }
-        if Self::is_server_running() {
             return;
         }
         let tier = if model_name.contains("1.5b") {
@@ -159,11 +195,32 @@ impl ManagedLocalLlm {
         } else {
             BuiltinModelTier::Qwen05B
         };
-        if Self::is_tier_downloaded(tier) {
-            std::thread::spawn(move || {
-                let _ = Self::start_server_for_tier(tier);
-            });
+        if !Self::is_tier_downloaded(tier) {
+            return;
         }
+        let running = Self::is_server_running();
+        if running && Self::store().engine_dir().exists() {
+            return;
+        }
+        std::thread::spawn(move || {
+            let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+            let store = Self::store();
+            let ready = store
+                .local_engine(ENGINE_FILES)
+                .and_then(|engine| Some((engine, store.local_model(tier.filename(), tier.published())?)));
+            match ready {
+                Some((engine, model)) => {
+                    let _ = Self::start_server(&engine, &model);
+                }
+                None => {
+                    REJECTED[tier as usize].store(true, Ordering::Relaxed);
+                    // 旧版本留下、还在运行的引擎同样没有通过校验
+                    if running {
+                        Self::stop_server();
+                    }
+                }
+            }
+        });
     }
 
     /// 一键下载（若尚未下载）并启动指定档位的内置 GGUF 模型与 Vulkan GPU 推理引擎
@@ -171,70 +228,25 @@ impl ManagedLocalLlm {
     where
         F: Fn(&str),
     {
-        let root = Self::root_dir();
-        let models_dir = root.join("models");
-        fs::create_dir_all(&models_dir).map_err(|e| format!("创建目录失败: {e}"))?;
+        let _busy = BUSY.lock().unwrap_or_else(|e| e.into_inner());
+        fs::create_dir_all(Self::root_dir().join("models")).map_err(|e| format!("创建目录失败: {e}"))?;
+        let store = Self::store();
+        let system = WindowsSystem { on_progress: &on_progress };
 
-        // 1. 确保 llama-server.exe (Vulkan GPU 版) 已就绪
-        if !Self::engine_exe_path().exists() {
-            on_progress("正在下载推理引擎 llama.cpp（约 35 MB）…");
-            let zip_path = root.join("llama-engine.zip");
-            let mut engine_ok = false;
-            for &url in LLAMA_SERVER_ZIP_URLS {
-                if download_file_with_progress(
-                    url,
-                    &zip_path,
-                    36_865_376,
-                    "下载推理引擎",
-                    &on_progress,
-                )
-                .is_ok()
-                {
-                    on_progress("正在解压推理引擎…");
-                    if extract_zip_archive(&zip_path, &root).is_ok()
-                        && Self::engine_exe_path().exists()
-                    {
-                        let _ = fs::remove_file(&zip_path);
-                        engine_ok = true;
-                        break;
-                    }
-                }
-            }
-            if !engine_ok {
-                return Err("下载或解压内置推理引擎 (llama-server.exe) 失败，请检查网络连接".to_string());
-            }
+        let engine = store.obtain_engine(ENGINE_SOURCES, ENGINE_FILES, &system)?;
+        let model = store.obtain_model(
+            tier.filename(),
+            tier.short_name(),
+            tier.published(),
+            tier.download_urls(),
+            &system,
+        )?;
+        for rejected in &REJECTED {
+            rejected.store(false, Ordering::Relaxed);
         }
 
-        // 2. 确保对应的 Qwen2.5 GGUF 模型文件已下载
-        let target_model = Self::model_path(tier);
-        let model_exists = fs::metadata(&target_model)
-            .map(|m| m.len() > 100 * 1024 * 1024)
-            .unwrap_or(false);
-
-        if !model_exists {
-            let mut model_ok = false;
-            for &url in tier.download_urls() {
-                if download_file_with_progress(
-                    url,
-                    &target_model,
-                    tier.expected_bytes(),
-                    &format!("下载 {}", tier.short_name()),
-                    &on_progress,
-                )
-                .is_ok()
-                {
-                    model_ok = true;
-                    break;
-                }
-            }
-            if !model_ok {
-                return Err(format!("下载 {} 失败，请检查网络连接", tier.short_name()));
-            }
-        }
-
-        // 3. 启动内置 llama-server 进程
         on_progress(&format!("正在启动 {}（GPU 加速）…", tier.short_name()));
-        Self::start_server_for_tier(tier)?;
+        Self::start_server(&engine, &model)?;
         on_progress(&format!(
             "已启用 {}，本地 AI 选词已生效。",
             tier.short_name()
@@ -242,25 +254,18 @@ impl ManagedLocalLlm {
         Ok(())
     }
 
-    pub fn start_server_for_tier(tier: BuiltinModelTier) -> Result<(), String> {
-        let exe = Self::engine_exe_path();
-        let model = Self::model_path(tier);
-        if !exe.exists() {
-            return Err("未找到内置推理引擎 llama-server.exe".to_string());
-        }
-        if !model.exists() {
-            return Err(format!("未找到模型文件: {}", model.display()));
-        }
-
+    /// 启动引擎。两个参数只有核对通过才拿得到，所以没有核对过的程序到不了这里
+    fn start_server(engine: &VerifiedEngine, model: &VerifiedModel) -> Result<(), String> {
         // 先停止旧实例，确保切换 0.5B / 1.5B 模型时加载最新权重
         Self::stop_server();
         std::thread::sleep(Duration::from_millis(200));
 
-        let mut cmd = Command::new(&exe);
-        cmd.current_dir(Self::root_dir())
+        let mut cmd = Command::new(engine.exe());
+        // 引擎会加载工作目录里的 ggml-*.dll，工作目录也只能是核对过的那个
+        cmd.current_dir(engine.dir())
             .args([
                 "-m",
-                &model.to_string_lossy(),
+                &model.path().to_string_lossy(),
                 "--host",
                 "127.0.0.1",
                 "--port",
@@ -296,85 +301,95 @@ impl ManagedLocalLlm {
     }
 }
 
-fn download_file_with_progress<F>(
-    url: &str,
-    dest: &PathBuf,
-    expected_bytes: u64,
-    stage_label: &str,
-    on_progress: &F,
-) -> Result<(), String>
-where
-    F: Fn(&str),
-{
-    let part_path = dest.with_extension("part");
-    let mut cmd = Command::new("curl.exe");
-    cmd.args([
-        "-L",
-        "--fail",
-        "--retry",
-        "2",
-        "--connect-timeout",
-        "10",
-        "-o",
-        &part_path.to_string_lossy(),
-        url,
-    ])
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
+/// 用 Windows 自带的 `curl.exe` 下载、`tar.exe` 解压。不带 `.exe` 的名字只有在别的系统上跑测试时才用到
+const CURL: &str = if cfg!(target_os = "windows") { "curl.exe" } else { "curl" };
+const TAR: &str = if cfg!(target_os = "windows") { "tar.exe" } else { "tar" };
 
-    #[cfg(target_os = "windows")]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+struct WindowsSystem<'a> {
+    on_progress: &'a dyn Fn(&str),
+}
+
+impl System for WindowsSystem<'_> {
+    fn fetch(&self, source: &DownloadSource, to: &Path, name: &str) -> Result<(), FetchError> {
+        let total = source.file.bytes;
+        let mut cmd = Command::new(CURL);
+        // 不带 --retry：curl 8.14 带着它时，连不上、断线、404 的退出码都是 0，会被当成下好了。
+        // 失败了换下一个地址就是重试
+        cmd.args(["-L", "--fail", "--connect-timeout", "10", "--max-filesize"])
+            .arg(total.to_string())
+            .arg("-o")
+            .arg(to)
+            .arg(source.url)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+
+        #[cfg(target_os = "windows")]
+        {
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| FetchError::Local(format!("无法调用系统下载器 curl.exe: {e}")))?;
+
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => return Ok(()),
+                Ok(Some(status)) => {
+                    return Err(match status.code() {
+                        Some(23) => FetchError::Local("写入下载的文件失败，请检查磁盘空间".to_string()),
+                        // 超过 --max-filesize
+                        Some(63) => FetchError::WrongFile,
+                        _ => FetchError::Unreachable,
+                    });
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = child.kill();
+                    return Err(FetchError::Local(format!("等待下载进程失败: {e}")));
+                }
+            }
+            if let Ok(meta) = fs::metadata(to) {
+                let received = meta.len();
+                if received > total {
+                    // 比官方的文件还大，一定不对。服务器事先没报长度时 --max-filesize 管不住，不能任它占满磁盘
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(FetchError::WrongFile);
+                }
+                let mb = |bytes: u64| bytes as f64 / 1_000_000.0;
+                let percent = (received as f64 / total as f64 * 100.0).min(99.9);
+                let speed = mb(received) / start.elapsed().as_secs_f64().max(0.5);
+                self.report(&format!(
+                    "下载{}  {percent:.0}%  ·  {:.0}/{:.0} MB  ·  {speed:.1} MB/s",
+                    in_chinese_text(name).trim_end(),
+                    mb(received),
+                    mb(total),
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(350));
+        }
     }
 
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("无法调用系统下载器 curl.exe: {e}"))?;
+    fn unpack(&self, archive: &Path, dir: &Path) -> Result<(), String> {
+        extract_zip_archive(archive, dir)
+    }
 
-    let start = Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    let final_len = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-                    if final_len < 1024 * 1024 {
-                        let _ = fs::remove_file(&part_path);
-                        return Err("下载的文件体积异常偏小".to_string());
-                    }
-                    let _ = fs::remove_file(dest);
-                    fs::rename(&part_path, dest)
-                        .map_err(|e| format!("重命名下载文件失败: {e}"))?;
-                    return Ok(());
-                } else {
-                    let _ = fs::remove_file(&part_path);
-                    return Err(format!("下载返回非零状态码: {status}"));
-                }
-            }
-            Ok(None) => {
-                if let Ok(meta) = fs::metadata(&part_path) {
-                    let cur_bytes = meta.len();
-                    let cur_mb = cur_bytes as f64 / (1024.0 * 1024.0);
-                    let total_mb = expected_bytes.max(1) as f64 / (1024.0 * 1024.0);
-                    let pct = ((cur_bytes as f64 / expected_bytes.max(1) as f64) * 100.0).min(99.9);
-                    let secs = start.elapsed().as_secs_f64().max(0.5);
-                    let speed_mb = cur_mb / secs;
-                    on_progress(&format!(
-                        "{stage_label}  {pct:.0}%  ·  {cur_mb:.0}/{total_mb:.0} MB  ·  {speed_mb:.1} MB/s"
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(350));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                return Err(format!("等待下载进程失败: {e}"));
-            }
-        }
+    fn stop_server(&self) {
+        ManagedLocalLlm::stop_server();
+        // 等进程真正退出、放开文件
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    fn report(&self, text: &str) {
+        (self.on_progress)(text);
     }
 }
 
-fn extract_zip_archive(zip_path: &PathBuf, dest_dir: &PathBuf) -> Result<(), String> {
+fn extract_zip_archive(zip_path: &Path, dest_dir: &Path) -> Result<(), String> {
     // 1. 优先使用 Windows 10/11 内置极速 `tar.exe -xf` 解压
-    let mut cmd = Command::new("tar.exe");
+    let mut cmd = Command::new(TAR);
     cmd.args([
         "-xf",
         &zip_path.to_string_lossy(),
@@ -390,11 +405,8 @@ fn extract_zip_archive(zip_path: &PathBuf, dest_dir: &PathBuf) -> Result<(), Str
     }
 
     if let Ok(status) = cmd.status() {
-        if status.success() {
-            flatten_nested_llama_dir(dest_dir);
-            if dest_dir.join("llama-server.exe").exists() {
-                return Ok(());
-            }
+        if status.success() && dest_dir.join(ENGINE_EXE).exists() {
+            return Ok(());
         }
     }
 
@@ -418,32 +430,5 @@ fn extract_zip_archive(zip_path: &PathBuf, dest_dir: &PathBuf) -> Result<(), Str
     if !status.success() {
         return Err("解压压缩包失败".to_string());
     }
-    flatten_nested_llama_dir(dest_dir);
     Ok(())
-}
-
-/// 若压缩包内含有一层子目录（如 `build/bin/llama-server.exe`），将其中的 `.exe` 与 `.dll` 提升至 `dest_dir` 根目录
-fn flatten_nested_llama_dir(dest_dir: &PathBuf) {
-    if dest_dir.join("llama-server.exe").exists() {
-        return;
-    }
-    fn walk_and_move(curr: &PathBuf, root: &PathBuf) {
-        let Ok(entries) = fs::read_dir(curr) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk_and_move(&path, root);
-            } else if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
-                let lower = ext.to_ascii_lowercase();
-                if matches!(lower.as_str(), "exe" | "dll") {
-                    if let Some(name) = path.file_name() {
-                        let _ = fs::rename(&path, root.join(name));
-                    }
-                }
-            }
-        }
-    }
-    walk_and_move(dest_dir, dest_dir);
 }

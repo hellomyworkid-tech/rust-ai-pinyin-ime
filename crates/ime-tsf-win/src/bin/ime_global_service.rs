@@ -4506,13 +4506,11 @@ unsafe fn settings_draw_item(dis: &DRAWITEMSTRUCT) {
     if let Some(tier) = tile_tier(id) {
         let slot = tier_slot(tier);
         let active = ACTIVE_BUILTIN_TIER.load(Ordering::Relaxed) == slot;
-        let enabled = ACTIVE_BUILTIN_ENABLED.load(Ordering::Relaxed);
+        let rejected = ManagedLocalLlm::needs_redownload(tier);
+        let enabled = ACTIVE_BUILTIN_ENABLED.load(Ordering::Relaxed) && !rejected;
         let downloading = DOWNLOADING_TIER.load(Ordering::Relaxed) == slot;
         let downloaded = ManagedLocalLlm::is_tier_downloaded(tier);
-        let size_txt = match tier {
-            BuiltinModelTier::Qwen05B => "398 MB",
-            BuiltinModelTier::Qwen15B => "986 MB",
-        };
+        let size_txt = tier.size_text();
 
         let (fill, border, title_col, title_font) = if active || downloading {
             (C_ACCENT_SOFT, C_ACCENT, C_ACCENT, r.f_body_bold)
@@ -4529,6 +4527,8 @@ unsafe fn settings_draw_item(dis: &DRAWITEMSTRUCT) {
 
         let (sub, sub_col) = if downloading {
             ("正在下载 / 启动…".to_string(), C_ACCENT)
+        } else if rejected {
+            ("校验未通过 · 点击重新下载".to_string(), C_TEXT2)
         } else if active && enabled {
             ("使用中 · GPU 加速".to_string(), C_GREEN)
         } else if active {
