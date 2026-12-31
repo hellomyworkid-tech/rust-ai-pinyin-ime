@@ -871,6 +871,40 @@ fn c_abi_space_after_paging_and_candidates() {
 }
 
 #[test]
+fn c_abi_clear_user_dict_leaves_no_copy_behind() {
+    let dir = std::env::temp_dir().join(format!("ime-ffi-c-clear-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("user_dict.json");
+    {
+        let engine = ImeEngine::open(&lexicon_path(), Some(&path)).expect("open");
+        let default_shiyan = top_for(&engine, "shiyan");
+        let learned = pick_second_candidate(&engine, "shiyan");
+        pick_second_candidate(&engine, "jishu");
+        // 清空时正在输入：候选按空词库重算
+        type_letters(&engine, "shiyan");
+        assert_eq!(engine.user_dict_count(), 2);
+        engine.clear_user_dict().expect("clear");
+        assert_eq!(engine.user_dict_count(), 0);
+        let view = json(&engine.view());
+        assert_eq!(view["visible_candidates"][0]["text"], default_shiyan.as_str());
+        assert_ne!(learned, default_shiyan);
+    }
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "词库、备份、临时文件都没了");
+
+    let lexicon = CString::new(lexicon_path().to_str().unwrap()).unwrap();
+    let dict = CString::new(path.to_str().unwrap()).unwrap();
+    unsafe {
+        assert_eq!(ime_engine_clear_user_dict(std::ptr::null_mut()), -1);
+        for dict in [std::ptr::null(), dict.as_ptr()] {
+            let engine = ime_engine_new(lexicon.as_ptr(), dict, std::ptr::null_mut());
+            assert_eq!(ime_engine_clear_user_dict(engine), 0);
+            ime_engine_free(engine);
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn c_abi_reload_user_dict() {
     let dir = std::env::temp_dir().join(format!("ime-ffi-c-reload-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -3211,10 +3245,10 @@ fn t9_audit_c_user_dict_syllable_boundary_prevents_fangan_leak() {
         .unwrap()
         .as_secs();
     let legacy_json = format!(
-        r#"{{"records":{{"fangan":[{{"text":"反感","commit_count":5,"explicit_count":3,"last_used_unix":{} }}]}}}}"#,
-        now_ts
+        r#"{{"records":{{"fangan\t反感":{{"text":"反感","code_key":"fangan","dynamic_score":12.0,"last_updated_secs":{now_ts},"commit_count":5,"explicit_count":3}}}},"custom_words":{{"fangan":["反感"]}},"user_bigrams":{{}},"decay_lambda":0.0000011}}"#
     );
     std::fs::write(&p3, legacy_json).unwrap();
+    assert_eq!(ImeEngine::open(&lexicon_path(), Some(&p3)).expect("open").user_dict_count(), 1, "旧版文件读得进来");
     assert_fangan_clean(&p3, "legacy_no_syllable_code");
 
     let _ = std::fs::remove_dir_all(&base_dir);

@@ -28,6 +28,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
+use user_dict::storage::{self, Stored};
 
 /// 候选是模糊音 / 错键纠错猜出来的，不是用户原样敲出来的
 pub fn is_fuzzy_or_misread(c: &Candidate) -> bool {
@@ -53,6 +54,9 @@ struct UserDictPersistence {
     pending_writes: Arc<AtomicUsize>,
     /// 内存里的词库有还没交给写盘线程的改动
     dirty: bool,
+    /// 文件里有还没拿到、也没另存的内容（现在读不了，或者坏了又没能另存）：在读到它之前绝不能写，
+    /// 否则那里面的学习记录就永远没了
+    hold: bool,
 }
 
 impl UserDictPersistence {
@@ -76,6 +80,12 @@ impl UserDictPersistence {
     }
 }
 
+/// 在标准错误上报告个人词库文件的问题。不用 `eprintln!`：标准错误不可写时它会 panic，写盘线程就没了
+fn report_user_dict_problem(path: &std::path::Path, problem: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    let _ = writeln!(std::io::stderr(), "[ime-core] 个人词库{problem}（{}）", path.display());
+}
+
 /// 写盘线程的主循环：合并积压的快照只写最新的一份；失败只报告一次，直到下一次写成功
 fn run_user_dict_writer(
     path: PathBuf,
@@ -86,6 +96,7 @@ fn run_user_dict_writer(
     // 以前写到一半被杀掉的进程留下的临时文件（留 10 分钟余量，不碰别的进程正在写的）
     user_dict::remove_stale_tmp_files(&path, Duration::from_secs(600));
     let mut failure_reported = false;
+    let mut spare_failure_reported = false;
     while let Ok(first) = rx.recv() {
         let mut latest: Option<UserDict> = None;
         let mut drained_saves = 0usize;
@@ -102,6 +113,16 @@ fn run_user_dict_writer(
             next = rx.try_recv().ok();
         }
         if let Some(snapshot) = latest {
+            let known = *stamp.lock().unwrap_or_else(|e| e.into_inner());
+            // 备份没做成不影响这次写入，下次写之前还会再试
+            match storage::keep_spare(&path, known) {
+                Ok(()) => spare_failure_reported = false,
+                Err(_) if spare_failure_reported => {}
+                Err(error) => {
+                    spare_failure_reported = true;
+                    report_user_dict_problem(&path, format_args!("备份失败：{error}"));
+                }
+            }
             let written = snapshot
                 .to_json_bytes()
                 .and_then(|json| user_dict::write_file_atomically(&path, &json));
@@ -113,12 +134,9 @@ fn run_user_dict_writer(
                 Err(error) => {
                     if !failure_reported {
                         failure_reported = true;
-                        use std::io::Write;
-                        // 不用 eprintln!：标准错误不可写时它会 panic，写盘线程就没了
-                        let _ = writeln!(
-                            std::io::stderr(),
-                            "[ime-core] 个人词库写入失败（{}）：{error}。之后每次上屏仍会重试，写成功之前不再重复报告",
-                            path.display()
+                        report_user_dict_problem(
+                            &path,
+                            format_args!("写入失败：{error}。之后每次上屏仍会重试，写成功之前不再重复报告"),
                         );
                     }
                 }
@@ -458,19 +476,29 @@ impl ImeCoreEngine {
     /// 所以一次上屏至多取一份快照；引擎销毁时也会补交一次并等它写完）。写盘线程把积压的快照合并为一次写入。
     /// 键盘钩子线程本身绝不做磁盘 I/O，避免触发 Windows 低级钩子超时被系统摘除。
     /// 写入失败在标准错误上报告一次（之后每次上屏仍会重试，写成功后再失败才会再次报告）。
+    ///
+    /// 文件现在读不了时先用空词库，不写文件，能读了再接上；内容坏了就另存坏文件，从备份恢复（见 [`user_dict::storage`]）。
     pub fn enable_persistence(&mut self, path: PathBuf) {
         // 换路径时，旧路径上还没交出去的改动先交出去
         self.flush_user_dict();
-        // 先取文件的修改时间与长度再读内容：两步之间文件若被换掉，下次检查会发现不一致并重读，不会漏掉
-        let stamp = FileStamp::probe(&path).ok().flatten();
-        let (dict, cleaned) = match stamp {
-            Some(_) => UserDict::read_from_file(&path).unwrap_or_else(|_| (UserDict::new(), false)),
-            None => (UserDict::new(), false),
+        let mut hold = false;
+        let (dict, stamp, dirty) = match storage::read(&path) {
+            Stored::Missing => (UserDict::new(), None, false),
+            // 读入时清掉了历史残片：把清理后的结果写回去（经写盘线程，不在调用线程上做 I/O）
+            Stored::Read { dict, cleaned, stamp } => (dict, Some(stamp), cleaned),
+            Stored::Unreadable(error) => {
+                report_user_dict_problem(&path, format_args!("现在读不了，先不写入：{error}"));
+                hold = true;
+                (UserDict::new(), None, false)
+            }
+            Stored::Damaged { error, kept } => {
+                report_user_dict_problem(&path, format_args!("内容损坏，另存坏文件{}：{error}", if kept.is_ok() { "" } else { "失败" }));
+                hold = kept.is_err();
+                // 坏文件的修改时间不能记成「本引擎认得的」，否则它会被当成好的拿去做备份
+                (storage::read_spare(&path).unwrap_or_else(UserDict::new), None, true)
+            }
         };
-        self.user_dict = dict;
-        if let Ok(mut guard) = self.t9_lattice_cache.lock() {
-            *guard = None;
-        }
+        self.replace_user_dict(dict);
         let stamp = Arc::new(Mutex::new(stamp));
         let pending_writes = Arc::new(AtomicUsize::new(0));
         let (tx, rx) = mpsc::channel::<PersistMessage>();
@@ -485,10 +513,17 @@ impl ImeCoreEngine {
             tx,
             stamp,
             pending_writes,
-            // 读入时清掉了历史残片：把清理后的结果写回去（经写盘线程，不在调用线程上做 I/O）
-            dirty: cleaned,
+            dirty,
+            hold,
         });
         self.flush_user_dict();
+    }
+
+    fn replace_user_dict(&mut self, dict: UserDict) {
+        self.user_dict = dict;
+        if let Ok(mut guard) = self.t9_lattice_cache.lock() {
+            *guard = None;
+        }
     }
 
     fn mark_user_dict_dirty(&mut self) {
@@ -499,12 +534,21 @@ impl ImeCoreEngine {
 
     /// 把个人词库自上次以来的改动交给写盘线程：取一份快照（克隆整个词库），由写盘线程序列化并写入文件。
     /// 没有改动或没有启用持久化时什么也不做。直接使用本引擎学习接口的调用方在一批学习结束后调用它
-    /// （`KeySession` 会在每次输入结束时自动调用）
+    /// （`KeySession` 会在每次输入结束时自动调用）。
+    ///
+    /// 之前读不了的文件在这里再试一次：能读了就换成文件里的词库，读不了的那段时间学到的丢弃；仍读不了就不写
     pub fn flush_user_dict(&mut self) {
+        if self.persistence.as_ref().is_some_and(|p| p.dirty && p.hold) {
+            let _ = self.take_in_user_dict_file();
+        }
+        self.send_user_dict_snapshot();
+    }
+
+    fn send_user_dict_snapshot(&mut self) {
         let Some(persistence) = self.persistence.as_mut() else {
             return;
         };
-        if !persistence.dirty {
+        if !persistence.dirty || persistence.hold {
             return;
         }
         persistence.dirty = false;
@@ -521,33 +565,74 @@ impl ImeCoreEngine {
     }
 
     /// 词库文件若被别的进程改过（修改时间或长度与本引擎上次读入 / 写出时不同）就重新读入，
-    /// 返回是否重新读入了；没有启用持久化时返回 `Ok(false)`。读取或解析失败时返回错误，内存里的词库保持不变。
+    /// 返回是否重新读入了；没有启用持久化时返回 `Ok(false)`。读取失败时返回错误，内存里的词库保持不变，
+    /// 并且在能读到文件之前不再写它。内容坏了时另存坏文件，用内存和备份里较新的一份重写：
+    /// 换成了备份返回 `Ok(true)`，内存里的较新则保持不变、返回错误。
     ///
     /// 已经交给写盘线程的快照会先写完再比较（否则它稍后会盖掉刚读入的内容）。
     /// 文件被删掉（别的进程清空了个人词库）按「变成了空词库」处理。
     /// 重新读入时，内存里还没交出去的改动（只可能是当前这次输入中途学到的）被丢弃
     pub fn reload_user_dict_if_changed(&mut self) -> std::io::Result<bool> {
+        let reloaded = self.take_in_user_dict_file();
+        self.send_user_dict_snapshot();
+        reloaded
+    }
+
+    fn take_in_user_dict_file(&mut self) -> std::io::Result<bool> {
         let Some(persistence) = self.persistence.as_mut() else {
             return Ok(false);
         };
         persistence.wait_for_writer(Duration::from_secs(2));
-        // 先取修改时间与长度再读内容，理由同 `enable_persistence`
-        let current = FileStamp::probe(&persistence.path)?;
-        if current == persistence.known_stamp() {
+        if !persistence.hold && FileStamp::probe(&persistence.path)? == persistence.known_stamp() {
             return Ok(false);
         }
-        let (dict, cleaned) = match current {
-            Some(_) => UserDict::read_from_file(&persistence.path)?,
-            None => (UserDict::new(), false),
+        let (dict, stamp, cleaned) = match storage::read(&persistence.path) {
+            Stored::Missing => (UserDict::new(), None, false),
+            Stored::Read { dict, cleaned, stamp } => (dict, Some(stamp), cleaned),
+            Stored::Unreadable(error) => {
+                persistence.hold = true;
+                return Err(error);
+            }
+            Stored::Damaged { error, kept } => {
+                persistence.hold = kept.is_err();
+                persistence.set_known_stamp(None);
+                persistence.dirty = true;
+                // 全局序号只增不减，大的学得多
+                let newer = storage::read_spare(&persistence.path).filter(|spare| spare.next_seq > self.user_dict.next_seq);
+                let Some(spare) = newer else {
+                    return Err(error);
+                };
+                self.replace_user_dict(spare);
+                return Ok(true);
+            }
         };
-        self.user_dict = dict;
-        if let Ok(mut guard) = self.t9_lattice_cache.lock() {
-            *guard = None;
-        }
-        persistence.set_known_stamp(current);
+        persistence.hold = false;
         persistence.dirty = cleaned;
-        self.flush_user_dict();
+        persistence.set_known_stamp(stamp);
+        self.replace_user_dict(dict);
         Ok(true)
+    }
+
+    /// 清空个人词库：内存里的、文件里的，连同备份、坏掉的旧文件和临时文件。没有启用持久化时只清内存。
+    /// 有文件删不掉时返回错误；词库文件本身还在时，内存里的也保持不变
+    pub fn clear_user_dict(&mut self) -> std::io::Result<()> {
+        let mut removed = Ok(());
+        if let Some(persistence) = self.persistence.as_mut() {
+            // 排着队的快照先写完，否则它稍后会把刚删掉的又写回来
+            persistence.wait_for_writer(Duration::from_secs(5));
+            if persistence.pending_writes.load(Ordering::Acquire) > 0 {
+                return Err(std::io::ErrorKind::TimedOut.into());
+            }
+            removed = storage::remove_all(&persistence.path);
+            if removed.is_err() && FileStamp::probe(&persistence.path)?.is_some() {
+                return removed;
+            }
+            persistence.set_known_stamp(None);
+            persistence.dirty = false;
+            persistence.hold = false;
+        }
+        self.replace_user_dict(UserDict::new());
+        removed
     }
 
     /// 等写盘线程把已经交给它的快照写完（最多等 `timeout`）。测试和工具用；正常使用不需要
@@ -1993,10 +2078,12 @@ mod tests {
         assert!(path.exists(), "the queued snapshot was written before comparing");
         assert!(engine.user_dict.user_boost("shiyan", "誓言") > 0.0);
 
-        // 文件被写坏：报错，内存里的词库保持不变
+        // 文件被写坏：报错，内存里的词库保持不变，并且写回去
         std::fs::write(&path, b"{ not json").unwrap();
         assert!(engine.reload_user_dict_if_changed().is_err());
         assert!(engine.user_dict.user_boost("shiyan", "誓言") > 0.0);
+        engine.wait_for_user_dict_writes(WRITE_WAIT);
+        assert!(UserDict::load_from_file(&path).unwrap().user_boost("shiyan", "誓言") > 0.0);
 
         // 文件被删掉（别的进程清空了个人词库）：按空词库重新读入
         std::fs::remove_file(&path).unwrap();
@@ -2010,6 +2097,317 @@ mod tests {
         plain.flush_user_dict();
         assert!(!plain.reload_user_dict_if_changed().unwrap());
         assert!(plain.user_dict.user_boost("shiyan", "誓言") > 0.0);
+    }
+
+    fn names_in(dir: &TempDir) -> Vec<String> {
+        let mut names: Vec<String> =
+            std::fs::read_dir(&dir.0).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        names.sort();
+        names
+    }
+
+    fn learn_and_write(engine: &mut ImeCoreEngine, code: &str, text: &str) {
+        engine.commit_candidate_ex(code, text, None, true);
+        engine.flush_user_dict();
+        engine.wait_for_user_dict_writes(WRITE_WAIT);
+    }
+
+    /// 把文件的修改时间往前拨
+    fn make_older(path: &std::path::Path, hours: u64) {
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(std::time::SystemTime::now() - Duration::from_secs(hours * 3600)).unwrap();
+    }
+
+    #[test]
+    fn test_a_damaged_file_is_kept_aside_and_learning_goes_on() {
+        let dir = TempDir::new("damaged");
+        let path = dir.0.join("user_dict.json");
+        // 旧版本留下的词库，没有备份，后半截丢了
+        let mut old = UserDict::new();
+        old.record_commit("shiyan", "誓言", None);
+        old.save_to_file(&path).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        let half = &whole[..whole.len() / 2];
+        std::fs::write(&path, half).unwrap();
+
+        let mut engine = persistent_engine(&path);
+        learn_and_write(&mut engine, "jishu", "级数");
+        let kept: Vec<String> = names_in(&dir).into_iter().filter(|n| n.contains(".damaged-")).collect();
+        assert_eq!(kept.len(), 1, "坏文件另存在旁边");
+        assert_eq!(std::fs::read(dir.0.join(&kept[0])).unwrap(), half);
+        assert!(UserDict::load_from_file(&path).unwrap().user_boost("jishu", "级数") > 0.0);
+    }
+
+    /// 备份满一天该换了，正好这时文件坏了：坏文件不能换掉好备份，下次打开还要靠它
+    #[test]
+    fn test_a_damaged_file_does_not_replace_an_old_spare() {
+        let dir = TempDir::new("old-spare");
+        let path = dir.0.join("user_dict.json");
+        let spare = dir.0.join("user_dict.json.bak");
+        let mut engine = persistent_engine(&path);
+        learn_and_write(&mut engine, "shiyan", "誓言");
+        learn_and_write(&mut engine, "jishu", "级数");
+        drop(engine);
+        make_older(&spare, 25);
+        std::fs::write(&path, b"{ damaged").unwrap();
+        let engine = persistent_engine(&path);
+        engine.wait_for_user_dict_writes(WRITE_WAIT);
+        assert!(UserDict::load_from_file(&spare).unwrap().user_boost("shiyan", "誓言") > 0.0);
+    }
+
+    #[test]
+    fn test_damage_costs_at_most_a_day() {
+        let dir = TempDir::new("spare");
+        let path = dir.0.join("user_dict.json");
+        let spare = dir.0.join("user_dict.json.bak");
+        let mut engine = persistent_engine(&path);
+        learn_and_write(&mut engine, "shiyan", "誓言");
+        assert!(!spare.exists(), "头一次写，还没有上一版");
+        learn_and_write(&mut engine, "jishu", "级数");
+        assert!(UserDict::load_from_file(&spare).unwrap().user_boost("shiyan", "誓言") > 0.0);
+
+        // 一天之内不换，过了一天换成当时的上一版
+        learn_and_write(&mut engine, "gongshi", "公式");
+        assert_eq!(UserDict::load_from_file(&spare).unwrap().user_boost("jishu", "级数"), 0.0);
+        make_older(&spare, 25);
+        learn_and_write(&mut engine, "shenghuo", "生火");
+        let saved = UserDict::load_from_file(&spare).unwrap();
+        assert!(saved.user_boost("gongshi", "公式") > 0.0 && saved.user_boost("shenghuo", "生火") == 0.0);
+        drop(engine);
+        assert_eq!(names_in(&dir), ["user_dict.json", "user_dict.json.bak"]);
+
+        // 词库坏了：从备份恢复，写回去，接着学
+        std::fs::write(&path, vec![0u8; 500]).unwrap();
+        let mut engine = persistent_engine(&path);
+        assert!(engine.user_dict.user_boost("gongshi", "公式") > 0.0);
+        engine.wait_for_user_dict_writes(WRITE_WAIT);
+        assert!(UserDict::load_from_file(&path).unwrap().user_boost("gongshi", "公式") > 0.0);
+        learn_and_write(&mut engine, "shiyan", "实验");
+        assert!(UserDict::load_from_file(&spare).unwrap().user_boost("gongshi", "公式") > 0.0, "坏文件没有顶掉备份");
+        let restored = UserDict::load_from_file(&path).unwrap();
+        assert!(restored.user_boost("gongshi", "公式") > 0.0 && restored.user_boost("shiyan", "实验") > 0.0);
+        drop(engine);
+
+        // 备份也坏了：两份都不能用，从空的开始，照样能学
+        std::fs::write(&path, b"[]").unwrap();
+        std::fs::write(&spare, b"{").unwrap();
+        let mut engine = persistent_engine(&path);
+        assert!(engine.user_dict.records.is_empty());
+        learn_and_write(&mut engine, "jishu", "级数");
+        // 从空的开始也要会淡忘
+        assert!(engine.user_dict.decay_lambda > 0.0);
+        assert!(UserDict::load_from_file(&path).unwrap().user_boost("jishu", "级数") > 0.0);
+        assert_eq!(names_in(&dir).iter().filter(|n| n.contains(".damaged-")).count(), 2);
+    }
+
+    #[test]
+    fn test_a_running_engine_repairs_a_damaged_file_from_the_newest_copy() {
+        let dir = TempDir::new("repair");
+        let path = dir.0.join("user_dict.json");
+        let mut fresh = persistent_engine(&path);
+        learn_and_write(&mut fresh, "shiyan", "誓言");
+        let mut stale = persistent_engine(&path);
+        learn_and_write(&mut fresh, "jishu", "级数");
+        learn_and_write(&mut fresh, "gongshi", "公式");
+
+        // 内存里的比备份新：保留内存里的，写回文件
+        std::fs::write(&path, b"{ not json").unwrap();
+        assert!(fresh.reload_user_dict_if_changed().is_err());
+        assert!(!fresh.reload_user_dict_if_changed().unwrap(), "已经修好，不再报错");
+        assert!(UserDict::load_from_file(&path).unwrap().user_boost("gongshi", "公式") > 0.0);
+
+        // 早先打开的引擎内存里是旧的，备份比它新：换成备份
+        std::fs::copy(&path, dir.0.join("user_dict.json.bak")).unwrap();
+        std::fs::write(&path, b"{ broken again").unwrap();
+        assert!(stale.reload_user_dict_if_changed().unwrap());
+        assert!(stale.user_dict.user_boost("gongshi", "公式") > 0.0);
+        stale.wait_for_user_dict_writes(WRITE_WAIT);
+        assert!(UserDict::load_from_file(&path).unwrap().user_boost("gongshi", "公式") > 0.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_an_unreadable_file_is_never_overwritten_and_is_picked_up_later() {
+        use std::os::unix::fs::PermissionsExt;
+        let allow = |path: &std::path::Path, mode| {
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let dir = TempDir::new("unreadable");
+        let path = dir.0.join("user_dict.json");
+        let mut old = UserDict::new();
+        old.record_commit("shiyan", "誓言", None);
+        old.save_to_file(&path).unwrap();
+        let before = std::fs::read(&path).unwrap();
+
+        // 打开时读不了：能打字、能学，但不写
+        allow(&path, 0o000);
+        let mut engine = persistent_engine(&path);
+        assert!(engine.user_dict.records.is_empty());
+        learn_and_write(&mut engine, "jishu", "级数");
+        assert!(engine.user_dict.user_boost("jishu", "级数") > 0.0);
+        assert!(engine.reload_user_dict_if_changed().is_err());
+        drop(engine);
+        allow(&path, 0o600);
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(names_in(&dir), ["user_dict.json"]);
+
+        // 能读了：键盘再出现时接上；没有再出现，下一次输入结束时也会接上
+        for by_reload in [true, false] {
+            allow(&path, 0o000);
+            let mut engine = persistent_engine(&path);
+            allow(&path, 0o600);
+            if by_reload {
+                assert!(engine.reload_user_dict_if_changed().unwrap());
+            } else {
+                learn_and_write(&mut engine, "gongshi", "公式");
+            }
+            assert!(engine.user_dict.user_boost("shiyan", "誓言") > 0.0);
+            learn_and_write(&mut engine, "jishu", "级数");
+            let saved = UserDict::load_from_file(&path).unwrap();
+            assert!(saved.user_boost("shiyan", "誓言") > 0.0 && saved.user_boost("jishu", "级数") > 0.0);
+        }
+
+        // 用到一半，别的进程写过的新版本读不了：不能拿内存里的旧版本盖掉它
+        let mut engine = persistent_engine(&path);
+        let mut newer = UserDict::load_from_file(&path).unwrap();
+        newer.record_commit("shenghuo", "生火", None);
+        newer.save_to_file(&path).unwrap();
+        allow(&path, 0o000);
+        assert!(engine.reload_user_dict_if_changed().is_err());
+        assert!(engine.user_dict.user_boost("shiyan", "誓言") > 0.0, "内存里的还能用");
+        learn_and_write(&mut engine, "jishu", "级数");
+        allow(&path, 0o600);
+        assert!(UserDict::load_from_file(&path).unwrap().user_boost("shenghuo", "生火") > 0.0);
+        assert!(engine.reload_user_dict_if_changed().unwrap());
+        assert!(engine.user_dict.user_boost("shenghuo", "生火") > 0.0);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_a_damaged_file_that_cannot_be_kept_aside_is_not_overwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new("no-room");
+        let path = dir.0.join("user_dict.json");
+        std::fs::write(&path, b"{ damaged").unwrap();
+        // 目录不能写：另存不了
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let mut engine = persistent_engine(&path);
+        std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(engine.persistence.as_ref().unwrap().hold);
+        assert_eq!(std::fs::read(&path).unwrap(), b"{ damaged");
+        // 能另存了：这一次就接着写，内存里学到的也在
+        learn_and_write(&mut engine, "jishu", "级数");
+        assert!(UserDict::load_from_file(&path).unwrap().user_boost("jishu", "级数") > 0.0);
+        assert_eq!(names_in(&dir).iter().filter(|n| n.contains(".damaged-")).count(), 1);
+    }
+
+    #[test]
+    fn test_clearing_removes_every_copy() {
+        let dir = TempDir::new("clear");
+        let path = dir.0.join("user_dict.json");
+        let mut engine = persistent_engine(&path);
+        learn_and_write(&mut engine, "shiyan", "誓言");
+        learn_and_write(&mut engine, "jishu", "级数");
+        for name in ["user_dict.json.damaged-123", "user_dict.json.99.7.tmp", "user_dict.json.tmp", "user_dict.jsonl", "settings.json"] {
+            std::fs::write(dir.0.join(name), b"x").unwrap();
+        }
+        assert!(dir.0.join("user_dict.json.bak").exists());
+        // 刚学的还排着队没写：清空之后不能又冒出来
+        engine.commit_candidate_ex("gongshi", "公式", None, true);
+        engine.flush_user_dict();
+        engine.commit_candidate_ex("shenghuo", "生火", None, true);
+        engine.clear_user_dict().unwrap();
+        assert!(engine.user_dict.records.is_empty());
+        engine.flush_user_dict();
+        engine.wait_for_user_dict_writes(WRITE_WAIT);
+        assert_eq!(names_in(&dir), ["settings.json", "user_dict.jsonl"]);
+        assert!(!engine.reload_user_dict_if_changed().unwrap());
+
+        // 清空之后照常学；别的引擎跟着变空
+        learn_and_write(&mut engine, "shiyan", "实验");
+        assert_eq!(UserDict::load_from_file(&path).unwrap().records.len(), 1);
+
+        // 没有启用持久化的只清内存
+        let mut plain = build_test_engine();
+        plain.commit_candidate_ex("shiyan", "誓言", None, true);
+        plain.clear_user_dict().unwrap();
+        assert!(plain.user_dict.records.is_empty());
+    }
+
+    #[test]
+    fn test_a_deleted_file_means_cleared_and_its_spare_does_not_come_back() {
+        let dir = TempDir::new("deleted");
+        let path = dir.0.join("user_dict.json");
+        let mut engine = persistent_engine(&path);
+        learn_and_write(&mut engine, "shiyan", "誓言");
+        learn_and_write(&mut engine, "shiyan", "誓言");
+        assert!(dir.0.join("user_dict.json.bak").exists());
+        std::fs::remove_file(&path).unwrap();
+        assert!(engine.reload_user_dict_if_changed().unwrap());
+        assert!(engine.user_dict.records.is_empty());
+        learn_and_write(&mut engine, "jishu", "级数");
+        assert_eq!(names_in(&dir), ["user_dict.json"]);
+        std::fs::write(&path, b"").unwrap();
+        assert!(persistent_engine(&path).user_dict.records.is_empty());
+    }
+
+    #[test]
+    fn test_many_engines_on_one_file_keep_a_good_spare() {
+        let dir = TempDir::new("many");
+        let path = dir.0.join("user_dict.json");
+        let spare = dir.0.join("user_dict.json.bak");
+        let mut first = UserDict::new();
+        first.record_commit("shiyan", "誓言", None);
+        first.save_to_file(&path).unwrap();
+        // 几个键盘进程同时换备份：备份任何时候都读得出来，也不留下临时文件
+        let known = FileStamp::probe(&path).unwrap();
+        let writers: Vec<_> = (0..6)
+            .map(|i| {
+                let (path, spare) = (path.clone(), spare.clone());
+                std::thread::spawn(move || {
+                    let mut dict = UserDict::load_from_file(&path).unwrap();
+                    let mut known = known;
+                    for n in 0..30 {
+                        storage::keep_spare(&path, known).unwrap();
+                        dict.record_commit(&format!("ci{i}x{n}"), "词", None);
+                        known = Some(user_dict::write_file_atomically(&path, &dict.to_json_bytes().unwrap()).unwrap());
+                        assert!(UserDict::load_from_file(&spare).unwrap().user_boost("shiyan", "誓言") > 0.0);
+                        if n % 10 == 0 {
+                            make_older(&spare, 30);
+                        }
+                    }
+                })
+            })
+            .collect();
+        writers.into_iter().for_each(|w| w.join().unwrap());
+        assert_eq!(names_in(&dir), ["user_dict.json", "user_dict.json.bak"]);
+    }
+
+    #[test]
+    fn test_only_a_few_damaged_files_are_kept() {
+        let dir = TempDir::new("few");
+        let path = dir.0.join("user_dict.json");
+        for i in 0..5u64 {
+            // 另存的那份和它是同一个文件，要先删掉再写，不能就地改
+            let _ = std::fs::remove_file(&path);
+            std::fs::write(&path, format!("damaged {i}")).unwrap();
+            make_older(&path, 100 - i);
+            // 几个进程先后发现同一个坏文件，只留一份
+            for _ in 0..2 {
+                assert!(matches!(storage::read(&path), Stored::Damaged { kept: Ok(()), .. }));
+            }
+        }
+        // 空文件不留，也不挤掉别的
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&path, b"").unwrap();
+        assert!(matches!(storage::read(&path), Stored::Damaged { kept: Ok(()), .. }));
+        let mut kept: Vec<String> = names_in(&dir)
+            .into_iter()
+            .filter(|n| n.contains(".damaged-"))
+            .map(|n| std::fs::read_to_string(dir.0.join(n)).unwrap())
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["damaged 2", "damaged 3", "damaged 4"]);
     }
 
     #[test]

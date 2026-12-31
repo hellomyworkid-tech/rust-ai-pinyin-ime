@@ -60,7 +60,8 @@ use std::time::{Duration, Instant, SystemTime};
 /// 8：`ime_local_llm_generate` 新增 `draft`（预计输出会大段照抄的原文，拿来加快生成）；
 /// 新增 `ime_engine_hold_ai`（手指按下字母键时先停下快要作废的 AI 计算）
 /// 9：新增双拼（`pinyin_scheme` 配置项、`ime_shuangpin_schemes`）
-pub const IME_FFI_ABI_VERSION: i32 = 9;
+/// 10：新增 `ime_engine_clear_user_dict`
+pub const IME_FFI_ABI_VERSION: i32 = 10;
 
 pub const IME_KEY_CHAR: i32 = 0;
 pub const IME_KEY_SPACE: i32 = 1;
@@ -746,8 +747,8 @@ impl ImeEngine {
     }
 
     /// 个人词库文件若被别的键盘进程改过（修改时间或大小与本引擎上次读写时不同）就重新读入。
-    /// 返回是否重新读入了；没有变化或没有启用持久化时为 `Ok(false)`；读取失败时返回错误，
-    /// 内存里的词库保持不变。正在输入时会按新词库重算候选。
+    /// 返回是否重新读入了；没有变化或没有启用持久化时为 `Ok(false)`；读不了或者内容坏了时返回错误，
+    /// 内存里的词库保持不变（坏文件另存，备份比内存里的新就换成备份，那时也是 `Ok(true)`）。正在输入时会按新词库重算候选。
     ///
     /// 在调用线程上做文件 I/O：通常只是一次 `stat`；真要重新读入时，20,000 条记录的词库约 15 ms
     pub fn reload_user_dict(&self) -> Result<bool, String> {
@@ -761,6 +762,15 @@ impl ImeEngine {
             self.sync_flags(&session);
         }
         Ok(reloaded)
+    }
+
+    /// 清空个人词库：内存里的和文件里的，连同旁边的备份、坏掉的旧文件和临时文件。有文件删不掉时返回错误
+    pub fn clear_user_dict(&self) -> Result<(), String> {
+        let mut session = self.session();
+        let cleared = session.core.clear_user_dict().map_err(|e| format!("个人词库清空失败: {e}"));
+        session.refresh_candidates();
+        self.sync_flags(&session);
+        cleared
     }
 
     /// 导出用于端侧语音识别偏置的个人词表 JSON 数组（如 `["王方","晓彤"]`）
@@ -1702,6 +1712,22 @@ pub unsafe extern "C" fn ime_engine_reload_user_dict(engine: *mut ime_engine) ->
     match catch_unwind(AssertUnwindSafe(|| engine.reload_user_dict())) {
         Ok(Ok(true)) => 1,
         Ok(Ok(false)) => 0,
+        _ => -1,
+    }
+}
+
+/// 清空个人词库，连同它的备份。返回 0 = 清空了，-1 = 有文件删不掉（或 `engine` 为 NULL）
+///
+/// # Safety
+/// `engine` 必须是 NULL 或有效的引擎指针
+#[no_mangle]
+pub unsafe extern "C" fn ime_engine_clear_user_dict(engine: *mut ime_engine) -> i32 {
+    // SAFETY: 调用方保证指针有效
+    let Some(engine) = (unsafe { engine.as_ref() }) else {
+        return -1;
+    };
+    match catch_unwind(AssertUnwindSafe(|| engine.clear_user_dict())) {
+        Ok(Ok(())) => 0,
         _ => -1,
     }
 }

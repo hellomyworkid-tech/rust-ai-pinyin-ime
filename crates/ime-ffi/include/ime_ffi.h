@@ -40,7 +40,8 @@ extern "C" {
 // 8：ime_local_llm_generate 新增 draft（预计输出会大段照抄的原文，拿来加快生成）；
 //    新增 ime_engine_hold_ai（手指按下字母键时先停下快要作废的 AI 计算）
 // 9：新增双拼（pinyin_scheme 配置项、ime_shuangpin_schemes）
-#define IME_FFI_ABI_VERSION 9
+// 10：新增 ime_engine_clear_user_dict
+#define IME_FFI_ABI_VERSION 10
 
 typedef struct ime_engine ime_engine;
 
@@ -176,7 +177,13 @@ int32_t ime_engine_configure(ime_engine *engine, const char *settings_json);
 // 在调用线程上做文件 I/O：通常只是一次 stat；真要重新读入时，20,000 条记录的词库约 15 ms。
 // 本引擎已经交给后台线程的写入会先写完再比较；文件被删掉按「变成空词库」重新读入（返回 1）；
 // 正在输入时按新词库重算候选（之后用 ime_engine_view 取视图）。engine 为 NULL 返回 -1。
+// 文件内容坏了时另存成 <文件名>.damaged-<毫秒>，备份比内存里的新就换成备份（返回 1），否则保留内存里的（返回 -1）。
 int32_t ime_engine_reload_user_dict(ime_engine *engine);
+
+// 清空个人词库：内存里的和文件里的，连同旁边的备份（<文件名>.bak）、坏掉的旧文件和临时文件，删掉就找不回来。
+// 自己删 user_dict_path 会漏掉那几个。返回 0 = 清空了，-1 = 有文件删不掉（或 engine 为 NULL）。
+// 正在输入时重算候选（之后用 ime_engine_view 取视图）。
+int32_t ime_engine_clear_user_dict(ime_engine *engine);
 
 // 导出个人词库中用于语音识别偏置的词表 JSON 数组（如 ["王方","晓彤"]），max_words 上限 500；
 // 返回的字符串用 ime_string_free 释放；engine 为 NULL 时返回 NULL。

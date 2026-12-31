@@ -251,6 +251,12 @@ final class MacRustEngine {
         ime_engine_reload_user_dict(handle) == 1
     }
 
+    /// 清空个人词库，连同它的备份和坏掉的旧文件
+    @discardableResult
+    func clearUserDict() -> Bool {
+        ime_engine_clear_user_dict(handle) == 0
+    }
+
     func apply(settings: MacSettings, scene: MacAppScene) {
         let payload: [String: Any] = [
             "fuzzy": [

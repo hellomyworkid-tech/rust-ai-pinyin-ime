@@ -4,6 +4,12 @@
 //! $$W_{\text{user}}(w, t) = W_{\text{user}}(w, t_0) \cdot e^{-\lambda (t - t_0)} + \Delta w$$
 //! 既能保证刚选过的词或自造词在下次输入时“秒上首位”，又能让久远偶发的错选随时间自然衰减。
 
+mod index;
+#[cfg(test)]
+mod index_tests;
+pub(crate) mod storage;
+
+use index::{BigramIndex, Derived, RecordIndex};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -83,30 +89,10 @@ pub(crate) fn write_file_atomically(path: &Path, bytes: &[u8]) -> std::io::Resul
 /// 删掉 `path` 旁边遗留的临时文件（写到一半进程被杀时留下的），只删修改时间早于 `min_age` 之前的，
 /// 免得碰到别的进程正在写的那一个。返回删掉的个数
 pub(crate) fn remove_stale_tmp_files(path: &Path, min_age: Duration) -> usize {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name().and_then(|n| n.to_str())) else {
-        return 0;
-    };
-    let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let prefix = format!("{name}.");
     let mut removed = 0;
-    for entry in entries.flatten() {
-        let file_name = entry.file_name();
+    for (rest, entry) in storage::companions(path) {
         // 只认 `<文件名>.<数字>.<数字>.tmp`
-        let is_ours = file_name
-            .to_str()
-            .and_then(|n| n.strip_prefix(&prefix))
-            .and_then(|n| n.strip_suffix(".tmp"))
-            .and_then(|middle| middle.split_once('.'))
-            .is_some_and(|(pid, n)| {
-                !pid.is_empty()
-                    && !n.is_empty()
-                    && pid.bytes().all(|b| b.is_ascii_digit())
-                    && n.bytes().all(|b| b.is_ascii_digit())
-            });
-        if !is_ours {
+        if !storage::is_tmp(&rest) {
             continue;
         }
         let old_enough = entry
@@ -221,12 +207,13 @@ pub struct UserDict {
     /// `records` 不收长句，`context_choices` 只认同样的上文；没有这一份，空输入框里改过的长句再打一遍还是错的
     #[serde(default)]
     pub sentence_choices: HashMap<String, SentenceChoice>,
-    /// 内存派生索引：完整拼音 T9 数字串 -> `records` 键列表（O(1) 召回，避免逐键全表扫描与重复转码）
+    /// `records` 的索引。`records` 只能经本类型的方法增删，绕开的改动它不知道，
+    /// 改完要调用 [`Self::rebuild_derived_indexes`]
     #[serde(skip)]
-    t9_index: HashMap<String, Vec<String>>,
-    /// 内存派生索引：前驱词 -> `(后继词, 分数)` 列表（O(1) 个人联想）
+    record_index: Derived<RecordIndex>,
+    /// `user_bigrams` 的索引，规矩同上
     #[serde(skip)]
-    bigram_by_prev: HashMap<String, Vec<(String, f32)>>,
+    bigram_index: Derived<BigramIndex>,
     /// 单调递增内容版本号（每次学习/加载/裁剪/清理递增，供晶格图缓存精确失效）
     #[serde(skip)]
     version: u64,
@@ -242,8 +229,8 @@ impl UserDict {
             next_seq: 1,
             context_choices: HashMap::new(),
             sentence_choices: HashMap::new(),
-            t9_index: HashMap::new(),
-            bigram_by_prev: HashMap::new(),
+            record_index: Derived::default(),
+            bigram_index: Derived::default(),
             version: 0,
         }
     }
@@ -256,30 +243,25 @@ impl UserDict {
 
     /// 根据当前 `records` 与 `user_bigrams` 重建内存派生索引并递增版本号
     pub fn rebuild_derived_indexes(&mut self) {
-        self.t9_index.clear();
-        for (map_key, rec) in &self.records {
-            if !rec.text.is_ascii() && !rec.code_key.is_empty() {
-                let t9 = crate::t9::t9_code_of_pinyin(&rec.code_key);
-                if !t9.is_empty() {
-                    self.t9_index.entry(t9).or_default().push(map_key.clone());
-                }
-            }
-        }
-        self.bigram_by_prev.clear();
-        for (bg_key, &score) in &self.user_bigrams {
-            if score <= 0.0 {
-                continue;
-            }
-            if let Some((prev, next)) = bg_key.split_once('\t') {
-                if !prev.is_empty() && !next.is_empty() {
-                    self.bigram_by_prev
-                        .entry(prev.to_string())
-                        .or_default()
-                        .push((next.to_string(), score));
-                }
-            }
-        }
+        self.record_index.set(RecordIndex::build(&self.records));
+        self.bigram_index.set(BigramIndex::build(&self.user_bigrams));
         self.version = self.version.wrapping_add(1);
+    }
+
+    fn record_index(&self) -> &RecordIndex {
+        self.record_index.get_or_build(|| RecordIndex::build(&self.records))
+    }
+
+    fn bigram_index(&self) -> &BigramIndex {
+        self.bigram_index.get_or_build(|| BigramIndex::build(&self.user_bigrams))
+    }
+
+    /// 这个编码下的这个词。解码时每个候选都来问，绝大多数没有记录
+    fn record_of(&self, code_key: &str, text: &str) -> Option<&UserWordRecord> {
+        if self.records.is_empty() || !self.record_index().may_have(code_key, text) {
+            return None;
+        }
+        self.records.get(&format!("{}\t{text}", Self::normalize_key(code_key)))
     }
 
     /// 上文相关纠正记忆取上文末尾几个字符作键
@@ -393,16 +375,6 @@ impl UserDict {
         PathBuf::from("user_dict.json")
     }
 
-    /// 从指定路径加载用户记忆词库（文件不存在或损坏时返回空词库）
-    pub fn load_or_new(path: &Path) -> Self {
-        if path.exists() {
-            if let Ok(dict) = Self::load_from_file(path) {
-                return dict;
-            }
-        }
-        Self::new()
-    }
-
     /// 词库条目上限，超出时淘汰衰减后权重最低的记录
     pub const MAX_RECORDS: usize = 20_000;
 
@@ -436,7 +408,7 @@ impl UserDict {
     }
 
     #[inline]
-    fn now_secs() -> u64 {
+    pub(crate) fn now_secs() -> u64 {
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -528,7 +500,10 @@ impl UserDict {
             words.retain(|w| {
                 self.records
                     .get(&format!("{key}\t{w}"))
-                    .is_some_and(|rec| rec.typed_word || !Self::is_polluted_entry(key, w))
+                    // 留下来的记录都查过了，编码和文字对得上就不必再查一遍
+                    .is_some_and(|rec| {
+                        rec.typed_word || (rec.code_key == *key && rec.text == *w) || !Self::is_polluted_entry(key, w)
+                    })
             });
         }
         self.custom_words.retain(|_, v| !v.is_empty());
@@ -656,13 +631,9 @@ impl UserDict {
             rec.explicit_count = rec.explicit_count.saturating_add(1);
         }
 
-        if is_new_record && !text.is_ascii() && !normalized_key.is_empty() {
-            let t9 = crate::t9::t9_code_of_pinyin(&normalized_key);
-            if !t9.is_empty() {
-                let bucket = self.t9_index.entry(t9).or_default();
-                if !bucket.iter().any(|k| k == &map_key) {
-                    bucket.push(map_key);
-                }
+        if is_new_record {
+            if let Some(index) = self.record_index.built() {
+                index.add(&map_key, rec);
             }
         }
         self.version = self.version.wrapping_add(1);
@@ -686,9 +657,13 @@ impl UserDict {
             return;
         }
         let bg_key = format!("{prev_word}\t{next_word}");
+        if !self.user_bigrams.contains_key(&bg_key) {
+            if let Some(index) = self.bigram_index.built() {
+                index.add(&bg_key);
+            }
+        }
         let entry = self.user_bigrams.entry(bg_key).or_insert(0.0);
         *entry = (*entry + 1.6).min(4.0);
-        let updated_score = *entry;
         if self.user_bigrams.len() > Self::MAX_RECORDS * 2 {
             // 极端情况下的简单保护：丢弃最弱的一半搭配
             let mut v: Vec<(String, f32)> = self.user_bigrams.drain().collect();
@@ -697,21 +672,18 @@ impl UserDict {
             self.user_bigrams = v.into_iter().collect();
             self.rebuild_derived_indexes();
         } else {
-            let list = self.bigram_by_prev.entry(prev_word.to_string()).or_default();
-            if let Some(existing) = list.iter_mut().find(|(w, _)| w == next_word) {
-                existing.1 = updated_score;
-            } else {
-                list.push((next_word.to_string(), updated_score));
-            }
             self.version = self.version.wrapping_add(1);
         }
     }
+
+    /// 简拼最多几个字母，也就是最长几个字的词能用简拼召回
+    pub(crate) const MAX_JIANPIN_LETTERS: usize = 12;
 
     /// 从全拼编码与上屏中文词推导首字母简拼键（例如 `("woziji", "我自己") -> Some("wzj")`）
     pub fn derive_jianpin_key(code_key: &str, text: &str) -> Option<String> {
         let chars: Vec<char> = text.chars().collect();
         let char_count = chars.len();
-        if !(2..=12).contains(&char_count) || !chars.iter().all(|c| !c.is_ascii()) {
+        if !(2..=Self::MAX_JIANPIN_LETTERS).contains(&char_count) || !chars.iter().all(|c| !c.is_ascii()) {
             return None;
         }
         if code_key.contains('\'') || code_key.contains(' ') {
@@ -764,26 +736,22 @@ impl UserDict {
     /// 排序：精确匹配在前，其次按衰减后的记忆强度、上屏次数、最近使用从高到低
     pub fn jianpin_matches(&self, jp_query: &str) -> Vec<UserWordRecord> {
         let norm_jp = Self::normalize_key(jp_query);
-        if norm_jp.len() < 2
-            || !norm_jp.bytes().all(|b| b.is_ascii_lowercase())
-            || can_segment_as_full_syllables(&norm_jp)
-        {
+        if norm_jp.len() < 2 || !norm_jp.bytes().all(|b| b.is_ascii_lowercase()) {
+            return Vec::new();
+        }
+        let max_longer = if norm_jp.len() >= 3 { 2 } else { 0 };
+        let mut found = self.record_index().by_initials(&norm_jp, max_longer).peekable();
+        // 先查有没有，再看是不是全拼：多数时候什么也没有，不必去切
+        if found.peek().is_none() || can_segment_as_full_syllables(&norm_jp) {
             return Vec::new();
         }
         let now_secs = Self::now_secs();
         let mut matches: Vec<(f32, bool, UserWordRecord)> = Vec::new();
-        for rec in self.records.values() {
-            let Some(jp) = Self::derive_jianpin_key(&rec.code_key, &rec.text) else {
+        for (key, initial_count) in found {
+            let Some(rec) = self.records.get(key) else {
                 continue;
             };
-            let is_exact = jp == norm_jp;
-            let is_prefix = !is_exact
-                && norm_jp.len() >= 3
-                && jp.starts_with(&norm_jp)
-                && jp.len() <= norm_jp.len() + 2;
-            if !is_exact && !is_prefix {
-                continue;
-            }
+            let is_exact = initial_count == norm_jp.len();
             let elapsed = now_secs.saturating_sub(rec.last_updated_secs) as f32;
             let mut decayed = rec.dynamic_score * (-self.decay_lambda * elapsed).exp();
             if !is_exact {
@@ -819,24 +787,23 @@ impl UserDict {
     /// 严禁跨字数把尚未输入后面字的更长短语拉起（例如输 `shishenm` 绝不召回 `shishenmeyz -> 是什么印章` 或 `shishenmede -> 是什么的`）。
     pub fn prefix_matches(&self, prefix_query: &str) -> Vec<UserWordRecord> {
         let norm_q = Self::normalize_key(prefix_query);
-        if norm_q.len() < 3
-            || !norm_q.bytes().all(|b| b.is_ascii_lowercase())
-            || crate::pinyin::can_segment_as_clean_full_syllables(&norm_q)
-        {
+        if norm_q.len() < MIN_BEGINNING_LETTERS || !norm_q.bytes().all(|b| b.is_ascii_lowercase()) {
+            return Vec::new();
+        }
+        let mut found = self.record_index().by_beginning(&norm_q).peekable();
+        if found.peek().is_none() || crate::pinyin::can_segment_as_clean_full_syllables(&norm_q) {
             return Vec::new();
         }
         let now_secs = Self::now_secs();
-        let fuzzy = crate::pinyin::FuzzyPinyinConfig::default();
         let mut matches: Vec<(f32, UserWordRecord)> = Vec::new();
-        for rec in self.records.values() {
-            if rec.typed_word || Self::is_polluted_entry(&rec.code_key, &rec.text) {
-                continue;
-            }
+        for rec in found.filter_map(|key| self.records.get(key)) {
             let rec_norm = Self::normalize_key(&rec.code_key);
             if rec_norm.len() <= norm_q.len()
-                || rec_norm.len() > norm_q.len() + 5
+                || rec_norm.len() > norm_q.len() + MAX_REST_LETTERS
                 || !rec_norm.starts_with(&norm_q)
-                || !is_last_syllable_prefix_match(&norm_q, &rec_norm, &rec.text, &fuzzy)
+                || shortest_beginning(&rec_norm, &rec.text).is_none_or(|shortest| norm_q.len() < shortest)
+                || rec.typed_word
+                || Self::is_polluted_entry(&rec.code_key, &rec.text)
             {
                 continue;
             }
@@ -888,44 +855,27 @@ impl UserDict {
 
     /// 这个词在这个编码下被主动改选过几次（见 [`UserWordRecord::explicit_count`]）
     pub fn explicit_choice_count(&self, code_key: &str, text: &str) -> u32 {
-        if self.records.is_empty() {
-            return 0;
-        }
-        let normalized_key = Self::normalize_key(code_key);
-        self.records
-            .get(&format!("{normalized_key}\t{text}"))
-            .map_or(0, |r| r.explicit_count)
+        self.record_of(code_key, text).map_or(0, |r| r.explicit_count)
     }
 
     /// 这个词在这个编码下累计上屏过几次（含空格接受与主动改选）
     pub fn commit_count(&self, code_key: &str, text: &str) -> u32 {
-        if self.records.is_empty() {
-            return 0;
-        }
-        let normalized_key = Self::normalize_key(code_key);
-        self.records
-            .get(&format!("{normalized_key}\t{text}"))
-            .map_or(0, |r| r.commit_count)
+        self.record_of(code_key, text).map_or(0, |r| r.commit_count)
     }
 
     /// 获取某词在当前时刻经过时间衰减后的动态奖励分（用于抵扣解码 cost）
     #[inline]
     pub fn user_boost(&self, code_key: &str, text: &str) -> f32 {
-        if self.records.is_empty() {
+        // 没有记录时不必取时间：每个候选都来问
+        if self.record_of(code_key, text).is_none() {
             return 0.0;
         }
         self.user_boost_at(code_key, text, Self::now_secs())
     }
 
     pub fn user_boost_at(&self, code_key: &str, text: &str, now_secs: u64) -> f32 {
-        if self.records.is_empty() {
-            return 0.0;
-        }
-        let normalized_key = Self::normalize_key(code_key);
-        let map_key = format!("{normalized_key}\t{text}");
         if let Some(rec) = self
-            .records
-            .get(&map_key)
+            .record_of(code_key, text)
             .filter(|rec| rec.typed_word || !Self::is_polluted_entry(code_key, text))
         {
             let elapsed = now_secs.saturating_sub(rec.last_updated_secs) as f32;
@@ -938,75 +888,48 @@ impl UserDict {
     /// 获取个人二元搭配习惯奖励分
     #[inline]
     pub fn bigram_boost(&self, prev_word: &str, next_word: &str) -> f32 {
-        if self.user_bigrams.is_empty() || prev_word.is_empty() {
+        if self.user_bigrams.is_empty()
+            || prev_word.is_empty()
+            || !self.bigram_index().may_have(prev_word, next_word)
+        {
             return 0.0;
         }
         let bg_key = format!("{prev_word}\t{next_word}");
         self.user_bigrams.get(&bg_key).copied().unwrap_or(0.0)
     }
 
-    /// 按前驱词查询个人二元搭配中出现过的后继词，按权重降序返回至多 `limit` 条（优先走 O(1) 派生索引）
+    /// 按前驱词查询个人二元搭配中出现过的后继词，按权重降序返回至多 `limit` 条
     pub fn bigram_followers(&self, prev_word: &str, limit: usize) -> Vec<(&str, f32)> {
         if self.user_bigrams.is_empty() || prev_word.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let mut out: Vec<(&str, f32)> = if !self.bigram_by_prev.is_empty() {
-            self.bigram_by_prev
-                .get(prev_word)
-                .map(|list| {
-                    list.iter()
-                        .filter(|(next, score)| !next.is_empty() && *score > 0.0)
-                        .map(|(next, score)| (next.as_str(), *score))
-                        .collect()
-                })
-                .unwrap_or_default()
-        } else {
-            let prefix = format!("{prev_word}\t");
-            self.user_bigrams
-                .iter()
-                .filter_map(|(k, &score)| {
-                    let next = k.strip_prefix(&prefix)?;
-                    (!next.is_empty() && score > 0.0).then_some((next, score))
-                })
-                .collect()
-        };
+        let mut out: Vec<(&str, f32)> = self
+            .bigram_index()
+            .followers(prev_word)
+            .filter_map(|(key, next)| {
+                let score = *self.user_bigrams.get(key)?;
+                (!next.is_empty() && score > 0.0).then_some((next, score))
+            })
+            .collect();
         out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
         out.truncate(limit);
         out
     }
 
-    /// 查找个人词库中与九宫格数字串 `clean_digits` 匹配的自定义词条（优先走 O(1) 派生索引）
+    /// 查找个人词库中与九宫格数字串 `clean_digits` 匹配的自定义词条
     pub fn t9_matching_records(&self, clean_digits: &str, limit: usize) -> Vec<UserWordRecord> {
         if self.records.is_empty() || clean_digits.is_empty() || limit == 0 {
             return Vec::new();
         }
         let now = Self::now_secs();
         let mut matched: Vec<(f32, UserWordRecord)> = Vec::new();
-        if !self.t9_index.is_empty() {
-            if let Some(keys) = self.t9_index.get(clean_digits) {
-                for key in keys {
-                    if let Some(rec) = self.records.get(key) {
-                        if rec.text.is_ascii() || rec.code_key.is_empty() {
-                            continue;
-                        }
-                        let elapsed = now.saturating_sub(rec.last_updated_secs) as f32;
-                        let decayed = rec.dynamic_score * (-self.decay_lambda * elapsed).exp();
-                        matched.push((decayed, rec.clone()));
-                    }
-                }
+        for rec in self.record_index().by_digits(clean_digits).filter_map(|key| self.records.get(key)) {
+            if t9_code_of_record(rec).is_none_or(|digits| digits != clean_digits) {
+                continue;
             }
-        } else {
-            for rec in self.records.values() {
-                if rec.text.is_ascii() || rec.code_key.is_empty() {
-                    continue;
-                }
-                let full_t9 = crate::t9::t9_code_of_pinyin(&rec.code_key);
-                if full_t9 == clean_digits {
-                    let elapsed = now.saturating_sub(rec.last_updated_secs) as f32;
-                    let decayed = rec.dynamic_score * (-self.decay_lambda * elapsed).exp();
-                    matched.push((decayed, rec.clone()));
-                }
-            }
+            let elapsed = now.saturating_sub(rec.last_updated_secs) as f32;
+            let decayed = rec.dynamic_score * (-self.decay_lambda * elapsed).exp();
+            matched.push((decayed, rec.clone()));
         }
         matched.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.commit_count.cmp(&a.1.commit_count)));
         matched.into_iter().take(limit).map(|(_, r)| r).collect()
@@ -1023,17 +946,16 @@ impl UserDict {
         Ok(serde_json::to_vec(self)?)
     }
 
-    /// 读入词库并清理历史遗留的残片条目，不写回文件。第二个返回值表示是否清掉了条目
-    pub(crate) fn read_from_file(path: &Path) -> std::io::Result<(Self, bool)> {
-        let content = std::fs::read_to_string(path)?;
-        let mut dict: Self = serde_json::from_str(&content)?;
+    /// 从 JSON 读出词库并清理历史遗留的残片条目。第二个返回值表示是否清掉了条目
+    pub(crate) fn from_json_bytes(json: &[u8]) -> std::io::Result<(Self, bool)> {
+        let mut dict: Self = serde_json::from_slice(json)?;
         let cleaned = dict.sanitize() > 0;
         Ok((dict, cleaned))
     }
 
     pub fn load_from_file(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref();
-        let (dict, cleaned) = Self::read_from_file(path)?;
+        let (dict, cleaned) = Self::from_json_bytes(&std::fs::read(path)?)?;
         if cleaned {
             let _ = dict.save_to_file(path);
         }
@@ -1046,89 +968,70 @@ fn is_han(c: char) -> bool {
     ('\u{4E00}'..='\u{9FFF}').contains(&c) || ('\u{3400}'..='\u{4DBF}').contains(&c)
 }
 
-/// 校验 `norm_q` 是否严格命中 `(rec_norm, text)` 的「最后一个字/词元已起头、仅缺末音节尾部字母」。
-fn is_last_syllable_prefix_match(
-    norm_q: &str,
-    rec_norm: &str,
-    text: &str,
-    fuzzy: &crate::pinyin::FuzzyPinyinConfig,
-) -> bool {
-    let trimmed = text.trim();
-    if trimmed.is_empty() || norm_q.len() >= rec_norm.len() {
-        return false;
+/// 至少敲几个字母，才去找末音节没敲完的记录
+const MIN_BEGINNING_LETTERS: usize = 3;
+/// 末音节最多还差几个字母
+const MAX_REST_LETTERS: usize = 5;
+
+/// 记录的编码在九宫格上的数字串。英文词不按数字找，是 `None`
+fn t9_code_of_record(rec: &UserWordRecord) -> Option<String> {
+    if rec.text.is_ascii() || rec.code_key.is_empty() {
+        return None;
     }
-    if trimmed.is_ascii() {
-        return true;
-    }
-    if trimmed.chars().all(is_han) {
-        return han_tail_syllable_boundary_matches(norm_q, rec_norm, trimmed.chars().count(), fuzzy);
-    }
-    // 中英混输词条（如 `趁现在 AI` / `AI 选词`）：按最后一个词元边界对齐，严禁在末词元尚未起头时提前触发
-    if trimmed.chars().any(is_han) && trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
-        if let Some(last_ch) = trimmed.chars().last() {
-            if last_ch.is_ascii_alphanumeric() {
-                let trail_len = trimmed
-                    .chars()
-                    .rev()
-                    .take_while(|c| c.is_ascii_alphanumeric())
-                    .count();
-                return rec_norm.len() > trail_len
-                    && rec_norm.len() - trail_len < norm_q.len();
-            }
-            if is_han(last_ch) {
-                let lead_ascii: String = trimmed
-                    .chars()
-                    .take_while(|c| c.is_ascii())
-                    .filter(|c| c.is_ascii_alphanumeric())
-                    .map(|c| c.to_ascii_lowercase())
-                    .collect();
-                let rem_text = trimmed.trim_start_matches(|c: char| c.is_ascii());
-                if !lead_ascii.is_empty() && !rem_text.is_empty() && rem_text.chars().all(is_han) {
-                    if let (Some(rem_rec), Some(rem_q)) = (
-                        rec_norm.strip_prefix(&lead_ascii),
-                        norm_q.strip_prefix(&lead_ascii),
-                    ) {
-                        return han_tail_syllable_boundary_matches(
-                            rem_q,
-                            rem_rec,
-                            rem_text.chars().count(),
-                            fuzzy,
-                        );
-                    }
-                }
-            }
-        }
-    }
-    false
+    Some(crate::t9::t9_code_of_pinyin(&rec.code_key)).filter(|digits| !digits.is_empty())
 }
 
-fn han_tail_syllable_boundary_matches(
-    norm_q: &str,
-    rec_norm: &str,
-    char_count: usize,
-    fuzzy: &crate::pinyin::FuzzyPinyinConfig,
-) -> bool {
-    if char_count == 0 || norm_q.len() >= rec_norm.len() {
-        return false;
+/// 编码 `rec_norm` 至少敲到第几个字母，才算「最后一个字 / 词元已经起头，只差末音节的尾巴」。永远不算的是 `None`
+fn shortest_beginning(rec_norm: &str, text: &str) -> Option<usize> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    if char_count == 1 {
-        return crate::pinyin::is_valid_or_alias_syllable(rec_norm)
-            || !fuzzy.expand_fuzzy(rec_norm).is_empty();
+    if trimmed.is_ascii() {
+        return Some(0);
     }
-    let Some(cuts) = crate::pinyin::split_pinyin_into_k_cuts(rec_norm, char_count, false)
-        .or_else(|| crate::pinyin::split_pinyin_into_k_cuts(rec_norm, char_count, true))
-    else {
-        return false;
+    if trimmed.chars().all(is_han) {
+        return han_shortest_beginning(rec_norm, trimmed.chars().count());
+    }
+    // 中英混输词条（如 `趁现在 AI` / `AI 选词`）：按最后一个词元边界对齐，严禁在末词元尚未起头时提前触发
+    if !trimmed.chars().any(is_han) || !trimmed.chars().any(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let last_ch = trimmed.chars().last()?;
+    if last_ch.is_ascii_alphanumeric() {
+        let trail_len = trimmed.chars().rev().take_while(|c| c.is_ascii_alphanumeric()).count();
+        return (rec_norm.len() > trail_len).then(|| rec_norm.len() - trail_len + 1);
+    }
+    if !is_han(last_ch) {
+        return None;
+    }
+    let lead_ascii: String = trimmed
+        .chars()
+        .take_while(|c| c.is_ascii())
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    let rem_text = trimmed.trim_start_matches(|c: char| c.is_ascii());
+    if lead_ascii.is_empty() || !rem_text.chars().all(is_han) {
+        return None;
+    }
+    let rem_rec = rec_norm.strip_prefix(&lead_ascii)?;
+    Some(lead_ascii.len() + han_shortest_beginning(rem_rec, rem_text.chars().count())?)
+}
+
+fn han_shortest_beginning(rec_norm: &str, char_count: usize) -> Option<usize> {
+    let is_syllable = |s: &str| {
+        crate::pinyin::is_valid_or_alias_syllable(s)
+            || !crate::pinyin::FuzzyPinyinConfig::default().expand_fuzzy(s).is_empty()
     };
-    let Some(&last_len) = cuts.last() else {
-        return false;
-    };
+    if char_count <= 1 {
+        return (char_count == 1 && is_syllable(rec_norm)).then_some(0);
+    }
+    let cuts = crate::pinyin::split_pinyin_into_k_cuts(rec_norm, char_count, false)
+        .or_else(|| crate::pinyin::split_pinyin_into_k_cuts(rec_norm, char_count, true))?;
+    let last_len = *cuts.last()?;
     let last_start = rec_norm.len().saturating_sub(last_len);
-    let last_syl = &rec_norm[last_start..];
-    last_start < norm_q.len()
-        && last_syl.len() >= 2
-        && (crate::pinyin::is_valid_or_alias_syllable(last_syl)
-            || !fuzzy.expand_fuzzy(last_syl).is_empty())
+    (last_len >= 2 && is_syllable(&rec_norm[last_start..])).then_some(last_start + 1)
 }
 
 fn can_segment_as_full_syllables(s: &str) -> bool {

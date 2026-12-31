@@ -204,9 +204,17 @@ final class IMEAppRuntime: ObservableObject {
     }
 
     func clearUserDictionary() {
-        let fm = FileManager.default
-        try? fm.removeItem(at: paths.userDictURL)
-        _ = engine?.reloadUserDict()
+        if let engine {
+            engine.clearUserDict()
+        } else {
+            // 引擎没起来时自己删：词库的备份、坏掉的旧文件和临时文件都叫「user_dict.json.某某」
+            let fm = FileManager.default
+            let name = paths.userDictURL.lastPathComponent
+            let files = (try? fm.contentsOfDirectory(at: paths.rootDirectory, includingPropertiesForKeys: nil)) ?? []
+            for file in files where file.lastPathComponent == name || file.lastPathComponent.hasPrefix(name + ".") {
+                try? fm.removeItem(at: file)
+            }
+        }
         refreshStats()
     }
 

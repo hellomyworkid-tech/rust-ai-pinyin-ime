@@ -5406,13 +5406,20 @@ unsafe extern "system" fn wnd_proc_settings(
                 ID_BTN_REG_TSF => run_tsf_registration(hwnd, ctrls, true),
                 ID_BTN_UNREG_TSF => run_tsf_registration(hwnd, ctrls, false),
                 ID_BTN_CLEAR_MEM => {
+                    let mut cleared = Ok(());
                     if let Ok(mut guard) = GLOBAL_STATE.lock() {
                         if let Some(st) = guard.as_mut() {
-                            st.session.core.user_dict = ime_core::UserDict::new();
-                            let _ = std::fs::remove_file(ime_core::UserDict::default_storage_path());
+                            cleared = st.session.core.clear_user_dict();
                         }
                     }
-                    set_ctrl_text(ctrls.lbl_status, "已清空个人输入记忆（词频与搭配习惯）。");
+                    set_ctrl_text(
+                        ctrls.lbl_status,
+                        if cleared.is_ok() {
+                            "已清空个人输入记忆（词频与搭配习惯）。"
+                        } else {
+                            "清空个人输入记忆失败，请稍后重试。"
+                        },
+                    );
                 }
                 ID_BTN_SAVE => {
                     let mut updated_cfg = GLOBAL_STATE
