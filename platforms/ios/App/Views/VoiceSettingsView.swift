@@ -55,8 +55,8 @@ struct VoiceSettingsView: View {
                     }
 
                 case .senseVoice:
-                    if network.isExpensive {
-                        Label("现在用的是蜂窝网络或个人热点，下载模型会消耗流量。", systemImage: "antenna.radiowaves.left.and.right")
+                    if let notice = network.metered.notice {
+                        Label(notice, systemImage: "antenna.radiowaves.left.and.right")
                             .font(.subheadline)
                             .foregroundStyle(.orange)
                     }
@@ -210,12 +210,20 @@ struct VoiceSettingsView: View {
 private struct VoiceASRModelRow: View {
     let model: VoiceASRModel
     @EnvironmentObject private var downloads: VoiceASRDownloadManager
+    /// 换了网络，「等待 Wi‑Fi」要跟着变
+    @EnvironmentObject private var network: NetworkMonitor
 
-    private enum Prompt { case cellular, delete }
+    private enum Prompt: Equatable { case metered(MeteredNetwork), delete }
     @State private var prompt: Prompt?
     @State private var spaceAlert: String?
 
     private var state: ModelDownloadState { downloads.state(of: model) }
+    private var remainingBytes: Int64 { downloads.remainingBytes(of: model) }
+
+    private var promptTitle: String {
+        if case .metered(let network) = prompt { return network.promptTitle }
+        return "删除「\(model.title)」？"
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -230,21 +238,27 @@ private struct VoiceASRModelRow: View {
         }
         .padding(.vertical, 4)
         .confirmationDialog(
-            prompt == .delete ? "删除「\(model.title)」？" : "现在用的是蜂窝网络或个人热点",
+            promptTitle,
             isPresented: Binding(get: { prompt != nil }, set: { if !$0 { prompt = nil } }),
             titleVisibility: .visible
         ) {
-            if prompt == .delete {
+            switch prompt {
+            case .delete:
                 Button("删除", role: .destructive) { downloads.delete(model) }
-            } else {
-                Button("继续下载（\(ByteFormat.string(model.bytes))）") { downloads.start(model) }
+            case .metered(let network):
+                Button("继续下载（\(ByteFormat.string(remainingBytes))）") { downloads.start(model, allowing: network) }
+            case nil:
+                EmptyView()
             }
             Button("取消", role: .cancel) {}
         } message: {
-            if prompt == .delete {
+            switch prompt {
+            case .delete:
                 Text("模型文件会从这台设备上删除，以后想用本地语音模型需要重新下载。")
-            } else {
-                Text("下载「\(model.title)」大约要用 \(ByteFormat.string(model.bytes)) 流量。建议连上 Wi-Fi 再下。")
+            case .metered(let network):
+                Text(network.promptMessage(name: model.title, bytes: remainingBytes))
+            case nil:
+                EmptyView()
             }
         }
         .alert("存储空间不够", isPresented: Binding(get: { spaceAlert != nil }, set: { if !$0 { spaceAlert = nil } })) {
@@ -262,13 +276,21 @@ private struct VoiceASRModelRow: View {
                 Label("下载完成后即可使用；未下载前键盘会提示前往这里下载。", systemImage: "info.circle")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
+                    // 字号大时列表会把它截成一行
+                    .fixedSize(horizontal: false, vertical: true)
                 actionButton("下载模型（\(ByteFormat.string(model.bytes))）", systemImage: "arrow.down.circle", id: "download") {
                     begin()
                 }
             }
 
         case .downloading(let received, let total):
-            progressView(received: received, total: total, caption: nil)
+            let blocked = downloads.blockedNetworks(of: model)
+            progressView(received: received, total: total,
+                     caption: blocked.isEmpty ? nil : blocked.waitingCaption)
+            // 单独一行：三个按钮挤在一行，字号大时文字会被切掉
+            if !blocked.isEmpty {
+                actionButton(blocked.proceedTitle, systemImage: "arrow.down.circle", id: "proceed") { prompt = .metered(blocked) }
+            }
             HStack(spacing: 16) {
                 actionButton("暂停", systemImage: "pause.circle", id: "pause") { downloads.pause(model) }
                 actionButton("取消", systemImage: "xmark.circle", role: .destructive, id: "cancel") { downloads.cancel(model) }
@@ -297,7 +319,7 @@ private struct VoiceASRModelRow: View {
             }
 
         case .failed(let failure):
-            Label(failure.message, systemImage: "exclamationmark.triangle.fill")
+            Label(downloads.message(for: failure, of: model), systemImage: "exclamationmark.triangle.fill")
                 .font(.subheadline)
                 .foregroundStyle(.red)
                 .accessibilityIdentifier("failure-\(model.id)")
@@ -341,8 +363,8 @@ private struct VoiceASRModelRow: View {
         switch downloads.preflight(model) {
         case .ok:
             downloads.start(model)
-        case .cellular:
-            prompt = .cellular
+        case .metered(let network):
+            prompt = .metered(network)
         case .insufficientSpace(let needed, let available):
             spaceAlert = "下载「\(model.title)」需要约 \(ByteFormat.string(needed))（含余量），这台设备上只剩 \(ByteFormat.string(available))。清理一些空间后再试。"
         }

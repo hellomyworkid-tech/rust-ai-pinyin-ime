@@ -8,13 +8,17 @@ final class FakeDownloadTransport: DownloadTransport {
         let id: String
         let url: URL
         let resumeData: Data?
+        /// 用户答应过的网络
+        var allowed: MeteredNetwork = []
     }
     private(set) var starts: [Start] = []
     private(set) var pauses: [String] = []
     private(set) var cancels: [String] = []
     private(set) var reconnectCount = 0
 
-    func start(id: String, url: URL, resumeData: Data?) { starts.append(Start(id: id, url: url, resumeData: resumeData)) }
+    func start(id: String, url: URL, resumeData: Data?, allowing: MeteredNetwork) {
+        starts.append(Start(id: id, url: url, resumeData: resumeData, allowed: allowing))
+    }
     func pause(id: String) { pauses.append(id) }
     func cancel(id: String) { cancels.append(id) }
     func reconnect() { reconnectCount += 1 }
@@ -25,4 +29,5 @@ final class FakeDownloadTransport: DownloadTransport {
 @MainActor
 final class FakeNetwork: NetworkConditions {
     var isExpensive = false
+    var isConstrained = false
 }

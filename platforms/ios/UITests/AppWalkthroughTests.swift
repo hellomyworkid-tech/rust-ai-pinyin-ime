@@ -205,7 +205,9 @@ final class AppWalkthroughTests: XCTestCase {
         Thread.sleep(forTimeInterval: 1) // 等勾选的动画结束
         shot("18-update-available")
         tab("首页")
-        XCTAssertTrue(app.staticTexts["当前：本地模型（已就绪，有新版）"].waitForExistence(timeout: 5))
+        // 词库还没下载时上面多几行，这一行在屏幕外，List 还没有生成它
+        scrollTo(app.staticTexts["当前：本地模型（已就绪，有新版）"])
+        XCTAssertTrue(app.staticTexts["当前：本地模型（已就绪，有新版）"].exists)
         scrollTo(button("homeOpenAITabButton"))
         XCTAssertEqual(button("homeOpenAITabButton").label, "前往「AI 选词」更新本地模型")
         shot("19-update-home")
@@ -222,7 +224,8 @@ final class AppWalkthroughTests: XCTestCase {
 
         launch()
         tab("首页")
-        XCTAssertTrue(app.staticTexts["当前：本地模型（已就绪）"].waitForExistence(timeout: 5))
+        scrollTo(app.staticTexts["当前：本地模型（已就绪）"])
+        XCTAssertTrue(app.staticTexts["当前：本地模型（已就绪）"].exists)
         tab("AI 选词")
         cleanModels()
     }
@@ -327,6 +330,56 @@ final class AppWalkthroughTests: XCTestCase {
         app.coordinate(withNormalizedOffset: CGVector(dx: 0.05, dy: 0.08)).tap()
         XCTAssertTrue(button("download-\(id)").waitForExistence(timeout: 5))
         XCTAssertTrue(button("download-\(id)").exists, "取消后不该开始下载")
+    }
+
+    /// Wi‑Fi 上开始下载，下到一半换成了蜂窝网络：停下来等，写明白；点了「用流量继续」并确认才接着下
+    func testLeavingWiFiWaitsUntilTheUserAllowsData() {
+        launch(["SIM_DOWNLOAD_SECONDS": "30", "SIM_EXPENSIVE_AFTER": "15"])
+        tab("AI 选词")
+        tapMode("local")
+        cleanModels()
+        let id = qwen25
+        scrollTo(button("download-\(id)"))
+        button("download-\(id)").tap()
+        XCTAssertTrue(button("pause-\(id)").waitForExistence(timeout: 5))
+        XCTAssertFalse(button("proceed-\(id)").exists)
+        let proceed = button("proceed-\(id)")
+        XCTAssertTrue(proceed.waitForExistence(timeout: 20))
+        XCTAssertEqual(proceed.label, "用流量继续")
+        let waiting = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH '等待 Wi‑Fi'")).firstMatch
+        XCTAssertTrue(waiting.exists)
+        let stopped = waiting.label
+        Thread.sleep(forTimeInterval: 2)
+        XCTAssertEqual(waiting.label, stopped, "等的时候不再下")
+        shot("27-waiting-for-wifi")
+        proceed.tap()
+        let confirm = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '继续下载'")).firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        shot("28-waiting-confirm")
+        confirm.tap()
+        XCTAssertTrue(proceed.waitForNonExistence(timeout: 5))
+        XCTAssertFalse(waiting.exists)
+        XCTAssertTrue(button("delete-\(id)").waitForExistence(timeout: 60), "答应以后没有接着下完")
+        cleanModels()
+    }
+
+    /// 低数据模式：和蜂窝网络一样先问
+    func testLowDataModeAsksFirst() {
+        launch(["SIM_CONSTRAINED": "1", "SIM_DOWNLOAD_SECONDS": "5"])
+        tab("AI 选词")
+        tapMode("local")
+        cleanModels()
+        let id = qwen25
+        scrollTo(button("download-\(id)"))
+        shot("29-low-data")
+        button("download-\(id)").tap()
+        let confirm = app.buttons.matching(NSPredicate(format: "label BEGINSWITH '继续下载'")).firstMatch
+        XCTAssertTrue(confirm.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.staticTexts["已打开低数据模式"].exists)
+        shot("30-low-data-confirm")
+        confirm.tap()
+        XCTAssertTrue(button("delete-\(id)").waitForExistence(timeout: 20))
+        cleanModels()
     }
 
     func testNotEnoughSpace() {

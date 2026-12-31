@@ -3,7 +3,7 @@ import Foundation
 /// 用 URLSession 后台会话下载：App 退到后台或被系统杀掉，下载照样继续，
 /// 下完后系统再把 App 唤起来交付结果。
 ///
-/// 任务用 taskDescription 记模型 id。下好的文件在 didFinishDownloadingTo 返回前就会被系统删掉，
+/// 任务用 taskDescription 记模型 id 和用户答应过的网络（TaskLabel）。下好的文件在 didFinishDownloadingTo 返回前就会被系统删掉，
 /// 所以当场挪到暂存目录（同一个磁盘，是改名，不是复制）。
 final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSessionDownloadDelegate, @unchecked Sendable {
     static let sessionIdentifier = "com.zengji.aipinyin.model-download"
@@ -60,7 +60,8 @@ final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSession
     private let configuration: URLSessionConfiguration
     private let stagingDirectory: URL
     private let queue: OperationQueue
-    private lazy var session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
+    /// 不是 private：测试要在同一条会话里放一个旧版本留下的任务
+    private(set) lazy var session = URLSession(configuration: configuration, delegate: self, delegateQueue: queue)
 
     private let lock = NSLock()
     private var tasks: [String: URLSessionDownloadTask] = [:]
@@ -69,6 +70,8 @@ final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSession
     private var intents: [String: Intent] = [:]
     /// 这次 start 之后已经自动从头重下过一次的 id
     private var restarted: Set<String> = []
+    /// 从头开始、还没收到过文件内容的 id
+    private var untouched: Set<String> = []
     private var lastProgress: [String: Date] = [:]
     private var pendingEvents: [DownloadEvent] = []
     private var backgroundCompletion: (() -> Void)?
@@ -86,34 +89,48 @@ final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSession
 
     // MARK: - DownloadTransport
 
-    func start(id: String, url: URL, resumeData: Data?) {
+    func start(id: String, url: URL, resumeData: Data?, allowing: MeteredNetwork = []) {
         locked { _ = restarted.remove(id) }
-        begin(id: id, url: url, resumeData: resumeData.map { ResumeInfo.startingFromOriginalURL($0) ?? $0 })
+        begin(id: id, url: url, resumeData: resumeData, allowing: allowing)
     }
 
     @discardableResult
-    private func begin(id: String, url: URL, resumeData: Data?) -> URLSessionDownloadTask {
-        let task = resumeData.map { session.downloadTask(withResumeData: $0) }
-            ?? session.downloadTask(with: url)
-        task.taskDescription = id
+    private func begin(id: String, url: URL, resumeData: Data?, allowing: MeteredNetwork) -> URLSessionDownloadTask {
+        let task = resumeData.flatMap { resumedTask($0, allowing: allowing) }
+            ?? session.downloadTask(with: URLRequest(url: url, allowing: allowing))
+        task.taskDescription = TaskLabel(id: id, allowed: allowing).text
         locked {
             tasks[id] = task
             latestTaskIDs[id] = task.taskIdentifier
             intents[id] = nil
             lastProgress[id] = nil
+            if resumeData == nil { untouched.insert(id) } else { untouched.remove(id) }
         }
         task.resume()
         return task
     }
 
+    /// 用续传数据建任务。续传数据的格式没有公开，改写不了时看它原来的限制和这次要的是不是一样；
+    /// 不一样就不用它、从头下，不能因此用了没问过用户的流量
+    private func resumedTask(_ data: Data, allowing: MeteredNetwork) -> URLSessionDownloadTask? {
+        let task = session.downloadTask(withResumeData: ResumeInfo.startingFromOriginalURL(data, allowing: allowing) ?? data)
+        if let request = task.originalRequest, request.allowedMeteredNetworks == allowing { return task }
+        task.cancel()
+        return nil
+    }
+
     /// 服务器拒绝的如果是跳转后的临时链接（系统在后台自己重连时链接已经过期），固定地址还是好的：从头重下，不报失败。
-    /// 每次 start 只自动重来一次，免得服务器一直拒绝时反复下载；用户正好点了暂停或取消就不重来
-    private func restartFromOriginalURL(_ task: URLSessionDownloadTask, id: String, response: HTTPURLResponse) -> Bool {
+    /// 每次 start 只自动重来一次，免得服务器一直拒绝时反复下载；用户正好点了暂停或取消就不重来。
+    /// 已经下过一部分的，用户答应用流量时看到的是还剩多少，要重新下整个文件就不算数了，先只用 Wi‑Fi。
+    /// App 可能没开着，管理器管不到，所以在这里定
+    private func restartFromOriginalURL(_ task: URLSessionDownloadTask, label: TaskLabel, response: HTTPURLResponse) -> Bool {
+        let id = label.id
         guard let original = task.originalRequest?.url, response.url != original,
               locked({ intents[id] == nil && restarted.insert(id).inserted }) else { return false }
-        let fresh = begin(id: id, url: original, resumeData: nil)
+        let allowed = locked { untouched.contains(id) } ? label.allowed ?? [] : []
+        let fresh = begin(id: id, url: original, resumeData: nil, allowing: allowed)
         // App 刚被系统唤起时管理器还不知道有这个任务，告诉它正在下，免得它再开始一个
-        emit(.active(id: id, received: 0, total: 0), from: fresh)
+        emit(.active(id: id, received: 0, total: 0, allowed: allowed), from: fresh)
         return true
     }
 
@@ -138,19 +155,42 @@ final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSession
     func reconnect() {
         session.getAllTasks { [weak self] all in
             guard let self else { return }
+            let converting = DispatchGroup()
             for case let task as URLSessionDownloadTask in all {
-                guard let id = task.taskDescription, task.state == .running || task.state == .suspended else { continue }
+                guard let label = TaskLabel(task), task.state == .running || task.state == .suspended else { continue }
                 self.locked {
-                    self.tasks[id] = task
-                    self.latestTaskIDs[id] = task.taskIdentifier
+                    self.tasks[label.id] = task
+                    self.latestTaskIDs[label.id] = task.taskIdentifier
+                }
+                guard let allowed = label.allowed else {
+                    self.limitToWiFi(task, id: label.id, group: converting)
+                    continue
                 }
                 if task.state == .suspended { task.resume() }
-                self.emit(.active(id: id, received: task.countOfBytesReceived,
-                                  total: task.countOfBytesExpectedToReceive))
+                self.emit(.active(id: label.id, received: task.countOfBytesReceived,
+                                  total: task.countOfBytesExpectedToReceive, allowed: allowed))
             }
             // 和 .active 走同一条主线程队列，排在它们后面
-            self.emit(.reconnected)
+            converting.notify(queue: .main) { self.emit(.reconnected) }
         }
+    }
+
+    /// 1.6.0 和更早的版本开始的任务什么网络都能用，也没有记用户答应过没有：按没问过处理，
+    /// 停下来换成只用 Wi‑Fi 的任务，从断点接着下。用户要用流量，在界面上再点一次。
+    /// 换好了才报 .active，这期间管理器还不知道有它，不会来暂停、取消
+    private func limitToWiFi(_ task: URLSessionDownloadTask, id: String, group: DispatchGroup) {
+        guard let url = task.originalRequest?.url else { return }
+        let received = task.countOfBytesReceived
+        let total = task.countOfBytesExpectedToReceive
+        locked { intents[id] = .pause }
+        group.enter()
+        task.cancel(byProducingResumeData: { [weak self] data in
+            defer { group.leave() }
+            // 正好在这时下完了，或者用户已经重新开始了：不用换
+            guard let self, self.locked({ self.tasks[id] === task }) else { return }
+            let fresh = self.begin(id: id, url: url, resumeData: data, allowing: [])
+            self.emit(.active(id: id, received: data == nil ? 0 : received, total: total), from: fresh)
+        })
     }
 
     /// AppDelegate 收到系统唤起时调用：事件处理完再通知系统
@@ -164,10 +204,13 @@ final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSession
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                     didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                     totalBytesExpectedToWrite: Int64) {
-        guard let id = downloadTask.taskDescription, !isSuperseded(downloadTask, id: id) else { return }
+        guard let id = TaskLabel(downloadTask)?.id, !isSuperseded(downloadTask, id: id) else { return }
+        // 被拒绝时服务器附带的说明文字，不是文件的内容
+        if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) { return }
         // 进度回调很密，界面不需要这么多，每 0.25 秒上报一次
         let now = Date()
         let skip: Bool = locked {
+            untouched.remove(id)
             if let last = lastProgress[id], now.timeIntervalSince(last) < 0.25 { return true }
             lastProgress[id] = now
             return false
@@ -177,7 +220,8 @@ final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSession
     }
 
     func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
-        guard let id = downloadTask.taskDescription else { return }
+        guard let label = TaskLabel(downloadTask) else { return }
+        let id = label.id
         // 同一个 id 已经换了新任务：旧任务迟到的结果不要（新任务会自己下完）。判断和改记录在同一把锁里，
         // 免得这中间主线程刚开始的新任务被当成这个任务清掉
         let superseded: Bool = locked {
@@ -187,7 +231,7 @@ final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSession
         }
         if superseded { return }
         if let http = downloadTask.response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-            if restartFromOriginalURL(downloadTask, id: id, response: http) { return }
+            if restartFromOriginalURL(downloadTask, label: label, response: http) { return }
             emit(.failed(id: id, failure: .http(http.statusCode), resumeData: nil), from: downloadTask)
             return
         }
@@ -195,14 +239,14 @@ final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSession
         do {
             try? FileManager.default.removeItem(at: target)
             try FileManager.default.moveItem(at: location, to: target)
-            emit(.finished(id: id, file: target), from: downloadTask)
+            emit(.finished(id: id, file: target, source: downloadTask.originalRequest?.url), from: downloadTask)
         } catch {
             emit(.failed(id: id, failure: .storage(error.localizedDescription), resumeData: nil), from: downloadTask)
         }
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-        guard let error, let id = task.taskDescription else { return }
+        guard let error, let id = TaskLabel(task)?.id else { return }
         // 三件事在同一把锁里做完，免得中间主线程开始了新任务（start 会清掉暂停 / 取消记录）：
         // 1. 同一个 id 已经换了新任务：旧任务的结果不算数，也不能动新任务的暂停 / 取消记录；
         // 2. 我们自己暂停 / 取消的不当失败（暂停的结果走 pause 的回调）；
@@ -296,4 +340,31 @@ final class BackgroundDownloadTransport: NSObject, DownloadTransport, URLSession
         defer { lock.unlock() }
         return body()
     }
+}
+
+/// 任务上的标签：<id>#<用户答应过的网络>。跟着任务存在系统那边，App 退出、重新打开都还在。
+/// 没有 # 的是 1.6.0 和更早的版本开始的，不知道用户答应过没有（allowed 为 nil）
+struct TaskLabel: Equatable {
+    let id: String
+    let allowed: MeteredNetwork?
+
+    init(id: String, allowed: MeteredNetwork?) {
+        self.id = id
+        self.allowed = allowed
+    }
+
+    init?(_ task: URLSessionTask) {
+        guard let text = task.taskDescription else { return nil }
+        self.init(text)
+    }
+
+    init(_ text: String) {
+        if let mark = text.lastIndex(of: "#"), let value = Int(text[text.index(after: mark)...]) {
+            self.init(id: String(text[..<mark]), allowed: MeteredNetwork(rawValue: value))
+        } else {
+            self.init(id: text, allowed: nil)
+        }
+    }
+
+    var text: String { allowed.map { "\(id)#\($0.rawValue)" } ?? id }
 }

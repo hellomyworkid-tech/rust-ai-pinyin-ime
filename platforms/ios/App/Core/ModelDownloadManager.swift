@@ -28,6 +28,8 @@ typealias MirrorChooser = @Sendable ([URL], Int64) async -> Result<URL, Download
 ///    解压途中取消、紧接着又下完一次时，两次解压不会写同一个文件。
 /// 暂停时传输层交回续传数据，存在暂存目录里，App 重新打开后还能接着下。
 /// 下载源选了镜像站的，每次开始前先挑一个能用的镜像地址（DownloadMirror），再交给传输层。
+/// 给过坏文件的地址记在暂存目录的 <id>.bad 里：用户点重试时排到最后，自动下载不再用它（worthRepeating）。
+/// 每次下载只用 Wi‑Fi 和用户答应过的网络（MeteredNetwork），换到别的网络上就停下来等。
 /// 核对途中进程被杀，或者完成事件还没交到管理器手里 App 就退出了，暂存目录里会留下下完的文件：
 /// 启动时模型已经装好的就删掉它，否则重新核对大小和 SHA-256，通过就装上，不通过就删掉。
 @MainActor
@@ -51,8 +53,9 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
             for model in catalog {
                 switch state(of: model) {
                 case .downloading:
-                    cancel(model)
-                    start(model)
+                    // 用户答应过用流量的，还没下多少就照样算数（见 networks(for:remaining:)）
+                    drop(model)
+                    launch(model)
                 case .paused(_, let total) where !awaitingPause.contains(model.id):
                     // 换源后接不上之前的进度，照实显示；换回来又接得上
                     states[model.id] = .paused(received: knownReceivedBytes(of: model), total: total)
@@ -73,8 +76,20 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
     private var resumeData: [String: Data] = [:]
     /// 已点暂停、还在等传输层交回续传数据的任务
     private var awaitingPause: Set<String> = []
-    /// 暂停还没完成就点了继续：等续传数据到了再接着下
+    /// 暂停还没完成就要接着下（点了继续，或者能用的网络变了）：等续传数据到了接着下
     private var resumeAfterPause: Set<String> = []
+    /// 用户答应过的：除了 Wi‑Fi 还能用哪些网络，以及答应的时候写着还要下多少（跟着进度减少）
+    private struct Permission: Equatable {
+        var networks: MeteredNetwork
+        var bytes: Int64
+    }
+    @Published private var permissions: [String: Permission] = [:]
+    /// 正在下的模型用的地址
+    private var addresses: [String: URL] = [:]
+    /// 给过坏文件的地址：整个下完了，大小或内容却不对，再下一遍还是一样。存在 <id>.bad 里，重新打开 App 也记得
+    private var badAddresses: [String: Set<URL>] = [:]
+    /// 本次运行里答复过 HTTP 错误的地址和错误码。不存盘：问一次不费流量，下次打开 App 时文件可能已经补上了
+    private var refusals: [String: [URL: Int]] = [:]
     /// 本次运行里取消过的任务；它们迟到的完成事件要丢掉
     private var cancelledIDs: Set<String> = []
     /// 正在后台核对 SHA-256（或解压）的模型。取消或删除时清掉，核对、解压结果回来时据此丢弃
@@ -146,12 +161,64 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
 
     /// 点「下载」或「继续」之前先问一下：空间够不够、是不是蜂窝网络
     func preflight(_ model: Item) -> DownloadPreflight {
-        let remaining = max(0, model.bytes - knownReceivedBytes(of: model)) + model.expansionBytes
+        let remaining = remainingBytes(of: model) + model.expansionBytes
         let available = freeSpace()
         if !StorageCheck.hasEnoughSpace(remaining: remaining, available: available) {
             return .insufficientSpace(needed: StorageCheck.requiredBytes(remaining: remaining), available: available)
         }
-        return network.isExpensive ? .cellular : .ok
+        return network.metered.isEmpty ? .ok : .metered(network.metered)
+    }
+
+    /// 正在下、却停着等的模型：当前网络是哪几种用户没答应过的。空的表示没有停
+    func blockedNetworks(of model: Item) -> MeteredNetwork {
+        guard case .downloading = state(of: model) else { return [] }
+        return network.metered.subtracting(permissions[model.id]?.networks ?? [])
+    }
+
+    /// 还要下多少。问能不能用流量时写给用户看，答应的就是这么多。失败过、进度还接得上的也只算剩下的
+    func remainingBytes(of model: Item) -> Int64 {
+        switch state(of: model) {
+        case .downloading(let received, _), .paused(let received, _): return max(0, model.bytes - received)
+        default: return max(0, model.bytes - knownReceivedBytes(of: model))
+        }
+    }
+
+    /// 还要下 remaining 字节，除了 Wi‑Fi 能用哪些网络。比用户答应的多出整个文件的 5% 以上，说明之前的进度丢了、
+    /// 要从头下：那次答应不算数，先只用 Wi‑Fi，没有 Wi‑Fi 时停着等，按现在的大小重新问
+    private func networks(for model: Item, remaining: Int64) -> MeteredNetwork {
+        guard var permission = permissions[model.id] else { return [] }
+        if (remaining - permission.bytes) * 20 > model.bytes { permission.networks = [] }
+        permission.bytes = min(permission.bytes, remaining)
+        permissions[model.id] = permission
+        return permission.networks
+    }
+
+    /// 要不要自动开始（没有用户点按钮）。重复也没用的失败不自动重试：当前下载源的地址都给过坏文件、
+    /// 或者都说没有这个文件（4xx），以及下完了存不下来。用户点重试不受这个限制
+    func canStartAutomatically(_ model: Item) -> Bool {
+        if case .failed(.storage) = state(of: model) { return false }
+        let mirrors = mirrors(of: model)
+        return (mirrors.isEmpty ? [model.downloadURL] : mirrors).contains { worthRepeating(model, from: $0) }
+    }
+
+    private func worthRepeating(_ model: Item, from url: URL) -> Bool {
+        guard badAddresses[model.id]?.contains(url) != true else { return false }
+        guard let code = refusals[model.id]?[url] else { return true }
+        // 超时、限流过一会儿可能就好；5xx 是服务器一时出错
+        return !(400..<500).contains(code) || [408, 425, 429].contains(code)
+    }
+
+    /// 失败原因，写明还能怎么办
+    func message(for failure: DownloadFailure, of model: Item) -> String {
+        failure.message(fromMirror: failedOnMirror(model), current: source)
+    }
+
+    /// 出错的是不是镜像站。看当时的地址：失败以后用户可能已经换过下载源。重新打开 App 后地址不记得了，
+    /// 看给过坏文件的是哪些；也没有的话按现在的下载源
+    private func failedOnMirror(_ model: Item) -> Bool {
+        if let address = addresses[model.id] { return address != model.downloadURL }
+        if let bad = badAddresses[model.id] { return !bad.contains(model.downloadURL) }
+        return source == .mirror
     }
 
     /// 等传输层查完上次留在后台的任务再做（已经查完就马上做）。自动开始下载要等它：
@@ -166,19 +233,32 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
 
     // MARK: - 操作
 
-    /// 开始下载；暂停过或失败过的会用保存的续传数据接着下
-    func start(_ model: Item) {
+    /// 开始下载；暂停过或失败过的会用保存的续传数据接着下。
+    /// allowing：用户刚答应的网络（preflight、blockedNetworks 给出的那几种）；不写就是只用 Wi‑Fi。
+    /// 对正在等 Wi‑Fi 的下载，就是改用这些网络接着下。
+    /// automatically：没有用户点按钮，再试也没用的镜像地址不试（见 canStartAutomatically）
+    func start(_ model: Item, allowing: MeteredNetwork = [], automatically: Bool = false) {
         switch state(of: model) {
-        case .downloading, .finishing, .downloaded:
+        case .downloading:
+            extend(model, to: allowing)
             return
-        case .paused where awaitingPause.contains(model.id):
-            // 暂停还没落定：先标记，续传数据一到就继续
-            resumeAfterPause.insert(model.id)
-            states[model.id] = .downloading(received: knownReceivedBytes(of: model), total: model.bytes)
+        case .finishing, .downloaded:
             return
         default:
             break
         }
+        permissions[model.id] = Permission(networks: allowing, bytes: remainingBytes(of: model))
+        if case .paused(let received, _) = state(of: model), awaitingPause.contains(model.id) {
+            // 暂停还没落定：先标记，续传数据一到就继续
+            resumeAfterPause.insert(model.id)
+            states[model.id] = .downloading(received: received, total: model.bytes)
+            return
+        }
+        launch(model, automatically: automatically)
+    }
+
+    /// 真正开始，能用哪些网络看 permissions
+    private func launch(_ model: Item, automatically: Bool = false) {
         guard modelsDirectory != nil else {
             states[model.id] = .failed(.storage("读不到 App 和键盘共用的存储位置"))
             return
@@ -199,8 +279,25 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
             begin(model, from: model.downloadURL, resumeData: data)
         } else {
             states[model.id] = .downloading(received: received, total: model.bytes)
-            chooseMirrorAndBegin(model, mirrors: mirrors, resumeData: data)
+            chooseMirrorAndBegin(model, mirrors: automatically ? mirrors.filter { worthRepeating(model, from: $0) } : mirrors,
+                                 resumeData: data)
         }
+    }
+
+    /// 正在下的再放开几种网络。能用哪些网络在任务建好时就定了，要停下来、拿着续传数据重新开始
+    private func extend(_ model: Item, to networks: MeteredNetwork) {
+        let current = permissions[model.id]?.networks ?? []
+        guard !networks.isSubset(of: current) else { return }
+        permissions[model.id] = Permission(networks: current.union(networks), bytes: remainingBytes(of: model))
+        // 还在挑镜像地址的，挑好以后直接按新的来
+        if choosingMirror[model.id] == nil { restart(model.id) }
+    }
+
+    /// 停下来，拿到续传数据再按 permissions 接着下
+    private func restart(_ id: String) {
+        resumeAfterPause.insert(id)
+        // 上一次暂停还没落定（紧接着点了继续）：等它就行
+        if awaitingPause.insert(id).inserted { transport.pause(id: id) }
     }
 
     /// 选了镜像站时这个文件的镜像地址；选的是原站、或者没有镜像时是空的
@@ -211,15 +308,24 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
     private func begin(_ model: Item, from url: URL, resumeData data: Data?) {
         resumeData[model.id] = nil
         removeResumeFile(model.id)
-        states[model.id] = .downloading(received: data.flatMap(ResumeInfo.bytesReceived(in:)) ?? 0, total: model.bytes)
-        transport.start(id: model.id, url: url, resumeData: data)
+        let received = data.flatMap(ResumeInfo.bytesReceived(in:))
+        states[model.id] = .downloading(received: received ?? 0, total: model.bytes)
+        addresses[model.id] = url
+        // 续传数据读不懂时不知道还剩多少，先照用户答应的来，有了进度再看
+        let allowed = data != nil && received == nil ? permissions[model.id]?.networks ?? []
+            : networks(for: model, remaining: model.bytes - (received ?? 0))
+        transport.start(id: model.id, url: url, resumeData: data, allowing: allowed)
     }
 
     /// 先挑一个能用的镜像地址再开始。有续传数据的先试它原来的地址，还能用就接着下，不能用才换别的、从头下。
+    /// 出过错的排到最后：挑地址时只要第一个字节，看不出后面的内容不对
     /// 续传数据等真正开始了才清掉：挑地址这几秒里暂停、一个都用不了，进度都还在
     private func chooseMirrorAndBegin(_ model: Item, mirrors: [URL], resumeData data: Data?) {
         let previous = data.flatMap(ResumeInfo.originalURL(in:))
-        let candidates = mirrors.filter { $0 == previous } + mirrors.filter { $0 != previous }
+        let others = mirrors.filter { $0 != previous }
+        let failed = (badAddresses[model.id] ?? []).union(refusals[model.id].map { Set($0.keys) } ?? [])
+        let candidates = mirrors.filter { $0 == previous }
+            + others.filter { !failed.contains($0) } + others.filter(failed.contains)
         let choose = chooseMirror
         let token = UUID()
         choosingMirror[model.id] = token
@@ -232,9 +338,10 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
             self.choosingMirror[model.id] = nil
             switch choice {
             case .success(let url):
-                self.begin(model, from: url, resumeData: previous == nil || previous == url ? data : nil)
+                let continues = previous == nil || previous == url
+                self.begin(model, from: url, resumeData: continues ? data : nil)
             case .failure(let reason):
-                self.states[model.id] = .failed(.network(reason.message))
+                self.states[model.id] = .failed(reason == .noMirror ? .mirrorUnavailable : .network(reason.message))
             }
         }
     }
@@ -244,14 +351,20 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
         states[model.id] = .paused(received: received, total: total)
         // 还在挑镜像地址，传输层那边没有任务可停
         if choosingMirror.removeValue(forKey: model.id) != nil { return }
-        awaitingPause.insert(model.id)
-        transport.pause(id: model.id)
+        // 正在停下来准备接着下的（点过继续、改用流量）：这次是真的要停
+        resumeAfterPause.remove(model.id)
+        if awaitingPause.insert(model.id).inserted { transport.pause(id: model.id) }
     }
 
     func resume(_ model: Item) { start(model) }
 
     /// 取消下载，或丢掉暂停 / 失败的半成品。已下完的模型用 delete。
     func cancel(_ model: Item) {
+        drop(model)
+        forgetFailures(of: model.id)
+    }
+
+    private func drop(_ model: Item) {
         transport.cancel(id: model.id)
         cancelledIDs.insert(model.id)
         verifying[model.id] = nil
@@ -303,23 +416,36 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
             // 还在挑镜像地址时，传输层发来的只能是换源前那个旧任务的，不算数（失败也一样）
             guard let model = model(id), choosingMirror[id] == nil, case .downloading = state(of: model) else { return }
             states[id] = .downloading(received: received, total: total > 0 ? total : model.bytes)
+            // 服务器不认续传、从头给：进度倒退，用户答应的不是这么多
+            let allowed = permissions[id]?.networks ?? []
+            if networks(for: model, remaining: model.bytes - received) != allowed { restart(id) }
 
-        case .active(let id, let received, let total):
+        case .active(let id, let received, let total, let allowed):
             guard let model = model(id) else {
                 // App 升级后换了文件，上一版还在后台下的没用了，别再费流量
                 transport.cancel(id: id)
                 return
             }
+            // 重新打开 App、还没查到它时用户就点了取消：现在停掉
+            guard !cancelledIDs.contains(id) else { return transport.cancel(id: id) }
+            // 换了下载源、正在挑镜像地址：说的是之前那个任务
+            guard choosingMirror[id] == nil else { return }
             switch state(of: model) {
+            case .paused where awaitingPause.contains(id), .finishing, .downloaded:
+                return
             case .notDownloaded, .failed, .paused:
                 // App 重新打开时发现任务还在后台跑
                 removeResumeFile(id)
-                states[id] = .downloading(received: received, total: total > 0 ? total : model.bytes)
-            default:
-                break
+                permissions[id] = Permission(networks: allowed, bytes: model.bytes - received)
+            case .downloading:
+                // 临时链接过期，传输层从头重下了。正要停下来重新开始的，到时候用哪些网络由管理器定，
+                // 其余的以传输层实际用的为准
+                _ = networks(for: model, remaining: model.bytes - received)
+                if !awaitingPause.contains(id) { permissions[id]?.networks = allowed }
             }
+            states[id] = .downloading(received: received, total: total > 0 ? total : model.bytes)
 
-        case .finished(let id, let file):
+        case .finished(let id, let file, let source):
             // 取消过的任务迟到的文件不要；其余（包括 App 重新打开后后台补发的）都收下
             guard let model = model(id), !cancelledIDs.contains(id) else {
                 try? fileManager.removeItem(at: file)
@@ -334,14 +460,26 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
                 awaitingPause.remove(id)
                 resumeAfterPause.remove(id)
                 choosingMirror[id] = nil
+                if let source { addresses[id] = source }
                 removeResumeFile(id)
                 finalize(model, staged: file)
             }
 
         case .failed(let id, let failure, let data):
-            guard let model = model(id), choosingMirror[id] == nil, case .downloading = state(of: model) else { return }
-            if let data { storeResumeData(data, for: id) }
-            states[id] = .failed(failure)
+            guard let model = model(id), choosingMirror[id] == nil else { return }
+            switch state(of: model) {
+            case .downloading:
+                if let data { storeResumeData(data, for: id) }
+                fail(model, failure)
+            case .notDownloaded, .failed:
+                // 用户划掉 App 时系统中止了下载，重新打开后才补发，这时还不知道有过这个任务
+                // （以前有地址给过坏文件的，显示着那次失败）：进度留着，当成暂停。本次运行里取消过的不算
+                guard let data, !cancelledIDs.contains(id) else { return }
+                storeResumeData(data, for: id)
+                states[id] = .paused(received: knownReceivedBytes(of: model), total: model.bytes)
+            default:
+                break
+            }
 
         case .reconnected:
             hasReconnected = true
@@ -354,11 +492,11 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
             guard let model = model(id), awaitingPause.remove(id) != nil else { return }
             if let data { storeResumeData(data, for: id) }
             if resumeAfterPause.remove(id) != nil {
-                states[id] = .paused(received: 0, total: model.bytes)
-                start(model)
+                launch(model)
             } else if case .paused(let received, let total) = state(of: model) {
-                let known = data.flatMap(ResumeInfo.bytesReceived(in:)) ?? received
-                states[id] = .paused(received: data == nil ? 0 : known, total: total)
+                // 正好在这时换了下载源、接不上的，和没给续传数据一样算 0；数据读不懂时照旧显示
+                let known = usableResumeData(of: model).map { ResumeInfo.bytesReceived(in: $0) ?? received }
+                states[id] = .paused(received: known ?? 0, total: total)
             }
         }
     }
@@ -375,7 +513,7 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
         let size = (try? staged.resourceValues(forKeys: [.fileSizeKey]).fileSize).map(Int64.init) ?? -1
         guard size == model.bytes else {
             try? fileManager.removeItem(at: staged)
-            states[model.id] = .failed(.sizeMismatch(expected: model.bytes, actual: max(0, size)))
+            fail(model, .sizeMismatch(expected: model.bytes, actual: max(0, size)))
             return
         }
         let expected = verifiesChecksums ? model.sha256?.lowercased() : nil
@@ -414,7 +552,7 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
                 guard actual == expected else {
                     self.verifying[model.id] = nil
                     try? self.fileManager.removeItem(at: file)
-                    self.states[model.id] = .failed(.checksumMismatch)
+                    self.fail(model, .checksumMismatch)
                     return
                 }
             }
@@ -452,7 +590,7 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
         }
         if let failure {
             try? fileManager.removeItem(at: part)
-            states[model.id] = .failed(failure)
+            fail(model, failure)
             return
         }
         let final = directory.appendingPathComponent(model.fileName)
@@ -467,8 +605,31 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
         finishInstall(model)
     }
 
+    /// 记下失败，以及是哪个地址的问题。断网、超时、空间不够怪不到地址上
+    private func fail(_ model: Item, _ failure: DownloadFailure) {
+        if let address = addresses[model.id] {
+            switch failure {
+            case .sizeMismatch, .checksumMismatch:
+                badAddresses[model.id, default: []].insert(address)
+                try? JSONEncoder().encode(badAddresses[model.id]).write(to: badFileURL(model.id), options: .atomic)
+            case .http(let code):
+                refusals[model.id, default: [:]][address] = code
+            case .network, .mirrorUnavailable, .insufficientSpace, .storage:
+                break
+            }
+        }
+        states[model.id] = .failed(failure)
+    }
+
+    private func forgetFailures(of id: String) {
+        badAddresses[id] = nil
+        refusals[id] = nil
+        try? fileManager.removeItem(at: badFileURL(id))
+    }
+
     private func finishInstall(_ model: Item) {
         states[model.id] = .downloaded
+        forgetFailures(of: model.id)
         checkEarlierFile(model)
         onCompleted?(model)
     }
@@ -574,7 +735,7 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
         guard let names = try? fileManager.contentsOfDirectory(atPath: stagingDirectory.path) else { return }
         let ids = Set(catalog.map(\.id))
         for name in names {
-            let id = [".download", ".verify", ".resume"].first(where: name.hasSuffix)
+            let id = [".download", ".verify", ".resume", ".bad"].first(where: name.hasSuffix)
                 .map { String(name.dropLast($0.count)) }
             if let id, ids.contains(id) { continue }
             try? fileManager.removeItem(at: stagingDirectory.appendingPathComponent(name))
@@ -583,10 +744,17 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
 
     private func scanDisk() {
         for model in catalog {
+            if let data = try? Data(contentsOf: badFileURL(model.id)),
+               let urls = try? JSONDecoder().decode(Set<URL>.self, from: data) {
+                badAddresses[model.id] = urls
+            }
             if fileIsComplete(model) {
                 states[model.id] = .downloaded
             } else if readResumeFile(model.id) != nil {
                 states[model.id] = .paused(received: knownReceivedBytes(of: model), total: model.bytes)
+            } else if badAddresses[model.id] != nil {
+                // 上次下完没通过校验，还没换别的地址下成：照实显示，不然看起来像从没下过，又不自动下
+                states[model.id] = .failed(.checksumMismatch)
             }
             checkEarlierFile(model)
         }
@@ -617,6 +785,8 @@ final class DownloadManager<Item: DownloadableFile>: ObservableObject {
     private func stagedFileURL(_ id: String) -> URL { stagingDirectory.appendingPathComponent("\(id).download") }
     /// 正在核对 SHA-256 的文件（从 <id>.download 改名而来）
     private func verifyFileURL(_ id: String) -> URL { stagingDirectory.appendingPathComponent("\(id).verify") }
+    /// 给过坏文件的地址（JSON 数组）
+    private func badFileURL(_ id: String) -> URL { stagingDirectory.appendingPathComponent("\(id).bad") }
 
     private func readResumeFile(_ id: String) -> Data? { try? Data(contentsOf: resumeFileURL(id)) }
     private func removeResumeFile(_ id: String) { try? fileManager.removeItem(at: resumeFileURL(id)) }

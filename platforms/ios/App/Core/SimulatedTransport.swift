@@ -18,18 +18,21 @@ final class SimulatedTransport: DownloadTransport {
     private let shortID: String?
     private var timers: [String: Timer] = [:]
     private var progress: [String: Double] = [:]
+    /// 和真的一样：网络换成没答应过的就停在那里
+    private let network: NetworkConditions?
     private let catalog: [LocalModel]
 
-    init(stagingDirectory: URL, catalog: [LocalModel] = ModelCatalog.all,
+    init(stagingDirectory: URL, network: NetworkConditions? = nil, catalog: [LocalModel] = ModelCatalog.all,
          environment: [String: String] = ProcessInfo.processInfo.environment) {
         self.stagingDirectory = stagingDirectory
+        self.network = network
         self.catalog = catalog
         seconds = Double(environment["SIM_DOWNLOAD_SECONDS"] ?? "") ?? 20
         failID = environment["SIM_DOWNLOAD_FAIL"]
         shortID = environment["SIM_DOWNLOAD_SHORT"]
     }
 
-    func start(id: String, url: URL, resumeData: Data?) {
+    func start(id: String, url: URL, resumeData: Data?, allowing: MeteredNetwork) {
         guard let model = catalog.first(where: { $0.id == id }) else { return }
         let offset = resumeData.flatMap(ResumeInfo.bytesReceived(in:)) ?? 0
         progress[id] = Double(offset) / Double(model.bytes)
@@ -37,6 +40,7 @@ final class SimulatedTransport: DownloadTransport {
         let step = 0.1 / max(0.5, seconds)
         timers[id] = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self else { return }
+            guard MainActor.assumeIsolated({ self.network?.metered.isSubset(of: allowing) ?? true }) else { return }
             let value = min(1, (self.progress[id] ?? 0) + step)
             self.progress[id] = value
             let received = Int64(Double(model.bytes) * value)

@@ -8,6 +8,8 @@ struct HomeView: View {
     @EnvironmentObject private var keyboard: KeyboardInstallMonitor
     @State private var sample = ""
     @FocusState private var sampleFocused: Bool
+    /// 步骤号的圆圈，跟着系统字号变大
+    @ScaledMetric(relativeTo: .subheadline) private var stepCircle: CGFloat = 24
 
     var body: some View {
         Form {
@@ -25,6 +27,8 @@ struct HomeView: View {
                     openSettings()
                 } label: {
                     Label("打开设置", systemImage: "gearshape")
+                        // 不写这句，列表会把图标染成强调色，在蓝按钮上看不见
+                        .labelStyle(.titleAndIcon)
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
@@ -94,7 +98,7 @@ struct HomeView: View {
             Text("\(number)")
                 .font(.subheadline.weight(.semibold))
                 .foregroundStyle(.white)
-                .frame(width: 24, height: 24)
+                .frame(width: stepCircle, height: stepCircle)
                 .background(Circle().fill(Color.accentColor))
             Text(text)
         }
@@ -113,6 +117,8 @@ private struct LexiconSection: View {
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var lexicon: LexiconDownloadManager
     @EnvironmentObject private var network: NetworkMonitor
+    /// 点了下载，正在问能不能用现在的网络
+    @State private var asking: (release: LexiconRelease, network: MeteredNetwork)?
 
     private var allDownloaded: Bool {
         !lexicon.catalog.isEmpty && lexicon.catalog.allSatisfy { lexicon.state(of: $0) == .downloaded }
@@ -132,6 +138,19 @@ private struct LexiconSection: View {
                     ForEach(lexicon.catalog) { release in
                         row(release)
                             .accessibilityIdentifier(release.kind == .lexicon ? "lexiconStatus" : "trigramLMStatus")
+                            // 挂在每一行上：挂在 Section 上会给每一行各弹一个
+                            .confirmationDialog(
+                                asking?.network.promptTitle ?? "",
+                                isPresented: Binding(get: { asking?.release == release }, set: { if !$0 { asking = nil } }),
+                                titleVisibility: .visible, presenting: asking
+                            ) { asking in
+                                Button("继续下载（\(ByteFormat.string(remainingBytes(release)))）") {
+                                    lexicon.start(release, allowing: asking.network)
+                                }
+                                Button("取消", role: .cancel) {}
+                            } message: { asking in
+                                Text(asking.network.promptMessage(name: release.kind.displayName, bytes: remainingBytes(release)))
+                            }
                     }
                     DownloadSourcePicker()
                 }
@@ -140,6 +159,19 @@ private struct LexiconSection: View {
             } footer: {
                 footerText
             }
+        }
+    }
+
+    private func remainingBytes(_ release: LexiconRelease) -> Int64 {
+        lexicon.remainingBytes(of: release)
+    }
+
+    /// 下载 / 继续 / 重试：蜂窝网络、低数据模式先问。空间不够由 start 报成失败，写在这一行里
+    private func begin(_ release: LexiconRelease) {
+        if network.metered.isEmpty {
+            lexicon.start(release)
+        } else {
+            asking = (release, network.metered)
         }
     }
 
@@ -153,11 +185,13 @@ private struct LexiconSection: View {
     }
 
     @ViewBuilder
-    private func cellularNotice(_ release: LexiconRelease, isUpdate: Bool) -> some View {
-        if network.isExpensive {
+    private func meteredNotice(_ release: LexiconRelease, isUpdate: Bool) -> some View {
+        if !network.metered.isEmpty {
             let verb = isUpdate ? "更新" : "下载"
             let name = release.kind.displayName
-            Label("当前是蜂窝网络或个人热点：连上 Wi‑Fi 后会自动\(verb)\(name)（约 \(ByteFormat.string(release.bytes))），也可以点下面的按钮用流量\(verb)。",
+            Label(network.isExpensive
+                  ? "当前是蜂窝网络或个人热点：连上 Wi‑Fi 后会自动\(verb)\(name)，也可以点下面的按钮用流量\(verb)。"
+                  : "已打开低数据模式，不会自动\(verb)\(name)，可以点下面的按钮\(verb)。",
                   systemImage: "antenna.radiowaves.left.and.right")
                 .font(.footnote)
                 .foregroundStyle(.orange)
@@ -173,14 +207,22 @@ private struct LexiconSection: View {
             Label("\(name)已就绪", systemImage: "checkmark.circle.fill")
                 .foregroundStyle(.green)
         case .downloading(let received, let total):
-            progress(isUpdate ? "正在更新\(name)（\(release.version)）" : "正在下载\(name)",
-                     received: received, total: total)
+            let blocked = lexicon.blockedNetworks(of: release)
+            VStack(alignment: .leading, spacing: 6) {
+                progress(blocked.isEmpty ? (isUpdate ? "正在更新\(name)（\(release.version)）" : "正在下载\(name)")
+                         : "\(name)：\(blocked.waitingCaption)",
+                         received: received, total: total)
+                if !blocked.isEmpty {
+                    Button(blocked.proceedTitle) { asking = (release, blocked) }
+                        .accessibilityIdentifier(release.kind == .lexicon ? "lexiconProceed" : "trigramLMProceed")
+                }
+            }
         case .paused(let received, let total):
             VStack(alignment: .leading, spacing: 6) {
                 progress(isUpdate ? "新版\(name)更新已暂停" : "\(name)下载已暂停",
                          received: received, total: total)
-                cellularNotice(release, isUpdate: isUpdate)
-                Button(isUpdate ? "继续更新" : "继续下载") { lexicon.start(release) }
+                meteredNotice(release, isUpdate: isUpdate)
+                Button(isUpdate ? "继续更新" : "继续下载") { begin(release) }
             }
         case .finishing:
             HStack(spacing: 10) {
@@ -192,11 +234,11 @@ private struct LexiconSection: View {
                 Label(isUpdate ? "新版\(name)更新失败" : "\(name)下载失败",
                       systemImage: "exclamationmark.triangle.fill")
                     .foregroundStyle(.orange)
-                Text(failure.message)
+                Text(lexicon.message(for: failure, of: release))
                     .font(.footnote)
                     .foregroundStyle(.secondary)
-                cellularNotice(release, isUpdate: isUpdate)
-                Button("重试") { lexicon.start(release) }
+                meteredNotice(release, isUpdate: isUpdate)
+                Button("重试") { begin(release) }
                     .accessibilityIdentifier(release.kind == .lexicon ? "lexiconRetry" : "trigramLMRetry")
             }
         case .notDownloaded:
@@ -209,11 +251,11 @@ private struct LexiconSection: View {
                 Text(isUpdate
                      ? "发现新版\(name)（\(release.version)），更新完成前继续使用旧版"
                      : "\(name)还没有下载")
-                cellularNotice(release, isUpdate: isUpdate)
+                meteredNotice(release, isUpdate: isUpdate)
                 Button(isUpdate
                        ? "更新\(name)（约 \(ByteFormat.string(release.bytes))）"
                        : "下载\(name)（约 \(ByteFormat.string(release.bytes))）") {
-                    lexicon.start(release)
+                    begin(release)
                 }
                 .accessibilityIdentifier(release.kind == .lexicon ? "lexiconDownload" : "trigramLMDownload")
             }

@@ -4,7 +4,7 @@
 # 雾凇拼音（GPL-3.0-only）编译出的词库不打进 App Store 的安装包，由 App 第一次打开时下载
 # （见 Shared/LexiconCatalog.swift）。本脚本：
 # 1. 先校验词库（lexicon-builder --verify）；
-# 2. 用系统自带的 compression_tool 压成 xz（LZMA）：58 MB 压到约 12 MB。用系统的编码器，
+# 2. 用系统自带的 compression_tool 压成 xz（LZMA）：约 244 MB 压到约 47 MB。用系统的编码器，
 #    保证 iOS 上的 Compression 框架能解开（标准 xz 工具也能解）；
 # 3. 再解压回来逐字节比对；
 # 4. 写出 manifest.json，并打印要抄进 LexiconCatalog.swift 的几行；

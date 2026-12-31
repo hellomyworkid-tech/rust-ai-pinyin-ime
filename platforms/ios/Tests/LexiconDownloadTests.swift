@@ -187,7 +187,7 @@ final class LexiconDownloadTests: XCTestCase {
             available: StorageCheck.safetyMargin + 10_000_000))
     }
 
-    /// 目录里写的就是打包脚本打印的数：压缩包约 12 MB，解压后 58 MB，地址指向 GitHub Release
+    /// 目录里写的就是打包脚本打印的数：压缩包约 47 MB，解压后约 244 MB，地址指向 GitHub Release
     func testCatalogDescribesTheCompressedRelease() {
         let current = LexiconCatalog.current
         XCTAssertEqual(current.sha256?.count, 64)
@@ -321,6 +321,54 @@ final class LexiconDownloadTests: XCTestCase {
             XCTAssertEqual(view.visibleCandidates.first?.text, word, pinyin)
             engine.reset()
         }
+    }
+
+    /// 下载的词库打不开（文件坏了）：换包里的基础词库，照样能打中文；换了新文件再用它
+    func testUnreadableLexiconFallsBackToTheBundledOne() throws {
+        let fallback = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent()
+            .appendingPathComponent("Resources/fallback_lexicon.bin")
+        guard FileManager.default.fileExists(atPath: fallback.path) else { throw XCTSkip("没有 \(fallback.path)") }
+        let bundleURL = root.appendingPathComponent("ReleaseBundle")
+        try FileManager.default.createDirectory(at: bundleURL, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: bundleURL.appendingPathComponent("fallback_lexicon.bin"),
+                                                   withDestinationURL: fallback)
+        let bundle = try XCTUnwrap(Bundle(path: bundleURL.path))
+        let current = { EngineFactory.lexiconSource(lexiconDirectory: self.lexiconDirectory, bundle: bundle) }
+        try placeLexicon("merged_lexicon-2026.10.2.bin", bytes: 4096)
+        let damaged = LexiconSource.downloaded(lexiconDirectory.appendingPathComponent("merged_lexicon-2026.10.2.bin"))
+        XCTAssertEqual(current(), damaged)
+
+        var made = 0
+        let controller = InputController(makeEngine: { source in
+            made += 1
+            return EngineFactory.makeEngine(source: source, next: current)
+        }, currentLexicon: current)
+        let engine = controller.ensureEngine()
+        XCTAssertTrue(engine is RustEngine)
+        XCTAssertTrue(controller.isChineseMode)
+        guard case .fallback = controller.engineLexicon else {
+            return XCTFail("界面上要说现在用的是基础词库，不是 \(String(describing: controller.engineLexicon))")
+        }
+        controller.keyboardWillAppear()
+        XCTAssertTrue(controller.engine === engine, "键盘再出现时不必重建引擎")
+        XCTAssertEqual(made, 1)
+
+        // 重新下载好了
+        try FileManager.default.removeItem(at: damaged.url)
+        try FileManager.default.copyItem(at: fallback, to: damaged.url)
+        XCTAssertEqual(current(), damaged)
+        controller.keyboardWillAppear()
+        XCTAssertNil(controller.engine)
+        controller.ensureEngine()
+        XCTAssertEqual(controller.engineLexicon, damaged)
+    }
+
+    /// 包里的词库也打不开、或者根本没有：键盘照样能打英文
+    func testUnreadableLexiconWithoutABundledOneStillTypesEnglish() throws {
+        try placeLexicon("merged_lexicon-2026.10.2.bin", bytes: 4096)
+        let url = lexiconDirectory.appendingPathComponent("merged_lexicon-2026.10.2.bin")
+        XCTAssertTrue(EngineFactory.makeEngine(source: .downloaded(url), next: { .fallback(url) }) is PassthroughEngine)
     }
 
     // MARK: - 换引擎
@@ -547,7 +595,7 @@ final class LexiconDownloadTests: XCTestCase {
         )
 
         // Wi-Fi 下自动下载最新三元模型，同时保留完整词库不重下
-        let network = NetworkMonitor(forceExpensive: false)
+        let network = NetworkMonitor(forceWiFi: true)
         let lexManager = LexiconDownloadManager(
             catalog: [lex, tri], transport: transport, directory: lexiconDirectory,
             stagingDirectory: stagingDirectory, network: network, freeSpace: { 10_000_000_000 })

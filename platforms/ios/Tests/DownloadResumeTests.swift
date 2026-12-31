@@ -34,7 +34,7 @@ final class DownloadResumeTests: XCTestCase {
     }
 
     private var finishedFile: URL? {
-        events.lazy.compactMap { if case .finished(_, let file) = $0 { return file } else { return nil } }.first
+        events.lazy.compactMap { if case .finished(_, let file, _) = $0 { return file } else { return nil } }.first
     }
 
     private var failure: DownloadFailure? {

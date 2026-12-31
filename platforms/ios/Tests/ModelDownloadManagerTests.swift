@@ -139,7 +139,7 @@ final class ModelDownloadManagerTests: XCTestCase {
         XCTAssertFalse(exists(verifyFile))
         XCTAssertTrue(completed.isEmpty)
         XCTAssertEqual(endedActivities, 1, "对不上也要交还后台时间")
-        XCTAssertTrue(DownloadFailure.checksumMismatch.message.contains("校验"))
+        XCTAssertTrue(DownloadFailure.checksumMismatch.message(fromMirror: false, current: .original).contains("校验"))
     }
 
     func testCancelWhileVerifyingDropsTheResult() async throws {
@@ -501,7 +501,7 @@ final class ModelDownloadManagerTests: XCTestCase {
         manager.start(model)
         transport.emit(.failed(id: model.id, failure: .http(404), resumeData: nil))
         XCTAssertEqual(state, .failed(.http(404)))
-        XCTAssertTrue(DownloadFailure.http(404).message.contains("404"))
+        XCTAssertTrue(DownloadFailure.http(404).message(fromMirror: false, current: .original).contains("404"))
         XCTAssertFalse(exists(finalFile))
     }
 
@@ -774,7 +774,7 @@ final class ModelDownloadManagerTests: XCTestCase {
 
     func testCellularNeedsConfirmation() {
         network.isExpensive = true
-        XCTAssertEqual(manager.preflight(model), .cellular)
+        XCTAssertEqual(manager.preflight(model), .metered(.expensive))
         network.isExpensive = false
         XCTAssertEqual(manager.preflight(model), .ok)
     }

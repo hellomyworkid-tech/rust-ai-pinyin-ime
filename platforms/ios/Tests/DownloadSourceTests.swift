@@ -142,7 +142,7 @@ final class DownloadSourceTests: XCTestCase {
         manager.source = .mirror
         manager.start(model)
         await answer(.failure(.noMirror))
-        await waitUntil("报告失败") { state == .failed(.network(DownloadMirror.Unavailable.noMirror.message)) }
+        await waitUntil("报告失败") { state == .failed(.mirrorUnavailable) }
         XCTAssertTrue(transport.starts.isEmpty)
         manager.start(model)
         await answer(.success(mirrors[0]), toQuestion: 2)
@@ -217,6 +217,7 @@ final class DownloadSourceTests: XCTestCase {
         XCTAssertEqual(transport.cancels, [model.id])
         XCTAssertEqual(state, .downloading(received: 0, total: 1000))
         transport.emit(.progress(id: model.id, received: 350, total: 1000))
+        transport.emit(.active(id: model.id, received: 350, total: 1000))
         transport.emit(.failed(id: model.id, failure: .network("连接超时"), resumeData: nil))
         XCTAssertEqual(state, .downloading(received: 0, total: 1000), "旧任务迟到的进度和失败不算数")
         await answer(.success(mirrors[0]))
@@ -272,7 +273,7 @@ final class DownloadSourceTests: XCTestCase {
         let release = LexiconRelease(
             version: "2099.1.1", downloadURL: URL(string: "https://github.com/test/test/releases/download/v1/lexicon.bin.xz")!,
             bytes: 100, sha256: nil, installedBytes: 200, installedSHA256: nil, sources: "测试")
-        let network = NetworkMonitor(forceExpensive: false)
+        let network = NetworkMonitor(forceWiFi: true)
         let lexiconTransport = FakeDownloadTransport()
         let lexicon = LexiconDownloadManager(
             catalog: [release], transport: lexiconTransport, directory: root.appendingPathComponent("Lexicon"),

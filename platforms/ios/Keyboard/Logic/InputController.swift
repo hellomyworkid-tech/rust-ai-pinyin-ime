@@ -121,7 +121,8 @@ final class InputController {
         let trigramLM = currentTrigramLM()
         let created = makeEngine(lexicon)
         engine = created
-        engineLexicon = lexicon
+        // 下载的词库打不开时已经换成了包里的，再问一次才知道真正用的是哪份
+        engineLexicon = currentLexicon()
         engineTrigramLM = trigramLM
         created.apply(settings)
         created.onAsyncUpdate = { [weak self] in self?.asyncUpdateArrived() }

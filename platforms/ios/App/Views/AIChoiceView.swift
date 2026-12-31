@@ -149,8 +149,8 @@ private struct LocalModelSection: View {
 
     var body: some View {
         Section {
-            if network.isExpensive {
-                Label("现在用的是蜂窝网络或个人热点，下载模型会消耗流量。", systemImage: "antenna.radiowaves.left.and.right")
+            if let notice = network.metered.notice {
+                Label(notice, systemImage: "antenna.radiowaves.left.and.right")
                     .font(.subheadline)
                     .foregroundStyle(.orange)
             }
@@ -180,13 +180,21 @@ private struct ModelRow: View {
     let model: LocalModel
     @EnvironmentObject private var settings: SettingsStore
     @EnvironmentObject private var downloads: ModelDownloadManager
+    /// 换了网络，「等待 Wi‑Fi」要跟着变
+    @EnvironmentObject private var network: NetworkMonitor
 
     /// 同一个视图上叠多个 confirmationDialog 只有最后一个会弹出，所以合成一个，按内容切换
-    private enum Prompt { case cellular, delete }
+    private enum Prompt: Equatable { case metered(MeteredNetwork), delete }
     @State private var prompt: Prompt?
     @State private var spaceAlert: String?
 
     private var state: ModelDownloadState { downloads.state(of: model) }
+    private var remainingBytes: Int64 { downloads.remainingBytes(of: model) }
+
+    private var promptTitle: String {
+        if case .metered(let network) = prompt { return network.promptTitle }
+        return "删除「\(model.title)」？"
+    }
     private var selected: Bool { settings.settings.localModelID == model.id }
     /// 旧版还能用，正在换新版（或可以换）
     private var isUpdate: Bool { downloads.updatableIDs.contains(model.id) }
@@ -194,28 +202,35 @@ private struct ModelRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             header
-            Text("大小 \(ByteFormat.string(model.bytes)) · 键盘运行时约占 \(model.residentMiB) MB 内存")
+            // 还在用旧文件时，这些数说的是新文件
+            Text("\(isUpdate ? "新版" : "")大小 \(ByteFormat.string(model.bytes)) · 键盘运行时约占 \(model.residentMiB) MB 内存")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
             statusView
         }
         .padding(.vertical, 4)
         .confirmationDialog(
-            prompt == .delete ? "删除「\(model.title)」？" : "现在用的是蜂窝网络或个人热点",
+            promptTitle,
             isPresented: Binding(get: { prompt != nil }, set: { if !$0 { prompt = nil } }),
             titleVisibility: .visible
         ) {
-            if prompt == .delete {
+            switch prompt {
+            case .delete:
                 Button("删除", role: .destructive) { downloads.delete(model) }
-            } else {
-                Button("继续下载（\(ByteFormat.string(model.bytes))）") { downloads.start(model) }
+            case .metered(let network):
+                Button("继续下载（\(ByteFormat.string(remainingBytes))）") { downloads.start(model, allowing: network) }
+            case nil:
+                EmptyView()
             }
             Button("取消", role: .cancel) {}
         } message: {
-            if prompt == .delete {
+            switch prompt {
+            case .delete:
                 Text("文件会从这台设备上删除，以后想用要重新下载。")
-            } else {
-                Text("下载「\(model.title)」大约要用 \(ByteFormat.string(model.bytes)) 流量。建议连上 Wi-Fi 再下。")
+            case .metered(let network):
+                Text(network.promptMessage(name: model.title, bytes: remainingBytes))
+            case nil:
+                EmptyView()
             }
         }
         .alert("存储空间不够", isPresented: Binding(get: { spaceAlert != nil }, set: { if !$0 { spaceAlert = nil } })) {
@@ -230,6 +245,8 @@ private struct ModelRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(model.title).font(.headline)
                 Text(model.note).font(.footnote).foregroundStyle(.secondary)
+                    // 字号大时列表会把它截成一行
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Spacer()
             if downloads.isUsable(model) {
@@ -262,7 +279,13 @@ private struct ModelRow: View {
             button("下载", systemImage: "arrow.down.circle", id: "download") { begin() }
 
         case .downloading(let received, let total):
-            progress(received: received, total: total, caption: isUpdate ? "正在更新" : nil)
+            let blocked = downloads.blockedNetworks(of: model)
+            progress(received: received, total: total,
+                     caption: blocked.isEmpty ? (isUpdate ? "正在更新" : nil) : blocked.waitingCaption)
+            // 单独一行：三个按钮挤在一行，字号大时文字会被切掉
+            if !blocked.isEmpty {
+                button(blocked.proceedTitle, systemImage: "arrow.down.circle", id: "proceed") { prompt = .metered(blocked) }
+            }
             HStack(spacing: 16) {
                 button("暂停", systemImage: "pause.circle", id: "pause") { downloads.pause(model) }
                 button("取消", systemImage: "xmark.circle", role: .destructive, id: "cancel") { downloads.cancel(model) }
@@ -289,7 +312,7 @@ private struct ModelRow: View {
             }
 
         case .failed(let failure):
-            Label(failure.message, systemImage: "exclamationmark.triangle.fill")
+            Label(downloads.message(for: failure, of: model), systemImage: "exclamationmark.triangle.fill")
                 .font(.subheadline)
                 .foregroundStyle(.red)
                 .accessibilityIdentifier("failure-\(model.id)")
@@ -334,8 +357,8 @@ private struct ModelRow: View {
         switch downloads.preflight(model) {
         case .ok:
             downloads.start(model)
-        case .cellular:
-            prompt = .cellular
+        case .metered(let network):
+            prompt = .metered(network)
         case .insufficientSpace(let needed, let available):
             spaceAlert = "下载「\(model.title)」需要约 \(ByteFormat.string(needed))（含余量），这台设备上只剩 \(ByteFormat.string(available))。清理一些空间后再试。"
         }

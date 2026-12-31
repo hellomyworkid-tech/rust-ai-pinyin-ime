@@ -26,15 +26,23 @@ enum LexiconSource: Equatable {
 enum EngineFactory {
     private static let log = Logger(subsystem: "com.zengji.aipinyin.keyboard", category: "engine")
 
+    /// 下载的词库打不开（文件坏了，或格式和这一版的引擎对不上）：记下是哪个文件，换了新文件之前不再用它
+    private static var unreadableLexicon: (url: URL, modified: Date?)?
+
+    private static func isUnreadable(_ url: URL) -> Bool {
+        guard let unreadable = unreadableLexicon, unreadable.url == url else { return false }
+        return unreadable.modified == url.modificationDate
+    }
+
     /// 键盘用哪份词库，按顺序：
-    /// 1. App 下载、解压好的完整词库（见 LexiconCatalog）；
+    /// 1. App 下载、解压好的完整词库（见 LexiconCatalog），打不开的不算；
     /// 2. 调试构建打在键盘包里的完整词库 merged_lexicon.bin（scripts/build-rust.sh 生成）。
     ///    Release 构建不打它：词库来自雾凇拼音，GPL-3.0-only，不放进 App Store 的安装包；
     /// 3. 包里的基础词库 fallback_lexicon.bin（宽松协议的小词库）。
     /// 都没有时返回 nil，键盘只能打英文。键盘每次出现时都会再问一次：App 刚下完完整词库，就换新引擎
     static func lexiconSource(lexiconDirectory: URL? = AppGroup.lexiconDirectory,
                               bundle: Bundle = .main) -> LexiconSource? {
-        if let url = LexiconCatalog.installedLexiconURL(in: lexiconDirectory) { return .downloaded(url) }
+        if let url = LexiconCatalog.installedLexiconURL(in: lexiconDirectory), !isUnreadable(url) { return .downloaded(url) }
         if let url = bundle.url(forResource: "merged_lexicon", withExtension: "bin") { return .bundledFull(url) }
         if let url = bundle.url(forResource: "fallback_lexicon", withExtension: "bin") { return .fallback(url) }
         return nil
@@ -76,14 +84,15 @@ enum EngineFactory {
         }
     }
 
-    static func makeEngine(source: LexiconSource?) -> IMEEngine {
+    /// `next`：下载的词库打不开时换哪份
+    static func makeEngine(source: LexiconSource?, next: () -> LexiconSource? = { lexiconSource() }) -> IMEEngine {
         let start = KeyboardTrace.now
-        let engine = createEngine(source: source)
+        let engine = createEngine(source: source, next: next)
         KeyboardTrace.event("engine.created", "type=\(type(of: engine)) \(KeyboardTrace.ms(since: start))ms")
         return engine
     }
 
-    private static func createEngine(source: LexiconSource?) -> IMEEngine {
+    private static func createEngine(source: LexiconSource?, next: () -> LexiconSource?) -> IMEEngine {
         guard let source else {
             #if DEBUG
             // 调试构建里找不到词库（工程的构建检查本应拦住）：用假引擎，界面照样能调
@@ -98,7 +107,10 @@ enum EngineFactory {
             return try RustEngine(lexiconURL: source.url, userDictionaryURL: userDictionaryURL)
         } catch {
             log.fault("引擎创建失败：\(error.localizedDescription, privacy: .public)")
-            return PassthroughEngine()
+            KeyboardTrace.event("engine.failed", source.url.lastPathComponent)
+            guard case .downloaded(let url) = source else { return PassthroughEngine() }
+            unreadableLexicon = (url, url.modificationDate)
+            return createEngine(source: next(), next: { nil })
         }
     }
 }

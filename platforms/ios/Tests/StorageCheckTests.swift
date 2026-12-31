@@ -32,7 +32,7 @@ final class StorageCheckTests: XCTestCase {
 
     func testSizeMismatchMessageShowsExactBytes() {
         // 差一个字节时，换算成 MB 看不出区别，消息里必须是精确字节数
-        let message = DownloadFailure.sizeMismatch(expected: 396_705_472, actual: 396_705_471).message
+        let message = DownloadFailure.sizeMismatch(expected: 396_705_472, actual: 396_705_471).message(fromMirror: false, current: .original)
         XCTAssertTrue(message.contains("396,705,472"), message)
         XCTAssertTrue(message.contains("396,705,471"), message)
     }

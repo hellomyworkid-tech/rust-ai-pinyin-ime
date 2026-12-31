@@ -44,13 +44,8 @@ final class AppModel: ObservableObject {
         // 新版本装好之后，旧版本的词库文件就不要了
         lexicon.onCompleted = { release in LexiconCatalog.removeOtherVersions(keeping: release) }
 
-        // 从蜂窝网络、个人热点或无网络状态切回可用 Wi‑Fi 时自动开始/续传下载完整词库
-        networkCancellable = network.pathChanged
-            .sink { [weak self] status in
-                if !status.isExpensive && status.isConnected {
-                    self?.ensureLexicon()
-                }
-            }
+        // 从蜂窝网络、个人热点或无网络状态切回可用 Wi‑Fi 时自动开始/续传下载完整词库（能不能下在 startLexiconIfNeeded 里看）
+        networkCancellable = network.pathChanged.sink { [weak self] in self?.ensureLexicon() }
 
         downloads.onCompleted = { [weak self] model in
             guard let self else { return }
@@ -75,7 +70,7 @@ final class AppModel: ObservableObject {
     }
 
     /// 完整词库没装好、也没在下，就在非按流量计费网络（Wi‑Fi）下自动开始下载。
-    /// App 每次打开、回到前台以及切回 Wi‑Fi 时调用；蜂窝网络或个人热点下不自动下载，需由用户在首页手动确认。
+    /// App 每次打开、回到前台以及切回 Wi‑Fi 时调用；蜂窝网络、个人热点和低数据模式下不自动下载，需由用户在首页手动确认。
     /// 要等传输层查完上次留在后台的任务：还在下的这时才报出来，提前开始会重复下载
     func ensureLexicon() {
         guard !skipsLexiconAutoDownload else { return }
@@ -83,13 +78,13 @@ final class AppModel: ObservableObject {
     }
 
     private func startLexiconIfNeeded() {
-        guard network.isConnected, !network.isExpensive else { return }
-        for release in lexicon.catalog {
+        guard network.isConnected, network.metered.isEmpty else { return }
+        for release in lexicon.catalog where lexicon.canStartAutomatically(release) {
             switch lexicon.state(of: release) {
-            // .paused：词库与三元模型没有暂停按钮，这只会是上次下载失败（留下了续传数据）之后 App 被关掉，
-            // 重新打开时按续传数据读成了暂停。照样接着下
+            // .paused：词库与三元模型没有暂停按钮，这只会是上次下载失败或者划掉了 App，留下了续传数据，
+            // 重新打开时读成了暂停。照样接着下
             case .notDownloaded, .failed, .paused:
-                lexicon.start(release)
+                lexicon.start(release, automatically: true)
             default:
                 break
             }
@@ -108,7 +103,15 @@ final class AppModel: ObservableObject {
                 try? FileManager.default.removeItem(at: marker)
             }
         }
-        let network = NetworkMonitor(forceExpensive: env["SIM_EXPENSIVE"] == "1")
+        let network = NetworkMonitor(forceExpensive: env["SIM_EXPENSIVE"] == "1",
+                                     forceConstrained: env["SIM_CONSTRAINED"] == "1",
+                                     forceWiFi: env["SIM_EXPENSIVE_AFTER"] != nil)
+        if let seconds = Double(env["SIM_EXPENSIVE_AFTER"] ?? "") {
+            Task {
+                try? await Task.sleep(for: .seconds(seconds))
+                network.simulatePathChange(isExpensive: true, isConnected: true)
+            }
+        }
         let freeSpace: () -> Int64 = {
             Int64(env["SIM_FREE_BYTES"] ?? "") ?? StorageCheck.availableBytes()
         }
@@ -227,7 +230,7 @@ final class AppModel: ObservableObject {
             }
         }
         return ModelDownloadManager(catalog: ModelCatalog.all,
-                                    transport: SimulatedTransport(stagingDirectory: staging),
+                                    transport: SimulatedTransport(stagingDirectory: staging, network: network),
                                     directory: models,
                                     stagingDirectory: staging,
                                     network: network, freeSpace: freeSpace,
@@ -240,7 +243,7 @@ final class AppModel: ObservableObject {
             .appendingPathComponent("SimulatedVoiceASRDownloads", isDirectory: true)
         let staging = root.appendingPathComponent("Staging", isDirectory: true)
         return VoiceASRDownloadManager(catalog: VoiceASRModelCatalog.all,
-                                       transport: SimulatedTransport(stagingDirectory: staging),
+                                       transport: SimulatedTransport(stagingDirectory: staging, network: network),
                                        directory: root.appendingPathComponent("Models", isDirectory: true),
                                        stagingDirectory: staging,
                                        network: network, freeSpace: freeSpace,
@@ -253,7 +256,7 @@ final class AppModel: ObservableObject {
 private final class NoopDownloadTransport: DownloadTransport {
     var onEvent: ((DownloadEvent) -> Void)?
     func reconnect() { onEvent?(.reconnected) }
-    func start(id: String, url: URL, resumeData: Data?) {}
+    func start(id: String, url: URL, resumeData: Data?, allowing: MeteredNetwork) {}
     func pause(id: String) {}
     func cancel(id: String) {}
 }

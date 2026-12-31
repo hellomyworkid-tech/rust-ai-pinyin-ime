@@ -57,7 +57,7 @@ final class BackgroundDownloadTransportTests: XCTestCase {
         transport.start(id: "m1", url: URL(string: "https://example.com/m.gguf")!, resumeData: nil)
         waitForTerminalEvent()
 
-        guard case .finished(let id, let file)? = events.last else { return XCTFail("没有收到完成事件：\(events)") }
+        guard case .finished(let id, let file, _)? = events.last else { return XCTFail("没有收到完成事件：\(events)") }
         XCTAssertEqual(id, "m1")
         XCTAssertEqual(file.deletingLastPathComponent().standardizedFileURL, staging.standardizedFileURL)
         XCTAssertEqual(try Data(contentsOf: file), body)

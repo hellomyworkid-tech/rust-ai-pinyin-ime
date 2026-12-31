@@ -2,7 +2,7 @@ import Foundation
 import Network
 
 /// 本机上的小服务器，模拟 GitHub Release 和 Hugging Face 的下载：固定地址 /asset 跳转到临时链接 /signed，
-/// 临时链接过期后返回 618；支持 Range / If-Range；分块慢慢发，好在半路暂停
+/// 临时链接过期后返回 618 和一小段说明；支持 Range / If-Range，也可以装作不认；分块慢慢发，好在半路暂停
 final class ExpiringLinkServer: @unchecked Sendable {
     struct Request: Equatable {
         let path: String
@@ -17,6 +17,7 @@ final class ExpiringLinkServer: @unchecked Sendable {
     private var validLinks: Set<Int> = []
     private var issuedLinks = 0
     private var linksToReject = 0
+    private var ignoresRange = false
     private var log: [Request] = []
 
     var assetURL: URL { url("/asset") }
@@ -43,6 +44,9 @@ final class ExpiringLinkServer: @unchecked Sendable {
 
     /// 已经发出去的临时链接全部过期
     func expireLinks() { queue.sync { validLinks = [] } }
+
+    /// 不认续传，每次都从头给整个文件
+    func stopSupportingRange() { queue.sync { ignoresRange = true } }
 
     /// 接下来的几个临时链接一发出去就是过期的
     func rejectNextLinks(_ count: Int) { queue.sync { linksToReject = count } }
@@ -73,11 +77,11 @@ final class ExpiringLinkServer: @unchecked Sendable {
         }
         let path = String(target.split(separator: "?")[0])
         let range = header("Range")
-        func reply(_ status: Int, _ headers: [String], from offset: Int? = nil) {
+        func reply(_ status: Int, _ headers: [String], from offset: Int? = nil, note: String = "") {
             log.append(Request(path: path, range: range, status: status))
-            let length = offset.map { body.count - $0 } ?? 0
+            let length = offset.map { body.count - $0 } ?? note.utf8.count
             let text = (["HTTP/1.1 \(status) Test", "Content-Length: \(length)", "Connection: close"] + headers)
-                .joined(separator: "\r\n") + "\r\n\r\n"
+                .joined(separator: "\r\n") + "\r\n\r\n" + note
             connection.send(content: Data(text.utf8), completion: .contentProcessed { [weak self] _ in
                 if let offset { self?.send(from: offset, on: connection) } else { connection.cancel() }
             })
@@ -89,10 +93,10 @@ final class ExpiringLinkServer: @unchecked Sendable {
             reply(302, ["Location: /signed?link=\(issuedLinks)"])
         case "/signed":
             guard let link = Int(target.components(separatedBy: "link=").last ?? ""), validLinks.contains(link) else {
-                return reply(618, [])
+                return reply(618, [], note: "jwt:expired")
             }
             let shared = ["ETag: \(Self.etag)", "Accept-Ranges: bytes"]
-            if let range, let start = Int(range.dropFirst("bytes=".count).prefix(while: \.isNumber)),
+            if !ignoresRange, let range, let start = Int(range.dropFirst("bytes=".count).prefix(while: \.isNumber)),
                header("If-Range").map({ $0 == Self.etag }) ?? true {
                 reply(206, shared + ["Content-Range: bytes \(start)-\(body.count - 1)/\(body.count)"], from: start)
             } else {
