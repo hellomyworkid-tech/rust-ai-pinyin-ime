@@ -32,10 +32,10 @@
 
     <article class="doc-card" id="zh">
       <h1>AI 拼音（AI Pinyin）隐私政策</h1>
-      <div class="doc-meta">最后更新日期：2026 年 12 月 25 日 · 适用应用：AI 拼音（Bundle ID: <code>com.zengji.aipinyin</code>）</div>
+      <div class="doc-meta">最后更新日期：2026 年 12 月 31 日 · 适用应用：AI 拼音（Bundle ID: <code>com.zengji.aipinyin</code>）</div>
 
       <div class="callout">
-        <strong>一句话总结：</strong>您输入的每一个字、说出的每一句话都只在您的 iPhone 本地处理。本应用<strong>不收集、不存储、不上传、不共享</strong>任何用户输入、语音录音或个人数据；键盘扩展本身<strong>完全不联网</strong>。
+        <strong>一句话总结：</strong>您输入的每一个字、说出的每一句话都只在您的 iPhone 本地处理。开发者<strong>不收集、不上传、不共享</strong>任何用户输入、语音录音或个人数据；个人词库等数据保存在您的 iPhone 上，开发者无法读取（见第 5 节）；键盘扩展本身<strong>完全不联网</strong>。
       </div>
 
       <h2>1. 零数据收集承诺</h2>
@@ -43,7 +43,7 @@
       <ul>
         <li>键盘击键记录、输入文本内容、上下文内容或剪贴板数据；</li>
         <li>语音输入时的麦克风音频与识别文本（音频仅在设备内存中进行实时本地转写，不落盘、不上传）；</li>
-        <li>您的个人词频与自造词记忆（仅保存在您设备本地的沙盒容器内）；</li>
+        <li>您的个人词频与自造词记忆（保存在您设备本地的沙盒容器内）；</li>
         <li>设备标识符、广告标识符（IDFA）、位置信息、通讯录或使用行为日志。</li>
       </ul>
       <p>本应用未集成任何第三方统计、广告、崩溃上报或追踪 SDK。</p>
@@ -56,7 +56,8 @@
           <ol>
             <li>在键盘内直接使用本地离线语音输入（调用麦克风并在本机通过 Apple 离线语音或本地 SenseVoice 模型转写，录音绝不上传）；</li>
             <li>启用系统键盘按键音与触觉震动反馈（iOS 在关闭完全访问时会限制相关系统接口）；</li>
-            <li>支持在键盘快捷设置面板或语音提示中点击按钮跳转回主应用（<code>aipinyin://</code>），并将快捷面板中修改的开关实时写回共享容器（<code>group.com.zengji.aipinyin</code>）与主应用同步。</li>
+            <li>支持在键盘快捷设置面板、词库与模型提示或语音提示中点击按钮跳转回主应用（<code>aipinyin://</code>），并将快捷面板中修改的开关实时写回共享容器（<code>group.com.zengji.aipinyin</code>）与主应用同步；</li>
+            <li>把键盘的耗时、内存和状态统计写入同一共享容器，供主应用「关于 › 本地性能诊断」显示（不含任何输入内容，不上传，可随时清除）。</li>
           </ol>
         </li>
       </ul>
@@ -71,13 +72,22 @@
       <h2>4. 主应用的有限网络下载用途</h2>
       <p>只有「AI 拼音」主应用会在以下明确情形下发起只读 HTTPS 下载请求，且请求中<strong>绝不包含</strong>任何用户输入数据、音频或用户身份信息：</p>
       <ol>
-        <li>首次打开主应用，或词库、语言模型有更新时，从 GitHub Release 自动下载离线完整词库和用于整句选词的统计语言模型，并在本地校验 SHA-256；</li>
-        <li>您在主应用「AI 选词」或「输入设置 › 语音识别方式」页面主动点击「下载」或「更新」时，从 GitHub Release 或 Hugging Face 下载开源 GGUF 选词模型或本地语音模型文件，并在本地校验 SHA-256；</li>
+        <li>您打开主应用且设备连接 Wi‑Fi 时，从 GitHub Release 自动下载和更新离线完整词库与用于整句选词的统计语言模型，并在本地校验 SHA-256；自 1.6.1 版起，使用蜂窝网络、个人热点或低数据模式时不会自动下载，只在您点击并确认后下载；</li>
+        <li>您在主应用「AI 选词」或「语音输入」页面主动点击「下载」或「更新」时，从 GitHub Release 或 Hugging Face 下载开源 GGUF 选词模型或本地语音模型文件，并在本地校验 SHA-256；</li>
         <li>您把主应用里的「下载源」设为镜像站时，上述文件改从魔搭社区（modelscope.cn）和 GitHub 加速站（gh-proxy.org、ghproxy.net）下载，内容相同，同样在本地校验 SHA-256。与访问任何网站一样，下载站点能看到您的 IP 地址。</li>
       </ol>
+      <p>在「语音输入」页面为 Apple 系统语音识别点击「下载」时，语音模型由 iOS 系统从 Apple 下载，不经过本应用。</p>
 
-      <h2>5. 数据删除与控制权</h2>
-      <p>您的所有设置、已下载词库、本地模型与个人词库均完全存储在您的 iPhone 本地。您可以随时在主应用内删除已下载的本地模型，或通过卸载「AI 拼音」彻底清除全部本地数据。</p>
+      <h2>5. 保存在您 iPhone 上的数据与删除方法</h2>
+      <p>以下内容保存在您的 iPhone 上，开发者无法读取：</p>
+      <ul>
+        <li>设置、已下载的词库和模型；</li>
+        <li>个人词库及其备份：您输入过的词、词语搭配和改正过的句子，部分带有光标前最多 3 个字；</li>
+        <li>离开输入框、切换应用或收起键盘时没打完的内容（拼音和已选好的字），以及光标前最多 16 个字：15 分钟内可以接着打，过期后在下次使用键盘时删除；</li>
+        <li>键盘的性能记录，不含任何输入内容。</li>
+      </ul>
+      <p>如果您开启了 iCloud 云备份或电脑备份，个人词库和设置可能由 iOS 一并备份。</p>
+      <p>您可以随时在主应用内删除已下载的本地模型；卸载「AI 拼音」会清除 iPhone 上的全部本地数据，包括个人词库。</p>
 
       <h2>6. 联系我们</h2>
       <p>如果您对本隐私政策有任何疑问或建议，请通过 <a href="support.html">技术支持页面</a> 或 <a href="https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/issues" target="_blank" rel="noopener">GitHub Issues</a> 联系开发者。</p>
@@ -85,14 +95,14 @@
 
     <article class="doc-card" id="en">
       <h1>Privacy Policy — AI Pinyin</h1>
-      <div class="doc-meta">Last Updated: December 25, 2026 · App: AI Pinyin (<code>com.zengji.aipinyin</code>)</div>
+      <div class="doc-meta">Last Updated: December 31, 2026 · App: AI Pinyin (<code>com.zengji.aipinyin</code>)</div>
 
       <div class="callout">
-        <strong>Summary:</strong> Everything you type and dictate stays strictly on your iPhone. AI Pinyin collects, stores, transmits, and shares <strong>zero</strong> user data or audio. The keyboard extension makes <strong>zero</strong> network connections.
+        <strong>Summary:</strong> Everything you type and dictate is processed only on your iPhone. The developer does <strong>not collect, upload, or share</strong> any typed text, audio, or personal data. Data such as your personal dictionary is stored on your iPhone, where the developer cannot read it (see section 5). The keyboard extension makes <strong>zero</strong> network connections.
       </div>
 
       <h2>1. Data Not Collected</h2>
-      <p>AI Pinyin is an offline, on-device Chinese Pinyin keyboard for iOS. We do not collect, log, upload, sell, or share keystrokes, typed text, voice audio, transcripts, surrounding text context, clipboard contents, personal vocabulary, contacts, location, or device identifiers. No analytics, advertising, or third-party tracking SDKs are included in the app.</p>
+      <p>AI Pinyin is an offline, on-device Chinese Pinyin keyboard for iOS. Neither we nor any third party collects, uploads, analyzes, sells, or shares keystrokes, typed text, voice audio, transcripts, surrounding text context, clipboard contents, personal vocabulary, contacts, location, device or advertising identifiers, or usage logs through this app. No analytics, advertising, or third-party tracking SDKs are included in the app.</p>
 
       <h2>2. Keyboard Extension &amp; "Allow Full Access"</h2>
       <ul>
@@ -102,7 +112,8 @@
           <ol>
             <li>In-keyboard offline voice input (microphone capture transcribed strictly on-device via Apple's offline Speech engine or optional local SenseVoice model, with audio never saved or uploaded);</li>
             <li>Playing system keyboard click sounds and haptic feedback;</li>
-            <li>Opening the host app from the keyboard's quick settings panel or voice prompts via <code>aipinyin://</code> and syncing panel toggle changes back to the shared App Group container (<code>group.com.zengji.aipinyin</code>).</li>
+            <li>Opening the main app from the keyboard's quick settings panel, lexicon and model notices, or voice prompts via <code>aipinyin://</code> and syncing panel toggle changes back to the shared App Group container (<code>group.com.zengji.aipinyin</code>);</li>
+            <li>Writing the keyboard's timing, memory, and status statistics to the same container, so that the app can show them under “关于 › 本地性能诊断” (About › Local performance diagnostics). They contain nothing you typed, are never uploaded, and can be cleared at any time.</li>
           </ol>
         </li>
       </ul>
@@ -110,10 +121,21 @@
       <h2>3. 100% On-Device AI &amp; Offline Voice Processing</h2>
       <p>All AI context-aware disambiguation, voice recognition, and optional voice transcript polishing run strictly on your device using either Apple's on-device <code>FoundationModels</code> / offline <code>Speech</code> frameworks or user-downloaded open-source local GGUF models (Qwen2.5 / Qwen3 via <code>llama.cpp</code>, and optional SenseVoice-Small via <code>SenseVoice.cpp</code>).</p>
 
-      <h2>4. Host App Read-Only Asset Downloads</h2>
-      <p>Only the host app makes read-only HTTPS requests, exclusively to download static open-source files verified by SHA-256 on device: (1) the full offline lexicon and a statistical language model used for sentence-level candidate ranking, downloaded automatically from GitHub Releases on initial setup and when updated, and (2) optional local GGUF language or voice recognition models from GitHub Releases or Hugging Face only when initiated by the user. If the user sets the download source to “镜像站” (mirror), the same files come from ModelScope (modelscope.cn) and GitHub accelerators (gh-proxy.org, ghproxy.net) instead and are verified the same way. As with any website, the download site can see the device's IP address. No typed text, audio, or personal information is ever sent.</p>
+      <h2>4. Read-Only Asset Downloads by the Main App</h2>
+      <p>Only the main AI Pinyin app makes read-only HTTPS requests, exclusively to download static open-source files verified by SHA-256 on device: (1) the full offline lexicon and a statistical language model used for sentence-level candidate ranking, downloaded and updated automatically from GitHub Releases when the app is opened on Wi‑Fi (from version 1.6.1, on cellular data, a personal hotspot, or in Low Data Mode only after the user taps and confirms), and (2) optional local GGUF language or voice recognition models from GitHub Releases or Hugging Face only when initiated by the user. If the user sets the download source to “镜像站” (mirror), the same files come from ModelScope (modelscope.cn) and GitHub accelerators (gh-proxy.org, ghproxy.net) instead and are verified the same way. As with any website, the download site can see the device's IP address. No typed text, audio, or personal information is ever sent. When the user taps “下载” (download) for Apple's own speech recognition on the “语音输入” (voice input) page, iOS itself downloads that speech model from Apple.</p>
 
-      <h2>5. Contact</h2>
+      <h2>5. Data Stored on Your iPhone and How to Delete It</h2>
+      <p>The following is stored on your iPhone and cannot be read by the developer:</p>
+      <ul>
+        <li>Settings and the downloaded lexicon and models;</li>
+        <li>Your personal dictionary and its backup copy: words you typed, word pairs, and sentences you corrected, some with up to 3 characters before the cursor;</li>
+        <li>Typing left unfinished when you leave a text field, switch apps, or close the keyboard (pinyin and characters already picked), with up to 16 characters before the cursor: usable for 15 minutes, then deleted the next time the keyboard is used;</li>
+        <li>Performance records of the keyboard, which contain nothing you typed.</li>
+      </ul>
+      <p>If you use iCloud Backup or back up to a computer, iOS may include your personal dictionary and settings.</p>
+      <p>You can delete downloaded local models in the app at any time. Uninstalling AI Pinyin removes all of its data from your iPhone, including your personal dictionary.</p>
+
+      <h2>6. Contact</h2>
       <p>If you have any questions about this Privacy Policy, please visit our <a href="support.html">Support Page</a> or open an issue on <a href="https://github.com/hellomyworkid-tech/rust-ai-pinyin-ime/issues" target="_blank" rel="noopener">GitHub</a>.</p>
     </article>
 
