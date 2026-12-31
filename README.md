@@ -114,7 +114,7 @@ Windows 常用快捷键：`Shift`（单击）/`Ctrl+Space` 切中英，`空格`/
 
 ## 📄 许可证
 
-本项目以 [GNU General Public License v3.0 or later](LICENSE) 发布。各随包第三方词库、模型与推理引擎的独立许可证均保留在对应平台的 `Licenses` 目录及应用「关于」页面中。
+本项目以 [GNU General Public License v3.0 or later](LICENSE) 发布。iOS 版随包第三方词库、模型与推理引擎的独立许可证见应用「关于 › 协议全文」及 `platforms/ios/App/Licenses`。
 
 ---
 

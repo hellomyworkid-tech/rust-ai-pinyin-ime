@@ -1,4 +1,4 @@
-基于 Qwen2.5-0.5B-Instruct（Apache-2.0）：本地选词模型由官方权重转换格式、重新量化，语音整理适配器由它微调
+基于 Qwen2.5-0.5B-Instruct（Apache-2.0）：本地选词模型由官方权重转换格式、重新量化，并裁小了词表（词号与官方文件不同），语音整理适配器由它微调
 
 Apache License
                            Version 2.0, January 2004

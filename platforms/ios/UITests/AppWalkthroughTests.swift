@@ -145,6 +145,15 @@ final class AppWalkthroughTests: XCTestCase {
         shot("07-about")
         app.swipeUp()
         shot("07-about-bottom")
+        // 协议文本跟着安装包走，新加的两份打得开
+        for (title, line) in [("Rust 标准库与依赖库（MIT）", "serde_json"), ("SenseVoice 离线语音与 Ooura FFT（MIT / FunASR v1.1）", "Takuya OOURA")] {
+            let row = app.buttons[title].firstMatch
+            scrollTo(row)
+            row.tap()
+            XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", line)).firstMatch.waitForExistence(timeout: 5), title)
+            shot("07-license-\(line)")
+            app.navigationBars.buttons.element(boundBy: 0).tap()
+        }
     }
 
     /// 选了 Apple 端侧模型、它却用不上：首页要写明，不能只有一行不起眼的字
@@ -380,6 +389,23 @@ final class AppWalkthroughTests: XCTestCase {
         confirm.tap()
         XCTAssertTrue(button("delete-\(id)").waitForExistence(timeout: 20))
         cleanModels()
+    }
+
+    /// 系统给的文字跟着 App 的语言走：输入框里长按弹出的菜单是中文的
+    func testSystemEditMenuIsChinese() {
+        app = XCUIApplication()
+        app.launchArguments = ["-simulateDownloads", "-AppleLanguages", "(zh-Hans)"]
+        app.launch()
+        let field = app.textViews["tryTextField"]
+        scrollTo(field)
+        app.swipeUp() // 到页面底部，输入框在上半屏，不会被键盘盖住
+        field.tap()
+        Thread.sleep(forTimeInterval: 1.5) // 等键盘升起来、页面停住
+        field.coordinate(withNormalizedOffset: CGVector(dx: 0.3, dy: 0.2)).press(forDuration: 1.2)
+        XCTAssertTrue(app.menuItems.firstMatch.waitForExistence(timeout: 5))
+        shot("31-edit-menu")
+        let labels = app.menuItems.allElementsBoundByIndex.map(\.label)
+        XCTAssertFalse(labels.contains { $0.range(of: "^[A-Za-z ]+$", options: .regularExpression) != nil }, "\(labels)")
     }
 
     func testNotEnoughSpace() {

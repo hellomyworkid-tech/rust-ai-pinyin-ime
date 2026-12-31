@@ -5,8 +5,9 @@
   - UserDefaults：读系统的 AppleKeyboards 列表，看键盘是否已添加（App/Core/KeyboardInstallMonitor.swift）。CA92.1
   - 磁盘空间：下载模型前检查剩余空间（E174.1），空间不够时把需要多少、还剩多少告诉用户（85F4.1）
     （App/Core/DownloadTypes.swift 的 StorageCheck）
-  - 文件时间戳：Shared/IMESettings.swift 与 Shared/LexiconCatalog.swift 用 FileManager.attributesOfItem
-    读取 App Group 内设置文件的修改时间与词库文件大小（C617.1）
+  - 文件时间戳：用 FileManager.attributesOfItem 读 App Group 里文件的元数据（C617.1）。修改时间：
+    Shared/KeyboardSettingsOverride.swift（设置文件）、Shared/DownloadMarker.swift（「正在下载」标记）；
+    大小：Shared/LexiconCatalog.swift、ModelCatalog.swift、VoiceASRModelCatalog.swift
   改了这些用法要同步改这里。
 -->
 <plist version="1.0">

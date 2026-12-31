@@ -5,9 +5,9 @@
   - 文件时间戳：链接进来的 Rust 引擎（ImeFFI.xcframework）用 stat / fstat / fstatat / lstat
     读词库、个人词库（键盘自己的容器）和本地模型（App Group 容器）的元数据，
     并按个人词库文件的修改时间判断它是否被别的键盘进程改过（ime_engine_reload_user_dict）；
-    Swift 侧用 FileManager.attributesOfItem 读共享词库大小与设置修改时间。C617.1
-  - 系统启动时间：KeyboardViewController 用 CACurrentMediaTime() 测量应用内两次按键的时间间隔
-    （双击上档键锁定大写、展开快捷设置面板后的防误触保护）。35F9.1
+    Swift 侧用 FileManager.attributesOfItem 读共享词库、模型的大小，以及设置文件和「正在下载」标记的修改时间。C617.1
+  - 系统启动时间：用 CACurrentMediaTime() 和 ProcessInfo.systemUptime 量应用内的时间间隔
+    （双击上档键，面板、候选和通知条的防误触，删除键，语音原文回显，本地模型加载的重试，按键耗时统计）。35F9.1
   Swift 代码不用 UserDefaults（设置是 App Group 里的 settings.json）。
   链接的库换了版本要重新检查（nm -u 键盘的可执行文件）。
 -->

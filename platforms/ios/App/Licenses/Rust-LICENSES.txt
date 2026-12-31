@@ -1,0 +1,61 @@
+键盘引擎用 Rust 编写。编译进键盘的开源库和 Rust 标准库如下，除另外注明的以外都按 MIT 许可使用。
+
+libc 0.2.190
+  Copyright (c) The Rust Project Developers
+memchr 2.8.3
+  Copyright (c) 2015 Andrew Gallant
+memmap2 0.9.11
+  Copyright (c) 2020 Yevhenii Reizner
+  Copyright (c) 2015 Dan Burkert
+itoa 1.0.18, serde / serde_core 1.0.229, serde_json 1.0.154, thiserror 1.0.69, zmij 1.0.23
+  （许可文件中没有版权行）
+
+Rust 标准库 1.99.1
+  Copyright (c) The Rust Project Developers (see https://thanks.rust-lang.org)
+  library/backtrace: Copyright (c) 2014 Alex Crichton
+  library/std/src/sync/mpmc: Copyright (c) 2019 The Crossbeam Project Developers
+标准库带的库：
+  cfg-if, rustc-demangle: Copyright (c) 2014 Alex Crichton
+  hashbrown: Copyright (c) 2016 Amanieu d'Antras
+  gimli: Copyright (c) 2015 The Rust Project Developers
+  addr2line: Copyright (c) 2016-2018 The gimli Developers
+  object: Copyright (c) 2015 The Gimli Developers
+  miniz_oxide: Copyright (c) 2017 Frommi, Copyright (c) 2017-2024 oyvindln
+  adler2（许可文件中没有版权行）
+  compiler_builtins：源自 LLVM compiler-rt 的部分按 Apache-2.0 WITH LLVM-exception 使用
+  libm: Copyright (c) 2018 Jorge Aparicio
+        Copyright © 2005-2020 Rich Felker, et al.
+        Copyright © 1993,2004 Sun Microsystems
+        Copyright © 2003-2009 Bruce D. Evans, Steven G. Kargl
+        Copyright © 2003-2011 David Schultz
+        Copyright © 2008 Stephen L. Moshier
+        Copyright © 2017-2018 Arm Limited
+标准库中的 Unicode 数据表（library/core/src/unicode）：Copyright © 1991-2024 Unicode, Inc.，按 Unicode License v3 使用，全文见「Unicode CLDR」。
+
+====================================================================
+MIT License
+====================================================================
+
+Permission is hereby granted, free of charge, to any
+person obtaining a copy of this software and associated
+documentation files (the "Software"), to deal in the
+Software without restriction, including without
+limitation the rights to use, copy, modify, merge,
+publish, distribute, sublicense, and/or sell copies of
+the Software, and to permit persons to whom the Software
+is furnished to do so, subject to the following
+conditions:
+
+The above copyright notice and this permission notice
+shall be included in all copies or substantial portions
+of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
+ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
+TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
+PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
+SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
+CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
+IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
+DEALINGS IN THE SOFTWARE.

@@ -6,6 +6,8 @@ options:
   deploymentTarget:
     iOS: "26.0"
   createIntermediateGroups: true
+  # 界面文字都是写死的中文；不写的话是 en，系统给的文字（粘贴菜单、权限弹窗的按钮、系统报错）就会是英文
+  developmentLanguage: zh-Hans
 settings:
   base:
     DEVELOPMENT_TEAM: 83KV7ZY77L

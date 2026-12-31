@@ -1,13 +1,15 @@
 # AI 拼音 · iOS
 
-iOS 版由四个 target 组成（`project.yml`，XcodeGen 生成工程）：
+iOS 版由六个 target 组成（`project.yml`，XcodeGen 生成工程）：
 
 | target | 内容 |
 | --- | --- |
-| `AIPinyin` | 宿主 App（SwiftUI，`App/`）：首页、AI 选词（下载本地模型）、输入设置、关于 |
+| `AIPinyin` | 宿主 App（SwiftUI，`App/`）：首页、AI 选词（下载本地模型）、语音输入、输入设置、关于 |
 | `AIPinyinKeyboard` | 键盘扩展（`Keyboard/` + `Shared/`），链接 Rust 引擎 `Frameworks/ImeFFI.xcframework`；完整词库只打进调试构建（见下文「词库」） |
+| `AIPinyinAux` | 按需加载的动态库（`Aux/`）：llama.cpp、SenseVoice、FoundationModels 等，键盘用到时才加载 |
 | `AIPinyinTests` | 单元测试，不挂宿主；键盘的纯逻辑和真引擎（Rust）直接编进测试包 |
 | `AIPinyinUITests` | 冒烟测试：在宿主 App 里用 AI 拼音键盘打字并截图，逐屏走一遍宿主 App |
+| `AIPinyinDeviceEval` | 真机评测，单独的 scheme（见「真机评测」） |
 
 键盘里跑的是真正的输入法引擎：仓库里的 Rust 状态机（`crates/ime-session`），经 C 接口
 `crates/ime-ffi`（头文件 `crates/ime-ffi/include/ime_ffi.h` 就是接口约定）编成静态库，由
@@ -36,10 +38,13 @@ Keyboard/
     CandidatePager.swift         候选栏和候选网格共用的连续候选列表
     PunctuationMap.swift         中文标点映射与引号配对
     ContextTracker.swift         本地维护的光标前上文（最多 64 字）
+    HostEraser.swift             删输入框里的文字并记下删了什么，看不见的部分左移一格再看（见下文「删除键」）
+    DeletionHistory.swift        删掉的拼音和文字，撤销时按原样放回
     KeyboardLayout.swift / KeyboardGeometry.swift / GridPacking.swift   键位、排布、候选网格排法
     ShiftState.swift / FieldTraits.swift / CompositionModel.swift
     PendingCompositionStore.swift 按 documentIdentifier 暂存未完成组合快照（切应用、截图、收起键盘后回到同一输入框继续选字）
-    HeldDictations.swift         被打断、还没上屏的语音文字：只在内存里，按输入框类型和光标前的文字认回，给「恢复语音」按钮用
+    HeldDictations.swift         被打断或收起键盘时还没上屏的语音文字，剩下的录音先识别完：只在内存里，按输入框类型和光标前的文字认回，
+                                 给「恢复语音」按钮用
     KeyboardNotice.swift         空闲时该不该提示：没有完整词库、词库或本地模型有新版；点 × 忽略的版本
   AI/
     ChoiceModel.swift            选词模型协议（测试里换假模型）
@@ -63,11 +68,13 @@ Keyboard/
   （空输入框）就传 `""`；传 nil 的意思是「沿用引擎记下的、之前输入框里的上屏历史」。
 - **个人词库**：在键盘自己的容器里（`Application Support/AIPinyin/user_dict.json`），每段输入结束后
   后台写回。键盘每次出现时调用 `reloadUserDictionaryIfChanged()`：别的宿主里的键盘进程写过就重新读入，
-  免得这里下次写盘把那边学到的词盖掉。
+  免得这里下次写盘把那边学到的词盖掉。旁边的 `user_dict.json.bak` 是备份，至多旧一天；文件坏了时另存成
+  `user_dict.json.damaged-<毫秒>`（至多 3 份）再从备份恢复，暂时读不了时不写它。要清空只能调用
+  `ime_engine_clear_user_dict`，它连同这些一起删。
 - **双拼**：只管 26 键，九宫格和英文不受影响。设置（`shuangpin`、`shuangpinScheme`）作为 `pinyin_scheme` 交给引擎，
   引擎（`crates/ime-session/src/shuangpin.rs`）把每两个按键换成一个全拼音节再解码。返回的视图和全拼一样：音节条显示全拼，
   音节的 `start` / `end` 和 `cursorBytePos` 是全拼里的位置；退格删一个按键。个人词库按全拼记，换了方案仍然认得。
-  模糊音照常；拼写纠错认的是全拼字母，用双拼时不起作用。
+  模糊音照常；拼写纠错认的是全拼字母，用双拼时不起作用。键帽上的声母、韵母标注可以在「输入设置」里关掉（`shuangpinHints`，默认打开）。
   - 按键正好也是英文词时，读得成通顺中文的中文在前、英文第二，读不成的英文在前（`home`、`the`）；
     只有一个音节时总是中文在前（`ai` → 爱、AI）。整串都能按双拼读通时，不再猜开头是不是小写的英文：
     「Mac 电脑」先打 `mac` 选词，再打 `dmnc`。
@@ -77,6 +84,14 @@ Keyboard/
 - **上划输入数字和符号**：字母键和九宫格键上划，打出键帽上方的小字。「输入设置」里可以关掉（`swipeUpSymbols`，默认打开）：
   `KeyboardView` 换键位时去掉这些键的 `swipeUpAction`，小字、气泡、触摸和旁白都跟着它变；全拼和英文的字母放大到和系统键盘一样，双拼的字母也放大一些。
   逗号键上划的句号和双拼的韵母标注保留。
+- **删除键**：按下删一个字；按住连删，越按越快；按着左滑逐字删，滑回来逐字放回；上滑松开清空，下滑松开撤销最近一次删除
+  （旁白里是两个自定操作）。按下时在打拼音的，滑动和清空只动拼音；按住的把拼音删完要停一下，才接着删前面的文字；
+  按住时另一根手指按了别的键，连删就停。
+  清空，或者一次删掉 10 个字以上，工具栏给「撤销删除」。手势可以在「输入设置」里关掉（`deleteKeyGestures`，默认打开）。
+  - 清空只动光标前的文字，一次最多 1000 字。系统只把光标前的一两句给键盘，删完这一段它也不会自己更新，要动一下光标才给前面的：
+    `HostEraser` 左移一格，等宿主报告，再移回来，看清了接着删。各种输入框实测的行为写在 `HostEraser` 开头，
+    `Tests/Support/PredictingTextHost.swift` 照着模拟，改这里要两边一起看。
+  - 原则是不损坏文字：光标一定移回原处，对不上的不猜，宁可不能撤销。撤销只在没有打过别的字、没有移过光标时有效。
 - **设置与快捷面板**：App 写 App Group 里的 `settings.json`；键盘空闲工具栏左上角提供两级防误触快捷设置入口（展开键盘内
   `QuickSettingsPanelView`，可直接切换 AI 选词模式、全拼 / 双拼 / 九宫格、候选表情、拼写纠错、按键音与触感反馈，也可点击「打开 AI 拼音」经
   `aipinyin://` URL scheme 跳转到主应用对应页面）。开启「允许完全访问」时键盘直接写回 `settings.json`；App 每次都先重读这个文件再改，
@@ -97,7 +112,7 @@ Keyboard/
 ```
 App/
   AIPinyinApp.swift / AppDelegate.swift / AppModel.swift   入口、后台下载唤起、组件接线
-  Assets.xcassets                AppIcon（目前是生成的占位图，见「已知情况」）
+  Assets.xcassets                AppIcon（浅色、深色、着色三套）
   PrivacyInfo.xcprivacy          App 的隐私清单
   Core/                          不依赖界面的逻辑，编进单元测试
     SettingsStore.swift          App 里改设置的唯一入口：先重读 App Group 里的设置，改完立刻写回
@@ -106,8 +121,9 @@ App/
     DownloadTypes.swift          状态、事件、传输层协议、空间检查、选中模型的规则
     DownloadMirror.swift         镜像站的地址，下载前挑一个能用的（Mac 版也编译这个文件）
     SimulatedTransport.swift     调试用假通道（仅 DEBUG）
-    AppleModelStatus.swift / KeyboardInstallMonitor.swift / NetworkMonitor.swift
-  Views/                         四个页面，加上 UI 测试用的宿主 HostTestView（仅 DEBUG）
+    AppleModelStatus.swift / KeyboardInstallMonitor.swift / NetworkMonitor.swift / VoiceInputStatus.swift
+  Licenses/                      「关于 › 协议全文」里的协议文本
+  Views/                         五个页面（首页、AI 选词、语音输入、输入设置、关于），加上 UI 测试用的宿主 HostTestView（仅 DEBUG）
 ```
 
 - **模型文件落地**：后台会话下完先放进 App 自己的暂存目录（`<id>.download`）→ 校验字节数与 `ModelCatalog` 一致 →
@@ -121,6 +137,20 @@ App/
   `<id>.verify`（核对到一半进程被杀，或者完成事件还没交到管理器手里 App 就退出了）：模型已经装好的直接删掉，
   否则重新核对大小和 SHA-256，通过就装上，不通过就删掉。已经在 `Models` 里的文件启动时只看大小，不再算哈希。
   调试用的假下载通道写的是空数据，用它时只核对大小。
+- **用什么网络下载**：只用 Wi‑Fi，除非用户答应用别的。蜂窝网络、个人热点（系统的 expensive）和低数据模式（constrained）都要先问，
+  三处下载（词库、选词模型、语音模型）一样；词库只在 Wi‑Fi 上自动下载。
+  - 答应过哪几种（`MeteredNetwork`）写在每个请求上，不写在会话配置里：一条后台会话里两种下载都有。中途换到没答应过的网络，
+    系统停下来等，不报错；界面写「等待 Wi‑Fi」，可以点「用流量继续」。一次答应只管这一次下载，暂停、失败以后再开始重新问。
+    问的时候写的是还剩多少（`remainingBytes(of:)`），答应的也就是这么多，跟着进度减少（`Permission`）。进度丢了、要重新下的比它多出整个文件的 5% 以上，
+    这次答应就作废，停着等，按现在的大小重新问。换下载源、原来的镜像不能用、系统没给续传数据、服务器不认续传都走这一条（`networks(for:remaining:)`）；
+    临时链接过期、传输层自己从头重下的，App 可能没开着，由传输层定：已经下过一部分就只用 Wi‑Fi。
+  - 续传的任务照着续传数据里记的请求来，不看新的设置，所以每次都按这次的答应改写（`ResumeInfo.startingFromOriginalURL`）。
+    改用流量是先停下来拿到续传数据，再重新开始。
+  - 任务的 `taskDescription` 是 `<id>#<答应过的网络>`，重新打开 App 时据此认回来。没有 `#` 的是 1.6.0 和更早的版本开始的，
+    那时没有限制也没有记，打开 App 时换成只用 Wi‑Fi 的，从断点接着下。
+  - 模拟器没有蜂窝网络。看系统有没有照办，查 `nsurlsessiond` 的日志：连接上写着 `prohibit expensive, prohibit constrained`。
+- **失败以后**：整个下完、大小或内容却不对的地址记在暂存目录的 `<id>.bad` 里，用户点「重试」时排到最后；词库自动下载不再用它，哪怕另一个镜像连不上，所以不会每次打开 App 都整包重下。
+  4xx 的只在这次运行里记着。都不影响用户点「重试」，点「放弃」或下成以后清掉。划掉 App 时系统中止的下载，重新打开后续传数据才送到，存下来接着下。
 - **下载源**（设置项 `downloadSource`，默认原站）：词库、语言模型、选词模型和语音模型都可以改从镜像站下载。
   首页（词库没装好时）、「AI 选词」和「语音输入」里的「下载源」改的是同一个设置；Mac 版在偏好设置的「AI 选词」和「词库与关于」里。
   地址在 `App/Core/DownloadMirror.swift`：
@@ -139,7 +169,7 @@ App/
   只按词频选词，要在「AI 选词」页里点一次「使用」（App Group 里有同名的真模型时则照常可用）。
   在这个模式下删掉选中的假模型，也会改掉真设置里的选择；
   环境变量 `SIM_DOWNLOAD_SECONDS`、`SIM_DOWNLOAD_FAIL=<模型 id>`、`SIM_DOWNLOAD_SHORT=<模型 id>`、
-  `SIM_EXPENSIVE=1`（按蜂窝网络处理）、`SIM_FREE_BYTES=<字节>`（假装剩余空间）、`SIM_EARLIER_MODEL=1`（先放好旧版模型文件，用来走一遍更新）、
+  `SIM_EXPENSIVE=1`（按蜂窝网络处理）、`SIM_EXPENSIVE_AFTER=<秒>`（先是 Wi‑Fi，过几秒换成蜂窝网络）、`SIM_CONSTRAINED=1`（低数据模式）、`SIM_FREE_BYTES=<字节>`（假装剩余空间）、`SIM_EARLIER_MODEL=1`（先放好旧版模型文件，用来走一遍更新）、
   `SIM_APPLE_MODEL=<状态>`（假装 Apple 端侧模型是 `deviceNotEligible`、`appleIntelligenceNotEnabled`、`modelNotReady` 或 `available`）。
   启动参数 `-hostTest` 显示键盘冒烟测试用的宿主（几个类型不同的输入框），由 `HostTestSetup` 准备设置，见「测试」。
 
@@ -178,7 +208,7 @@ DEBUG 构建还在键盘工具栏状态行末尾显示「已用 / 上限 MB」�
 `phys_footprint`（`ime_phys_footprint()`，系统判定是否超限的那个数），上限 = 已用 + `os_proc_available_memory()`；
 模拟器没有上限，只显示已用。
 
-**离线语音识别双引擎**：键盘内语音输入支持两种本地离线引擎，可在主 App「输入设置 › 语音识别方式」自由切换：
+**离线语音识别双引擎**：键盘内语音输入支持两种本地离线引擎，可在主 App「语音输入 › 语音识别方式」自由切换：
 - **Apple 系统离线语音（默认）**：优先使用 iOS 26 新一代端到端模型 `SpeechTranscriber`（仅在不支持或未安装时回退 `DictationTranscriber`），关闭 WebRTC 通话级降噪以避免削弱近场字头；免下载、几乎不占键盘内存、边说边出字。
 - **本地离线语音模型（SenseVoice-Small Q4_K，按需下载约 182 MB）**：精简版 `SenseVoice.cpp`（MIT）核心位于 `Aux/SenseVoice/`，直接复用 `AIPinyinAux` 内已链接的 `ImeLlama.xcframework`（`ggml`），通过只读 `mmap` 加载权重（洁净文件页不计 `phys_footprint`），去掉 Silero VAD 与冗余 softmax 张量。说话时经由 `VoiceAudioChunker` 以 ≤ 5.5 秒的窗口预览出字；没定稿的话攒到 8 秒就整段重解一次（最长 20 秒），把已经听到下文的句子定下来，最后没说完的留着和后面的话一起重解，所以说多长，收尾都只剩最后一两句。识别结束后立即释放计算图缓冲。边说边整理要用本地模型：点麦克风时剩余内存有 110 MB 就让两个模型一起驻留，不够或没开语音整理时，先让本地模型让出内存。
 
@@ -190,6 +220,7 @@ DEBUG 构建还在键盘工具栏状态行末尾显示「已用 / 上限 MB」�
 
 **边说边整理**：`VoicePolishUnits` 把识别文字切成 12–40 字的小段，在句末或逗号处断开；中间隔着「不对」「错了」的两句放在同一段里，模型才看得到完整的改口。
 说话时，识别器定稿一段，就在后台低优先级整理一段；说完只剩最后两三段要等，从点「说完」算起最多等 3 秒，来不及的段用 `VoiceRulePolisher`。
+说完以后等识别收尾：还在出字就一直等，连续 10 秒没有新的文字就用已有的上屏，并提示「部分语音片段未识别」。
 每段单独过两道护栏，不通过的只有那一段用规则结果；接成全文以后，上屏前再过一次 `VoicePolishGuard`。
 iPhone 16 Pro Max（iOS 27.3.1，2026-12-26）真键盘上放 170 秒录音（约 680 字），全文都由模型整理：
 
@@ -216,24 +247,25 @@ cd platforms/ios
 scripts/build-rust.sh            # 或 scripts/build-rust.sh --no-llama：不含本地模型
 ```
 
-脚本做三件事：
+脚本做四件事：
 
 1. 校验词库 `data/compiled/merged_lexicon.bin`（AIMELX03；可用环境变量 `IME_LEXICON` 换一个），
    拷到 `Resources/merged_lexicon.bin`。没有编译好的词库时先在仓库根目录运行
    `cargo run --release -p ime-lexicon --bin lexicon-builder`。
-2. 为 `aarch64-apple-ios` 和 `aarch64-apple-ios-sim` 构建 `ime-ffi`（默认带 `--features llama`）。
+2. 生成基础词库 `Resources/fallback_lexicon.bin`（`scripts/build-fallback-lexicon.sh`）。
+3. 为 `aarch64-apple-ios` 和 `aarch64-apple-ios-sim` 构建 `ime-ffi`（默认带 `--features llama-dlopen`：引擎不链接 llama，用到时从 `AIPinyinAux` 里找）。
    带 llama 时需要 `third_party/llama/{ios-arm64,ios-arm64-simulator}/lib/libime_llama.a`：
    先在仓库根目录运行 `scripts/build_llama.sh ios ios-sim xcframework`。`scripts/llama-packed-vocab.patch` 改过之后也要重跑，
    比它旧的库这里不收。脚本把 `CARGO_TARGET_DIR` 固定为仓库的 `target/`，
    外面设了别的目录也不会打包到旧库。
-3. 打包 `Frameworks/ImeFFI.xcframework`（静态库 + `ime_ffi.h`，模块名 `ImeFFI`）。
+4. 打包 `Frameworks/ImeFFI.xcframework`（静态库 + `ime_ffi.h`，模块名 `ImeFFI`）。
 
-两个产物都不进版本库。改了 Rust 代码、llama 库或词库之后重跑脚本，再构建 Xcode 工程。
+产物都不进版本库。改了 Rust 代码、llama 库或词库之后重跑脚本，再构建 Xcode 工程。
 头文件变了之后，Xcode 有时报 `ime_ffi.h has been modified since the module file … was built`：
 删掉 `build/DerivedData/Build/Intermediates.noindex/SwiftExplicitPrecompiledModules`（和 `build/DerivedData/ModuleCache.noindex`）再构建。
 `RustEngine` 创建时核对 `ime_ffi_abi_version()` 与头文件里的 `IME_FFI_ABI_VERSION`。
 键盘 target 有一个构建前检查：缺 xcframework（调试构建还有词库）时构建直接失败并说明原因；Release 构建结束前
-查一次产物：打进了完整词库就报错，没有基础词库就警告。
+查一次产物：打进了完整词库、没有基础词库或没有语音整理适配器，都直接失败。
 
 ### 词库：首次启动时下载
 
@@ -243,9 +275,9 @@ scripts/build-rust.sh            # 或 scripts/build-rust.sh --no-llama：不含
   解压回来逐字节比对，写出 `build/lexicon-release/<版本>/manifest.json`，并打印要抄进
   `Shared/LexiconCatalog.swift` 的大小和 SHA-256；同时打一个自成一体的源码包（编译用的全部词表、`data/upstream/` 原始词表、提取与注音脚本 `tools/lexicon/`、编译工具 `crates/ime-lexicon` 的源码、GPL-3.0 与 LGPL-2.1+ 全文），并把它解到临时目录离线重编一遍，核对编出的文件逐字节相同。
   两个文件上传到 GitHub Release（标签 `lexicon-<版本>`，不要设成 Latest，免得盖掉 Windows 版的发布）。
-  版本号形如 `2026.11.29`，同一天第二版写 `2026.11.29.2`。当前是 `lexicon-2026.11.29.2`（1.0.2 使用）；之前的 `lexicon-2026.11.29`、`lexicon-2026.11.27`（1.0.1）和 `lexicon-2026.11.12.2`（1.0.0）保留供老版本用户下载，不要删除。
+  版本号形如 `2026.11.29`，同一天第二版写 `2026.11.29.2`。当前版本写在 `LexiconCatalog.current`（`lexicon-2026.12.20`）；之前发布过的（`lexicon-2026.12.05`、`2026.11.29.2`、`2026.11.29`、`2026.11.27`、`2026.11.12.2`）保留供老版本用户下载，不要删除。
   注意：发布之前访问过的下载地址，GitHub 会把 404 缓存约一分钟，所以先发布、再装要下载它的构建。
-- **App**：`AppModel.ensureLexicon()` 在 App 打开、回到前台及从蜂窝网络切回 Wi‑Fi 时检查：若为非按流量计费网络（Wi‑Fi）且未装好就自动下载（另一条后台 URLSession，`BackgroundDownloadTransport.lexicon`）；若当前为蜂窝网络或个人热点，则不自动下载，在首页「词库」一栏提示用户并允许点击按钮用流量手动下载。下载管理器和本地模型共用（`DownloadManager`）：核对压缩包的大小和 SHA-256，
+- **App**：`AppModel.ensureLexicon()` 在 App 打开、回到前台及从蜂窝网络切回 Wi‑Fi 时检查：若为 Wi‑Fi（没开低数据模式）且未装好就自动下载（另一条后台 URLSession，`BackgroundDownloadTransport.lexicon`）；其他网络不自动下载，在首页「词库」一栏提示，用户点按钮、确认后用流量下载。下载管理器和本地模型共用（`DownloadManager`）：核对压缩包的大小和 SHA-256，
   后台解压，再核对解压后的大小和 SHA-256，改名成 `App Group/…/Lexicon/merged_lexicon-<版本>.bin`。
   首页的「词库」一栏显示进度、失败原因和重试。新版本装好后删掉旧版本。
 - **三元语言模型**：`trigram_lm-<版本>.bin`（压缩包约 26 MB，解压后约 53 MB，来自 Fcitx5 `libime`，LGPL-2.1+），
@@ -257,8 +289,9 @@ scripts/build-rust.sh            # 或 scripts/build-rust.sh --no-llama：不含
   `tools/lexicon/aosp_to_rime.py` 转成 `data/fallback/aosp_pinyin.dict.yaml`（来源和校验值见 `data/fallback/README.md`），
   `scripts/build-fallback-lexicon.sh`（`build-rust.sh` 也会调用）编译成 `Resources/fallback_lexicon.bin`（4.4 MB），
   打进所有构建。完整词库下完之前键盘用它，空闲时提示去 App 里下载完整词库。
-- **协议全文**：打进安装包的第三方内容（AOSP 词库、Unicode CLDR、llama.cpp、Qwen2.5 语音整理适配器 Apache-2.0、SenseVoice MIT / FunASR v1.1）的协议文本在 `App/Licenses/`，
-  「关于」页的「协议全文」里能看。
+- **协议全文**：打进安装包的第三方内容（AOSP 词库、Unicode CLDR、llama.cpp、Rust 标准库和依赖库、Qwen2.5 语音整理适配器 Apache-2.0、SenseVoice MIT / FunASR v1.1、Ooura FFT）的协议文本在 `App/Licenses/`，
+  「关于」页的「协议全文」里能看。`Rust-LICENSES.txt` 按 `cargo tree -p ime-ffi --features llama-dlopen --target aarch64-apple-ios -e normal`
+  和工具链自带的 `share/doc/rust/COPYRIGHT*.html` 写，加了依赖或升级 Rust 要跟着改。
 - **调试**：调试构建的键盘自带完整词库，App 不自动下载；但以前下载过（App Group 里有任何版本）就照样自动更新到
   当前版本。启动参数 `-forceLexiconDownload` 强制下载，`-lexiconURL <地址>` 换下载地址（比如本机
   `python3 -m http.server` 起的服务）。跑 UI 测试前清掉模拟器 App Group 里的 Lexicon 目录，免得测试中途联网下载。
@@ -352,25 +385,29 @@ xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyin \
 - `RustEngineAITests`：真引擎上的 AI。宿主选词那条路把 Apple 模型换成 `FakeChoiceModel`
   （请求、作答、重排、作废通知、上屏后选词器立即停下、浏览候选时压着的结果），本地模型那条路用上面的 GGUF；
 - `ShuangpinTests`：双拼的设置与引擎的方案表一致、打字与退格、键帽标注（各种宽度下都放得下）、快捷面板；
+- `HostEraserTests` / `DeleteKeyTests` / `DeleteGestureTests`：删除键。宿主用 `PredictingTextHost` 模拟，按实测的行为给前文、预测、迟报；
+  其中一条用 300 组随机的文字、宿主和手势核对文字从不损坏；
 - `InputControllerTests` / `MockEngineTests` / `AIWiringTests` / `AppleModelChooserTests`：按键规则、假引擎、
   AI 接线（换模型、加载失败、模式切换都不留模型）、选词调度，用记录型假引擎和假模型，不依赖词库。
 
 UI 测试里，宿主 App 以 `-hostTest` 启动时 `HostTestSetup` 先把设置写成已知状态：`HOST_TEST_AI_MODE=off|apple|local`
-选 AI 方式，`HOST_TEST_SWIPE_UP_SYMBOLS=0` 关掉上划输入，`HOST_TEST_MODEL` / `HOST_TEST_MODEL_ID` 放入并选中模型，
+选 AI 方式，`HOST_TEST_SWIPE_UP_SYMBOLS=0` 关掉上划输入，`HOST_TEST_SHUANGPIN=1` 用小鹤双拼，`HOST_TEST_SHUANGPIN_HINTS=0` 不标双拼键位，
+`HOST_TEST_DELETE_GESTURES=0` 关掉删除键手势，`HOST_TEST_MODEL` / `HOST_TEST_MODEL_ID` 放入并选中模型，
 `HOST_TEST_TEXT` 给输入框预填上文。
 
-- `KeyboardSmokeTests`（21 条）：聚焦输入框后键盘出现、键高不被压矮；打 nihao 点首选得到「你好」；输入中按逗号先上屏整句再插「，」；
+- `KeyboardSmokeTests`（22 条）：聚焦输入框后键盘出现、键高不被压矮；打 nihao 点首选得到「你好」；输入中按逗号先上屏整句再插「，」；
   退格；切英文直接上屏字母；数字页、符号页；点音节进入单音节选词；在点的音节上选字后回到整句、再点这个音节按退格撤销选字；
   点选输错的音节（如 nei）后按键输入（mei）直接删除原音节并在原处改写；展开候选网格；打 ok 有 👌 🆗；收起键盘再点输入框；上文「宪法保障公民的合法」下
   quanli 的首选是带 AI 标记的「权利」（规则重排）；本地模型在键盘进程里加载并把「誓言」提到首位；深色模式；横屏；
-  网址输入框从英文开始；关掉上划输入后键帽只剩字母，在键上往上划一点打出的还是这个键。
+  网址输入框从英文开始；关掉上划输入后键帽只剩字母，在键上往上划一点打出的还是这个键；删除键的清空、撤销、左滑，以及关掉手势。
 - **触屏的音节选字与改写**（`KeySession::touch_syllable_editing`，iOS 打开、Windows 关闭）：点选某个音节时该音节与右侧对应的整句预览字同步标蓝，直接按字母键会删除被选中的音节并在原处改写新拼音（改写出的单音节或多音节及对应预览字持续标蓝，候选保持整句）；在点的音节上选完字回到整句，
   不自动跳到别的音节，首选是按这次选字重新排过的整句（有 AI 时带 ✦）；选到句尾且整句都已选定才直接上屏。
+  重新排的时候，选定的字可以和旁边的字组成词（选「誓」就能出「誓言」），没动过的字尽量不变（`crates/ime-core/src/decoder/pins.rs`）。
   点着已选定的音节按退格，撤销那里的选字。在候选栏里选前缀词（「他的名字」）仍是逐段选词：接着选剩下的部分。
-- `AppWalkthroughTests`（14 条）：宿主 App 逐屏截图（`build/screenshots/app/`）、下载暂停 / 继续 / 完成 / 删除、换成新版模型文件、换下载源、
-  失败、大小不符、蜂窝网络提醒、空间不足、上划输入的开关，首页试打字框里键盘照常工作，以及 App 和键盘快捷面板轮流改设置、互不盖掉。
+- `AppWalkthroughTests`（17 条）：宿主 App 逐屏截图（`build/screenshots/app/`）、下载暂停 / 继续 / 完成 / 删除、换成新版模型文件、换下载源、
+  失败、大小不符、蜂窝网络和低数据模式提醒、等待 Wi‑Fi 后改用流量、空间不足、系统菜单是中文、上划输入的开关，首页试打字框里键盘照常工作，以及 App 和键盘快捷面板轮流改设置、互不盖掉。
 
-- `ShuangpinUITests`（3 条）：在快捷面板和「输入设置」里切换双拼，打字、退格、点音节改写、中英切换、切回全拼，本地模型按上文选词。
+- `ShuangpinUITests`（3 条）：在快捷面板和「输入设置」里切换双拼，关掉键位标注，打字、退格、点音节改写、中英切换、切回全拼，本地模型按上文选词。
 
 XCUITest 能直接看到键盘扩展里的键（`app.keys["q"]`、`app.buttons["你好"]`），靠的是键和候选的无障碍标签。
 截图（浅色 / 深色，空闲 / 输入中，数字页、符号页、候选网格、音节选词、AI 标记、本地模型、横屏）在 `build/screenshots/`。
@@ -485,15 +522,17 @@ Qwen2.5 一行用的是官方文件。换成自己量化的文件后（2026-12-2
 
 UI 测试报「Timed out while enabling automation mode」时，在手机的 设置 → 开发者 里打开「启用 UI 自动化」，解锁后再跑。
 
-## 上架前
+## 发版前
 
-- **App 图标**：`App/Assets.xcassets/AppIcon.appiconset/AppIcon.png` 是脚本生成的占位图（蓝绿底、白圆），
-  只为让归档能通过校验，**正式提交前换成真正的图标**（1024×1024，不带透明通道）。
-- **隐私清单**：`App/PrivacyInfo.xcprivacy`、`Keyboard/PrivacyInfo.xcprivacy`。不追踪、不收集数据。
-  App 声明了 UserDefaults（读 `AppleKeyboards`，CA92.1）和磁盘空间（下载前检查并告诉用户，E174.1、85F4.1）；
-  键盘声明了文件时间戳（Rust 引擎对词库、个人词库、模型用 stat / fstat，按修改时间判断个人词库是否被改过，C617.1）。
+- **版本号**：`project.yml` 的 `MARKETING_VERSION` 和 `CURRENT_PROJECT_VERSION`。
+- **测试**：单元测试和三组 UI 测试都过（见「测试」）；镜像站联网查一遍（`TEST_RUNNER_IME_CHECK_MIRRORS=1`，见「下载源」）。
+- **下载的文件**：词库、语言模型、模型文件已经发布，大小和 SHA-256 与 `LexiconCatalog`、`ModelCatalog` 里写的一致。
+- **隐私清单**：`App/`、`Keyboard/`、`Aux/` 各有一份 `PrivacyInfo.xcprivacy`。不追踪、不收集数据。
+  App 声明了 UserDefaults（读 `AppleKeyboards`，CA92.1）、磁盘空间（下载前检查并告诉用户，E174.1、85F4.1）和文件时间戳（C617.1）；
+  键盘和 Aux 声明了文件时间戳（C617.1）和系统启动时间（量时间间隔，35F9.1）。用在哪里写在各自的注释里。
   依据是链接后可执行文件引用的符号（`nm -u`）；换了 Rust、llama 或系统 API 的用法要重新检查。
-- 真机归档、签名和上传都还没有做过。
+- **联网说明**：改了下载的内容、时机或地址，「关于」页、仓库根目录的 README 和线上的隐私政策要一起改。
+- **归档和上传**：Release 归档后检查包里没有 `merged_lexicon.bin`，用 Xcode 的 Organizer 上传。
 
 ## 已知情况
 
@@ -509,8 +548,6 @@ UI 测试报「Timed out while enabling automation mode」时，在手机的 设
 - **个人词库是整份文件覆盖**：两个键盘进程不会合并各自学到的词，靠的是键盘出现时重新读入。
   已经在显示中的键盘若在别的进程写盘之后才上屏，那边的新词仍会被盖掉；输入进行到一半时重新读入会丢掉这段输入里
   还没写盘的学习。
-- **引擎在少数情况下给不出候选**：在已锁定的多音节片段里再次改选之后，偶尔没有任何候选（Rust 侧的已知问题）。
-  这时空格、回车、标点都照常上屏「已选定的词 + 剩余字母」，不会卡住。
 - **本地模型卸载后内存不回到加载前**：Mac 上实测卸载后 phys_footprint 仍比基线高十几到四十多 MiB（见 `ime_ffi.h`），
   真机上换模型时可能因此过不了加载门槛，工具栏会如实显示「内存不足」，下次键盘出现再试。
 - **离线语音输入、按键音与触感反馈、快捷面板跳转主 App 及开关同步**需要「允许完全访问」；没有完全访问时中英文输入、完整词库与端侧 AI 选词均正常。

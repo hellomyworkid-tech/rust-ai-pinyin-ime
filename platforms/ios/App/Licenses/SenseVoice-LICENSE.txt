@@ -86,3 +86,14 @@ revised agreement.
 
 Source: https://huggingface.co/FunAudioLLM/SenseVoiceSmall
 License: https://github.com/modelscope/FunASR/blob/main/MODEL_LICENSE
+
+
+====================================================================
+3. Ooura FFT (fftsg.cc, used by SenseVoice.cpp)
+====================================================================
+
+Copyright Takuya OOURA, 1996-2001
+
+You may use, copy, modify and distribute this code for any purpose (include commercial use) and without fee. Please refer to this package when you modify this code.
+
+Source: https://www.kurims.kyoto-u.ac.jp/~ooura/fft.html
