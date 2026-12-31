@@ -107,7 +107,7 @@ Windows 常用快捷键：`Shift`（单击）/`Ctrl+Space` 切中英，`空格`/
 - [雾凇拼音 rime-ice](https://github.com/iDvel/rime-ice)（GPL-3.0）：完整词库的中文与英文词表来源；
 - [Fcitx5 libime](https://github.com/fcitx/libime)（LGPL-2.1+）：完整词库的百万级统计二元语法与三元语言模型来源；
 - [Android PinyinIME](https://android.googlesource.com/platform/packages/inputmethods/PinyinIME)（Apache-2.0）：iOS/macOS 随包内置的基础离线词库（约 6.5 万词）；
-- [Unicode CLDR](https://cldr.unicode.org)（Unicode-3.0）：Emoji 候选及中文关键词注释；
+- [Unicode CLDR](https://cldr.unicode.org)（Unicode-3.0）：Emoji 候选及中文关键词注释、汉字声调表；
 - [llama.cpp](https://github.com/ggml-org/llama.cpp)（MIT）与 [通义千问 Qwen](https://huggingface.co/Qwen)（Apache-2.0）：端侧本地模型推理与轻量级语音整理 LoRA 底座；
 - [SenseVoice.cpp](https://github.com/lovemefan/SenseVoice.cpp)（MIT）与 [FunAudioLLM SenseVoiceSmall](https://huggingface.co/FunAudioLLM/SenseVoiceSmall)（FunASR Model License v1.1）：iOS 可选本地离线语音识别引擎与模型；
 - [万象拼音 rime-wanxiang](https://github.com/amzxyz/rime-wanxiang)：二元语法种子设计参考。

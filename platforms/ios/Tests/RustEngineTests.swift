@@ -732,10 +732,11 @@ final class RustEngineTests: XCTestCase {
             _ = engine.handle(.space)
         }
 
-        // 单字散落同音与三字人名纠错命中
+        // 单字散落同音与三字人名纠错命中。测试包里没有三元模型（词库还没下载完时也是这样），看不出前后文通不通：
+        // 词库里本来就有的写法（王芳）不动，有三元模型时怎么换见 crates/ime-core/src/voice.rs 的测试
         XCTAssertEqual(
             engine.correctVoiceTranscript("我刚给王芳、小彤和伍增及发了消息"),
-            "我刚给王方、晓彤和武增吉发了消息"
+            "我刚给王芳、晓彤和武增吉发了消息"
         )
         // 跨词边界零误伤保护
         XCTAssertEqual(engine.correctVoiceTranscript("希望方法可行"), "希望方法可行")
