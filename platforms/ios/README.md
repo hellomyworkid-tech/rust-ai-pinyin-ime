@@ -18,7 +18,7 @@ iOS 版由四个 target 组成（`project.yml`，XcodeGen 生成工程）：
 
 ```
 Keyboard/
-  KeyboardViewController.swift   入口：根视图是普通 UIView，首帧之后才建引擎、接 AI
+  KeyboardViewController.swift   入口：根视图是普通 UIView，画键之前先读设置，首帧之后才建引擎、接 AI
   ProxyTextOutput.swift          把 textDocumentProxy 包成 TextOutput
   PrivacyInfo.xcprivacy          键盘扩展的隐私清单
   Engine/
@@ -74,11 +74,18 @@ Keyboard/
   - 加一种方案：在 `crates/ime-core/src/shuangpin.rs` 里加一张键位表，放进 `SCHEMES`；再在 `IMESettings.ShuangpinScheme`
     里加上它的 id 和名字（`ShuangpinTests` 核对两边一致；Mac 的偏好设置直接读引擎的列表）。
     有韵母在 `;` 上的方案（微软双拼），iPhone 键盘还要加上这个键。
+- **上划输入数字和符号**：字母键和九宫格键上划，打出键帽上方的小字。「输入设置」里可以关掉（`swipeUpSymbols`，默认打开）：
+  `KeyboardView` 换键位时去掉这些键的 `swipeUpAction`，小字、气泡、触摸和旁白都跟着它变；全拼和英文的字母放大到和系统键盘一样，双拼的字母也放大一些。
+  逗号键上划的句号和双拼的韵母标注保留。
 - **设置与快捷面板**：App 写 App Group 里的 `settings.json`；键盘空闲工具栏左上角提供两级防误触快捷设置入口（展开键盘内
   `QuickSettingsPanelView`，可直接切换 AI 选词模式、全拼 / 双拼 / 九宫格、候选表情、拼写纠错、按键音与触感反馈，也可点击「打开 AI 拼音」经
-  `aipinyin://` URL scheme 跳转到主应用对应页面）。开启「允许完全访问」时键盘直接写回 `settings.json`，主应用回到前台自动刷新；
-  未开启完全访问时退回写入键盘容器内的 `settings_override.json`，读取时按修改时间与 `settings.json` 取较新的一份。逐个字段解码：
-  缺字段、读不懂的值只让那一个字段回到默认值（加字段的新版本照样读得懂旧文件）。
+  `aipinyin://` URL scheme 跳转到主应用对应页面）。开启「允许完全访问」时键盘直接写回 `settings.json`；App 每次都先重读这个文件再改，
+  回到前台、收起键盘时也重读，两边不会互相盖掉。未开启时键盘对 App Group 只读，改过的几项存在键盘容器内的
+  `settings_override.json`（`KeyboardSettingsOverride`），读取时盖在 `settings.json` 上面，App 看不到；后来开启了，键盘下次出现时把这几项写给 App。
+  两边改了同一项听后改的：App 每改一项就在 `edits` 里给它记一次（怎么打拼音、AI 选词用什么各由几项合成，改一项整组都记），
+  键盘存的时候记下当时的次数，次数变了就是 App 后来又改过。不比文件时间，手机改时间也不受影响
+  （1.6.0 和更早的版本存的是整份设置，只有读那种旧文件时还比一次）。键盘里选的模型已经没有了（在 App 里删了，或者换了手机），改用 App 选的。
+  逐个字段解码：缺字段、读不懂的值只让那一个字段回到默认值（加字段的新版本照样读得懂旧文件）。
 - **更新提示**：词库和模型的当前版本号编在 App 里（`LexiconCatalog`、`ModelCatalog`），键盘出现时拿装好的文件比一比，不联网。
   没有输入内容时，工具栏中间按「更新提示 → 联想词 → 状态文字」的顺序只显示一样；一开始打字提示就让开。
   点提示跳到 App 里能更新的那一页（要「允许完全访问」；没开就提示从主屏幕打开），点 × 不再提示这一版，出了更新的版本再提示。
@@ -93,7 +100,7 @@ App/
   Assets.xcassets                AppIcon（目前是生成的占位图，见「已知情况」）
   PrivacyInfo.xcprivacy          App 的隐私清单
   Core/                          不依赖界面的逻辑，编进单元测试
-    SettingsStore.swift          设置的唯一写入口：每次改动立刻 IMESettings.save() 写进 App Group
+    SettingsStore.swift          App 里改设置的唯一入口：先重读 App Group 里的设置，改完立刻写回
     ModelDownloadManager.swift   下载状态机（开始 / 进度 / 暂停 / 继续 / 失败 / 校验 / 取消 / 删除）
     BackgroundDownloadTransport.swift   后台 URLSession 通道（续传数据、退到后台或被杀后继续）
     DownloadTypes.swift          状态、事件、传输层协议、空间检查、选中模型的规则
@@ -349,18 +356,19 @@ xcodebuild -project AIPinyin.xcodeproj -scheme AIPinyin \
   AI 接线（换模型、加载失败、模式切换都不留模型）、选词调度，用记录型假引擎和假模型，不依赖词库。
 
 UI 测试里，宿主 App 以 `-hostTest` 启动时 `HostTestSetup` 先把设置写成已知状态：`HOST_TEST_AI_MODE=off|apple|local`
-选 AI 方式，`HOST_TEST_MODEL` / `HOST_TEST_MODEL_ID` 放入并选中模型，`HOST_TEST_TEXT` 给输入框预填上文。
+选 AI 方式，`HOST_TEST_SWIPE_UP_SYMBOLS=0` 关掉上划输入，`HOST_TEST_MODEL` / `HOST_TEST_MODEL_ID` 放入并选中模型，
+`HOST_TEST_TEXT` 给输入框预填上文。
 
-- `KeyboardSmokeTests`（20 条）：聚焦输入框后键盘出现、键高不被压矮；打 nihao 点首选得到「你好」；输入中按逗号先上屏整句再插「，」；
+- `KeyboardSmokeTests`（21 条）：聚焦输入框后键盘出现、键高不被压矮；打 nihao 点首选得到「你好」；输入中按逗号先上屏整句再插「，」；
   退格；切英文直接上屏字母；数字页、符号页；点音节进入单音节选词；在点的音节上选字后回到整句、再点这个音节按退格撤销选字；
   点选输错的音节（如 nei）后按键输入（mei）直接删除原音节并在原处改写；展开候选网格；打 ok 有 👌 🆗；收起键盘再点输入框；上文「宪法保障公民的合法」下
   quanli 的首选是带 AI 标记的「权利」（规则重排）；本地模型在键盘进程里加载并把「誓言」提到首位；深色模式；横屏；
-  网址输入框从英文开始。
+  网址输入框从英文开始；关掉上划输入后键帽只剩字母，在键上往上划一点打出的还是这个键。
 - **触屏的音节选字与改写**（`KeySession::touch_syllable_editing`，iOS 打开、Windows 关闭）：点选某个音节时该音节与右侧对应的整句预览字同步标蓝，直接按字母键会删除被选中的音节并在原处改写新拼音（改写出的单音节或多音节及对应预览字持续标蓝，候选保持整句）；在点的音节上选完字回到整句，
   不自动跳到别的音节，首选是按这次选字重新排过的整句（有 AI 时带 ✦）；选到句尾且整句都已选定才直接上屏。
   点着已选定的音节按退格，撤销那里的选字。在候选栏里选前缀词（「他的名字」）仍是逐段选词：接着选剩下的部分。
-- `AppWalkthroughTests`（12 条）：宿主 App 逐屏截图（`build/screenshots/app/`）、下载暂停 / 继续 / 完成 / 删除、换成新版模型文件、换下载源、
-  失败、大小不符、蜂窝网络提醒、空间不足，以及首页试打字框里键盘照常工作。
+- `AppWalkthroughTests`（14 条）：宿主 App 逐屏截图（`build/screenshots/app/`）、下载暂停 / 继续 / 完成 / 删除、换成新版模型文件、换下载源、
+  失败、大小不符、蜂窝网络提醒、空间不足、上划输入的开关，首页试打字框里键盘照常工作，以及 App 和键盘快捷面板轮流改设置、互不盖掉。
 
 - `ShuangpinUITests`（3 条）：在快捷面板和「输入设置」里切换双拼，打字、退格、点音节改写、中英切换、切回全拼，本地模型按上文选词。
 

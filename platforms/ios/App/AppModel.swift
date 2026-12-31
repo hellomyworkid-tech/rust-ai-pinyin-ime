@@ -54,14 +54,14 @@ final class AppModel: ObservableObject {
 
         downloads.onCompleted = { [weak self] model in
             guard let self else { return }
-            self.settings.update {
+            self.settings.update(automatic: true) {
                 $0.localModelID = ModelSelectionPolicy.afterDownload(current: $0.localModelID, completed: model.id)
             }
         }
         downloads.onRemoved = { [weak self] model in
             guard let self else { return }
             let remaining = self.downloads.downloadedIDs
-            self.settings.update {
+            self.settings.update(automatic: true) {
                 $0.localModelID = ModelSelectionPolicy.afterRemoval(
                     current: $0.localModelID, removed: model.id, downloaded: remaining)
             }
@@ -145,7 +145,7 @@ final class AppModel: ObservableObject {
         let skipsLexicon = false
         let apple = AppleModelMonitor.live()
         #endif
-        let model = AppModel(settings: SettingsStore(), downloads: downloads,
+        let model = AppModel(settings: .live(), downloads: downloads,
                              lexicon: lexiconDownloads([release, trigramRelease], network: network, freeSpace: freeSpace),
                              voiceASRDownloads: voiceASRDownloads,
                              apple: apple, voice: .live(), keyboard: KeyboardInstallMonitor(), network: network,

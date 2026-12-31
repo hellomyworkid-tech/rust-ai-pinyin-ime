@@ -208,8 +208,7 @@ targets:
           DEPLOYMENT_POSTPROCESSING: YES
           STRIP_INSTALLED_PRODUCT: YES
           STRIP_STYLE: non-global
-  # 单元测试不挂宿主 App：键盘里的纯逻辑（引擎边界、按键规则、AI 调度）直接编进测试包。
-  # 界面代码（Keyboard/UI、KeyboardViewController）不编进来，靠 UI 测试覆盖。
+  # 单元测试不挂宿主 App：键盘里的代码直接编进测试包。键盘在宿主里的样子和手感靠 UI 测试覆盖。
   AIPinyinTests:
     type: bundle.unit-test
     platform: iOS
@@ -229,6 +228,9 @@ targets:
       - App/AppModel.swift
       # 键位、候选、快捷设置与语音面板等纯 UIKit 视图（用于直接验证排布与锚点）
       - Keyboard/UI
+      # 键盘出现时的先后（第一帧就按设置画）
+      - Keyboard/KeyboardViewController.swift
+      - Keyboard/ProxyTextOutput.swift
     dependencies:
       - target: AIPinyinAux
         embed: true

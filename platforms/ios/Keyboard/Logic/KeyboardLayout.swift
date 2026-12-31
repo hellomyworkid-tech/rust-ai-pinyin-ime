@@ -48,6 +48,15 @@ struct KeySpec: Equatable {
         self.width = width
     }
 
+    /// 关掉「上划输入数字和符号」时的键：字母键和九宫格键去掉上划，键帽小字、气泡、触摸和旁白都由此跟着变。
+    /// 逗号键的句号留着，不然打一个句号要翻到数字页再翻回来
+    var withoutSwipeUpSymbol: KeySpec {
+        switch action {
+        case .letter, .t9Key, .t9Separator: return KeySpec(action, width)
+        default: return self
+        }
+    }
+
     /// 字母键和字符键按下时显示放大气泡
     var showsPreview: Bool {
         switch action {

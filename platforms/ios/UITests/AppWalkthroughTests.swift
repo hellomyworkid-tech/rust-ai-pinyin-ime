@@ -20,6 +20,15 @@ final class AppWalkthroughTests: XCTestCase {
         app.launch()
     }
 
+    /// 借键盘测试的启动参数把设置写成已知状态（不带参数就是默认设置），再退出
+    private func resetSettings(_ environment: [String: String] = [:]) {
+        app = XCUIApplication()
+        app.launchArguments = ["-hostTest"]
+        app.launchEnvironment = environment
+        app.launch()
+        app.terminate()
+    }
+
     private func shot(_ name: String) {
         let shot = XCUIScreen.main.screenshot()
         let attachment = XCTAttachment(screenshot: shot)
@@ -353,6 +362,93 @@ final class AppWalkthroughTests: XCTestCase {
         shot("08-try-it-committed")
     }
 
+    /// 「输入设置」里关掉「上划输入数字和符号」，首页试打框里的键盘就没有上划了；重新打开 App 设置还在，再打开就恢复
+    func testSwipeUpSymbolsSwitch() {
+        let field = { self.app.textViews["tryTextField"] }
+        func setSwitch(_ on: Bool) {
+            tab("输入设置")
+            let toggle = app.switches["toggle-swipeUpSymbols"].firstMatch
+            scrollTo(toggle)
+            XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+            if (toggle.value as? String == "1") != on { flip(toggle) }
+            XCTAssertEqual(toggle.value as? String, on ? "1" : "0")
+            shot("06-swipe-up-\(on ? "on" : "off")")
+        }
+        /// 在首页试打框里切到英文，上划 q，看打出来的是什么
+        func swipeUpQ() -> String? {
+            tab("首页")
+            scrollTo(field())
+            field().tap()
+            let q = app.keys["q"].firstMatch
+            XCTAssertTrue(q.waitForExistence(timeout: 10), "AI 拼音键盘没有出现")
+            Thread.sleep(forTimeInterval: 0.5)
+            let chinese = app.keys["中文，点按切换到英文"].firstMatch
+            if chinese.exists { chinese.tap() }
+            let before = field().value as? String
+            q.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+                .press(forDuration: 0.02, thenDragTo: q.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: -0.3)))
+            let typed = expectation(for: NSPredicate { _, _ in field().value as? String != before }, evaluatedWith: nil)
+            _ = XCTWaiter.wait(for: [typed], timeout: 3)
+            shot("08-try-it-swipe-up")
+            return field().value as? String
+        }
+        resetSettings()
+        addTeardownBlock { self.resetSettings() }
+        launch()
+        setSwitch(false)
+        XCTAssertEqual(swipeUpQ()?.lowercased(), "q")
+
+        // 键盘挡着底部的标签，重新打开 App 再改；顺便看设置存下来了
+        app.terminate()
+        launch()
+        tab("输入设置")
+        let toggle = app.switches["toggle-swipeUpSymbols"].firstMatch
+        XCTAssertTrue(toggle.waitForExistence(timeout: 5))
+        XCTAssertEqual(toggle.value as? String, "0")
+        setSwitch(true)
+        XCTAssertEqual(swipeUpQ(), "1")
+    }
+
+    /// 键盘的快捷面板和 App 谁也不能把对方改的改回去：在试打框里切到九宫格，「输入设置」里跟着显示；
+    /// 在那里关掉上划，键盘还是九宫格。真机上没开完全访问时走另一条路，见 KeyboardSettingsOverrideTests
+    func testAppAndKeyboardPanelKeepEachOthersChanges() {
+        resetSettings()
+        addTeardownBlock { self.resetSettings() }
+        launch()
+        let field = app.textViews["tryTextField"]
+        scrollTo(field)
+        field.tap()
+        // 键盘刚启动时，按钮已经查得到，键盘还没升上来
+        let gear = app.buttons["快捷设置"].firstMatch
+        let risen = expectation(for: NSPredicate { _, _ in gear.exists && gear.isHittable }, evaluatedWith: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [risen], timeout: 15), .completed, "AI 拼音键盘没有出现")
+        gear.tap()
+        let nineKey = app.buttons["九宫格"].firstMatch
+        XCTAssertTrue(nineKey.waitForExistence(timeout: 3))
+        // 面板刚打开时有 0.4 秒不收点按，免得连点误触
+        Thread.sleep(forTimeInterval: 0.6)
+        nineKey.tap()
+        XCTAssertTrue(nineKey.isSelected)
+        app.buttons["关闭设置"].firstMatch.tap()
+        app.buttons["收起键盘"].firstMatch.tap()
+
+        tab("输入设置")
+        let layout = app.buttons["九宫格（T9 拼音）"].firstMatch
+        let shown = expectation(for: NSPredicate { _, _ in layout.isSelected }, evaluatedWith: nil)
+        XCTAssertEqual(XCTWaiter.wait(for: [shown], timeout: 5), .completed, "键盘里切到了九宫格，这里还显示全键盘")
+        let toggle = app.switches["toggle-swipeUpSymbols"].firstMatch
+        scrollTo(toggle)
+        flip(toggle)
+        XCTAssertEqual(toggle.value as? String, "0")
+        XCTAssertTrue(layout.isSelected)
+        shot("06-nine-key-from-the-keyboard")
+
+        tab("首页")
+        scrollTo(field)
+        field.tap()
+        XCTAssertTrue(app.keys["GHI"].firstMatch.waitForExistence(timeout: 10), "在 App 里关掉上划以后，键盘应该还是九宫格，键上只有字母")
+    }
+
     /// 键盘快捷设置面板里的「打开 AI 拼音设置」：未开完全访问时原位提示，开启完全访问后经原生 SwiftUI Link 跳到「输入设置」页
     func testQuickSettingsOpenHostAppLink() {
         // 1. 未开启完全访问：点击后在键盘工具栏原位提示，不强跳、不崩溃
@@ -397,15 +493,8 @@ final class AppWalkthroughTests: XCTestCase {
         }
         forgetDismissedUpdates()
         // 键盘读的是共享目录里的模型，不是假下载：借键盘测试的启动参数放好旧版模型并选中它，测完把设置还原
-        func hostTest(_ environment: [String: String]) {
-            app = XCUIApplication()
-            app.launchArguments = ["-hostTest"]
-            app.launchEnvironment = environment
-            app.launch()
-            app.terminate()
-        }
-        hostTest(["HOST_TEST_MODEL": modelPath, "HOST_TEST_MODEL_ID": qwen25])
-        defer { hostTest([:]) }
+        resetSettings(["HOST_TEST_MODEL": modelPath, "HOST_TEST_MODEL_ID": qwen25])
+        addTeardownBlock { self.resetSettings() }
 
         launch(["SIM_KEYBOARD_FULL_ACCESS": "1"])
         let field = app.textViews["tryTextField"]

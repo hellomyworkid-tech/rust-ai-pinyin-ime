@@ -1,6 +1,7 @@
 import Foundation
 
-/// 用户设置。App 负责写入 App Group 里的 settings.json，键盘每次出现时读取（只读）。
+/// 用户设置，存在 App Group 里的 settings.json。App 里改、键盘每次出现时读；键盘的快捷面板也能改几项，
+/// 没开完全访问时键盘对这个文件只读，改动存在键盘自己那边（KeyboardSettingsOverride）。
 /// 不用 UserDefaults(suiteName:)：键盘没有完全访问时走 cfprefsd 不可靠，直接读文件已实测可行。
 struct IMESettings: Codable, Equatable {
     /// AI 选词用哪条路线
@@ -107,6 +108,8 @@ struct IMESettings: Codable, Equatable {
     var shuangpin = false
     /// 用双拼时的方案
     var shuangpinScheme: ShuangpinScheme = .xiaohe
+    /// 字母键和九宫格键上划输入数字和符号，键帽上方标出来；关闭后不标，也没有上划
+    var swipeUpSymbols = true
     /// iPhone Duo 展开态九宫格时按键区是否靠右（true = 左候选右九宫格；false = 左九宫格右候选）
     var nineKeyRightHanded = true
     /// 在键盘顶部工具栏显示离线语音输入麦克风按钮
@@ -117,6 +120,12 @@ struct IMESettings: Codable, Equatable {
     var voicePolish = false
     /// 词库和模型从哪里下载（只有 App 用，键盘不联网）
     var downloadSource: DownloadSource = .original
+    /// App 里每一项改过几次，键是字段名（模糊音的写成 fuzzy.zZh）。
+    /// 键盘自己那边存着改动时，靠它看出 App 后来有没有又改过同一项
+    var edits: [String: Int] = [:]
+    /// 1.6.0 和更早的版本不记次数。App 更新以后第一次记的时候，把原来那份文件的修改时间留在这里：
+    /// 键盘那边旧版本留下的整份设置，和它比先后才知道是不是早就作废了
+    var savedBeforeEdits: Date?
 
     init() {}
 
@@ -136,11 +145,14 @@ struct IMESettings: Codable, Equatable {
         keyboardLayout = c.value(.keyboardLayout) ?? d.keyboardLayout
         shuangpin = c.value(.shuangpin) ?? d.shuangpin
         shuangpinScheme = c.value(.shuangpinScheme) ?? d.shuangpinScheme
+        swipeUpSymbols = c.value(.swipeUpSymbols) ?? d.swipeUpSymbols
         nineKeyRightHanded = c.value(.nineKeyRightHanded) ?? d.nineKeyRightHanded
         voiceInput = c.value(.voiceInput) ?? d.voiceInput
         voiceASRMode = c.value(.voiceASRMode) ?? d.voiceASRMode
         voicePolish = c.value(.voicePolish) ?? d.voicePolish
         downloadSource = c.value(.downloadSource) ?? d.downloadSource
+        edits = c.value(.edits) ?? d.edits
+        savedBeforeEdits = c.value(.savedBeforeEdits) ?? d.savedBeforeEdits
     }
 
     var inputMode: PinyinInputMode {
@@ -170,40 +182,29 @@ struct IMESettings: Codable, Equatable {
         return load(from: url)
     }
 
-    /// 键盘读取设置：已开完全访问时与 App 共用 App Group 里的 settings.json；
-    /// 未开完全访问且用户在键盘快捷面板里改过开关时，比较 App Group 与键盘容器内覆盖文件的修改时间，取更新的一份。
-    static func loadForKeyboard(sharedURL: URL? = AppGroup.settingsURL, overrideURL: URL?) -> IMESettings {
-        let fm = FileManager.default
-        let hasShared = sharedURL.map { fm.fileExists(atPath: $0.path) } ?? false
-        let hasOverride = overrideURL.map { fm.fileExists(atPath: $0.path) } ?? false
-
-        if hasShared, hasOverride, let sURL = sharedURL, let oURL = overrideURL {
-            // 直接走 FileManager.attributesOfItem（stat），避免 URL.resourceValues 在复用同一 URL 实例时读到旧缓存
-            let sharedDate = ((try? fm.attributesOfItem(atPath: sURL.path))?[.modificationDate] as? Date) ?? .distantPast
-            let overrideDate = ((try? fm.attributesOfItem(atPath: oURL.path))?[.modificationDate] as? Date) ?? .distantPast
-            if overrideDate > sharedDate {
-                return load(from: oURL)
-            }
-            // App 端后来又改过设置：清掉键盘本地的旧覆盖文件，回到同一份配置
-            try? fm.removeItem(at: oURL)
-            return load(from: sURL)
-        }
-        if hasOverride, let oURL = overrideURL {
-            return load(from: oURL)
-        }
-        if let sURL = sharedURL {
-            return load(from: sURL)
-        }
-        return IMESettings()
+    /// 键盘读取设置：App Group 里的 settings.json，再盖上键盘自己那边存着的几项（没开完全访问时在快捷面板里改的）。
+    /// hasFullAccess：完全访问是后来才开的，就把存着的几项写给 App，两边从此是同一份
+    static func loadForKeyboard(sharedURL: URL? = AppGroup.settingsURL, overrideURL: URL?, hasFullAccess: Bool = false,
+                                isDownloaded: (String) -> Bool = { ModelCatalog.find($0)?.isDownloaded == true }) -> IMESettings {
+        let shared = sharedURL.flatMap(read(from:)) ?? IMESettings()
+        guard let overrideURL,
+              let own = KeyboardSettingsOverride.read(from: overrideURL, sharedURL: sharedURL, shared: shared) else { return shared }
+        var settings = own.applied(to: shared)
+        // 键盘里选的模型已经没有了（在 App 里删了，或者换了手机），改用 App 选的
+        if let model = settings.localModelID, !isDownloaded(model) { settings.localModelID = shared.localModelID }
+        if hasFullAccess { settings.saveFromKeyboard(sharedURL: sharedURL, overrideURL: overrideURL) }
+        return settings
     }
 
-    /// 从指定文件读取；文件不存在或根本不是 JSON 对象时回到默认设置，个别字段缺失或读不懂只影响那个字段。
+    /// 从指定文件读取；文件不存在或根本不是 JSON 对象是 nil，个别字段缺失或读不懂只影响那个字段。
+    static func read(from url: URL) -> IMESettings? {
+        guard let data = try? Data(contentsOf: url) else { return nil }
+        return try? JSONDecoder().decode(IMESettings.self, from: data)
+    }
+
+    /// 从指定文件读取，读不出来就是默认设置
     static func load(from url: URL) -> IMESettings {
-        guard let data = try? Data(contentsOf: url),
-              let settings = try? JSONDecoder().decode(IMESettings.self, from: data) else {
-            return IMESettings()
-        }
-        return settings
+        read(from: url) ?? IMESettings()
     }
 
     /// 只应由 App 调用；未开完全访问时键盘对 App Group 没有写权限。
@@ -212,24 +213,34 @@ struct IMESettings: Codable, Equatable {
         try save(to: url)
     }
 
-    /// 键盘快捷面板保存设置：优先直接写进 App Group（开启完全访问时成功，App 打开后也能读到）；
-    /// 未开启完全访问写不了 App Group 时，退回写进键盘自己的容器。
+    /// 键盘快捷面板保存设置（刚用 loadForKeyboard 读出来、改过一项的这份）：优先直接写进 App Group
+    /// （开启完全访问时成功，App 也能读到）；写不了时，和 App 那份不一样的几项存进键盘自己的容器。
     func saveFromKeyboard(sharedURL: URL? = AppGroup.settingsURL, overrideURL: URL?) {
-        if let sURL = sharedURL, (try? save(to: sURL)) != nil {
-            if let oURL = overrideURL {
-                try? FileManager.default.removeItem(at: oURL)
-            }
+        if let sharedURL, (try? save(to: sharedURL)) != nil {
+            if let overrideURL { try? FileManager.default.removeItem(at: overrideURL) }
             return
         }
-        if let oURL = overrideURL {
-            try? save(to: oURL)
-        }
+        guard let overrideURL else { return }
+        let shared = sharedURL.flatMap(Self.read(from:)) ?? IMESettings()
+        KeyboardSettingsOverride(self, over: shared).save(to: overrideURL)
     }
 
     /// 写到指定文件（目录不存在会先建），原子替换，键盘不会读到写了一半的文件。
     func save(to url: URL) throws {
+        var saved = self
+        if !edits.isEmpty, savedBeforeEdits == nil, let old = Self.read(from: url) {
+            saved.savedBeforeEdits = old.edits.isEmpty ? url.modificationDate : old.savedBeforeEdits
+        }
         try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(self).write(to: url, options: .atomic)
+        try JSONEncoder().encode(saved).write(to: url, options: .atomic)
+    }
+}
+
+extension URL {
+    /// 文件的修改时间，没有这个文件是 nil。
+    /// 走 FileManager.attributesOfItem（stat），URL.resourceValues 在同一个 URL 上会读到旧缓存
+    var modificationDate: Date? {
+        (try? FileManager.default.attributesOfItem(atPath: path))?[.modificationDate] as? Date
     }
 }
 

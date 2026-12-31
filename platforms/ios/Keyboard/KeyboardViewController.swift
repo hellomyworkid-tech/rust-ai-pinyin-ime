@@ -3,7 +3,8 @@ import os
 
 /// 键盘扩展的入口。
 ///
-/// 启动顺序：loadView 只建轻量视图并画出首帧 → viewWillAppear 读设置、按输入框类型定模式；
+/// 启动顺序：loadView 只建轻量视图 → 第一次画键之前读设置（见 render），首帧就按设置画 →
+/// viewWillAppear 重读设置、按输入框类型定模式；
 /// 引擎已存在时，词库换了（App 刚下完完整词库）就丢掉旧引擎，否则重新读入被别的进程改过的个人词库 →
 /// viewDidAppear 之后的下一拍才创建引擎、接 AI（Apple 模型预热或本地模型加载）。
 /// 加载慢的键盘会被宿主杀掉，所以 viewDidLoad 里不做任何重活。
@@ -11,8 +12,8 @@ final class KeyboardViewController: UIInputViewController {
     private let input = InputController(makeEngine: { EngineFactory.makeEngine(source: $0) },
                                         currentLexicon: { EngineFactory.lexiconSource() },
                                         currentTrigramLM: { EngineFactory.trigramLMURL() })
-    /// AI 控制器与暂存快照均按需懒创建：控制器 `init` / `loadView` / 冷启动 `viewWillAppear` 阶段不触碰
-    /// `LocalModelCoordinator.shared`、`AppleChoiceModel`、`AppGroup`（`containermanagerd` XPC）或磁盘路径
+    /// AI 控制器与暂存快照均按需懒创建：控制器 `init` / `loadView` / 冷启动 `viewWillAppear` 阶段不为它们触碰
+    /// `LocalModelCoordinator.shared`、`AppleChoiceModel` 或磁盘路径
     private var aiStorage: AIController?
     private var ai: AIController {
         if let existing = aiStorage { return existing }
@@ -500,9 +501,6 @@ final class KeyboardViewController: UIInputViewController {
             guard self.isViewLoaded else { return }
             let landscape = self.traitCollection.verticalSizeClass == .compact
             let unfolded = self.isUnfoldedDisplay
-            if unfolded && !self.hasLoadedSettings {
-                self.ensureSettingsLoaded()
-            }
             self.rootView.landscape = landscape
             self.rootView.unfolded = unfolded
             self.rootView.updateHeight(landscape: landscape, unfolded: unfolded, width: self.view.bounds.width)
@@ -549,7 +547,7 @@ final class KeyboardViewController: UIInputViewController {
             }
         ]
 
-        // 键盘高度由根视图里的内容约束决定；真正的首次键位构建推迟到 viewWillAppear 拿到宿主 traits 与地球键需求后一次完成
+        // 键盘高度由根视图里的内容约束决定；键位等第一次排布（viewWillLayoutSubviews）时再建
         rootView.updateHeight(landscape: false, unfolded: false, width: view.bounds.width)
         KeyboardTrace.event("controller.viewDidLoadDone", "\(KeyboardTrace.ms(since: start))ms")
     }
@@ -565,7 +563,9 @@ final class KeyboardViewController: UIInputViewController {
     private func reloadSettings() {
         let oldAIMode = settings.aiMode
         let oldLocalModelID = settings.localModelID
-        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL)
+        let start = KeyboardTrace.now
+        settings = IMESettings.loadForKeyboard(overrideURL: EngineFactory.keyboardSettingsURL, hasFullAccess: effectiveHasFullAccess)
+        KeyboardTrace.event("settings.read", "\(KeyboardTrace.ms(since: start))ms")
         #if DEBUG && targetEnvironment(simulator)
         if let marker = AppGroup.debugSimulateUnfoldedURL {
             simulatedUnfolded = FileManager.default.fileExists(atPath: marker.path)
@@ -642,10 +642,6 @@ final class KeyboardViewController: UIInputViewController {
         #endif
         let landscape = traitCollection.verticalSizeClass == .compact
         let unfolded = isUnfoldedDisplay
-        if unfolded && !isWarm {
-            // 展开内屏首帧需按用户偏好决定采用两侧分离还是整排布局
-            ensureSettingsLoaded()
-        }
         rootView.landscape = landscape
         rootView.unfolded = unfolded
         rootView.updateHeight(landscape: landscape, unfolded: unfolded, width: view.bounds.width)
@@ -660,8 +656,9 @@ final class KeyboardViewController: UIInputViewController {
             input.keyboardWillAppear()
             syncField(policy: .exactOnlyDeferFallback)
         } else {
-            // 直板机与合盖外屏冷呼出（input.engine == nil, unfolded == false）：
-            // 首帧前零 containermanagerd AppGroup XPC、零磁盘 stat / read、零引擎创建、零宿主 XPC，且只做单次键位构建
+            // 冷呼出（引擎还没建）：首帧前不建引擎、不向宿主要文字，没打完的拼音等首帧之后再恢复。
+            // 设置要重读：同一个控制器可能是收起以后又出现，这期间 App 里可能改过
+            reloadSettings()
             syncField(policy: .deferAll)
         }
         KeyboardTrace.event("appear.willDone",
@@ -684,13 +681,10 @@ final class KeyboardViewController: UIInputViewController {
         DispatchQueue.main.async { [weak self] in
             guard let self, self.isVisible else { return }
             self.appearSetupPending = false
-            let settingsStart = KeyboardTrace.now
-            self.ensureSettingsLoaded()
             let postureChanged = self.rootView.unfolded != self.isUnfoldedDisplay
             if postureChanged {
                 self.rootView.unfolded = self.isUnfoldedDisplay
             }
-            let settingsMs = KeyboardTrace.ms(since: settingsStart)
             if !self.input.isComposing {
                 self.input.keyboardWillAppear()
             }
@@ -712,7 +706,7 @@ final class KeyboardViewController: UIInputViewController {
             let loaderState = self.aiStorage?.localLoader.state ?? .idle
             KeyboardTrace.event(
                 "appear.ready",
-                "+\(KeyboardTrace.ms(since: self.appearStartedAt))ms settings=\(settingsMs)ms engine=\(engineMs)ms ai=\(self.settings.aiMode.rawValue) model=\(loaderState)"
+                "+\(KeyboardTrace.ms(since: self.appearStartedAt))ms engine=\(engineMs)ms ai=\(self.settings.aiMode.rawValue) model=\(loaderState)"
             )
         }
     }
@@ -761,9 +755,6 @@ final class KeyboardViewController: UIInputViewController {
     override func viewWillLayoutSubviews() {
         let landscape = traitCollection.verticalSizeClass == .compact
         let unfolded = isUnfoldedDisplay
-        if unfolded && !hasLoadedSettings {
-            ensureSettingsLoaded()
-        }
         let nineKey = input.isT9ModeActive
         let unfoldedNineKey = unfolded && !landscape && nineKey
         let split = unfolded && !nineKey && settings.splitUnfoldedKeyboard
@@ -974,6 +965,9 @@ final class KeyboardViewController: UIInputViewController {
 
     private func render() {
         guard isViewLoaded else { return }
+        // 画什么键由设置决定（九宫格、双拼、上划小字、分离键盘），所以先读好再画：手机上多为 1 毫秒。
+        // 先按默认设置画、读完再换的话，键帽会闪一下，换键时正按着的那一下也会作废
+        ensureSettingsLoaded()
         let composing = input.isComposing
         let chinese = input.isChineseMode
         let landscape = rootView.landscape
@@ -1015,6 +1009,7 @@ final class KeyboardViewController: UIInputViewController {
         config.nineKey = nineKey
         config.t9SideRailMode = t9RailMode
         config.shuangpin = chinese ? settings.activeShuangpinScheme : nil
+        config.swipeUpSymbols = settings.swipeUpSymbols
         config.isComposing = composing
         rootView.keyboard.apply(config)
         // 新的键面先按旧位置排了一遍：当场布局，免得这一拍里落下的手指按错键
@@ -1138,10 +1133,12 @@ final class KeyboardViewController: UIInputViewController {
                 rootView.t9CandidatePanel.apply(.idle(words: input.idlePredictions), landscape: landscape)
             }
         } else {
+            // 引擎还没建（冷启动首帧）时先不显示：那时只有固定的几个词，马上又会换成按上文联想的
             let showPortraitIdlePredictions = settings.portraitIdleNextWordBar
                 && isIdle
                 && chinese
                 && notice == nil
+                && input.engine != nil
             if showPortraitIdlePredictions {
                 input.refreshIdlePredictions(limit: 16)
                 rootView.toolbar.setIdlePredictions(input.idlePredictions)

@@ -22,6 +22,16 @@ struct InputSettingsView: View {
                 }
                 .disabled(settings.settings.keyboardLayout == .nineKey)
                 .accessibilityIdentifier("picker-pinyinScheme")
+
+                Toggle(isOn: settings.binding(\.swipeUpSymbols)) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("上划输入数字和符号")
+                        Text("关闭后字母键上不再显示数字和符号")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("toggle-swipeUpSymbols")
             } header: {
                 Text("键盘布局")
             } footer: {

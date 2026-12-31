@@ -191,6 +191,74 @@ final class KeyboardSmokeTests: XCTestCase {
         waitForText("你好你ok1.≠_1.5？。")
     }
 
+    /// 关掉「上划输入数字和符号」：字母键和九宫格键上只有字母，最上一行和九宫格的键上划打出来的还是这个键
+    /// （全键盘下面两行划远了会到上一行的键，见 SwipeUpSymbolsTests）；逗号键照样上划出句号
+    func testLetterOnlyKeyCaps() {
+        app.terminate()
+        app.launchEnvironment["HOST_TEST_SWIPE_UP_SYMBOLS"] = "0"
+        app.launchEnvironment["HOST_TEST_AI_MODE"] = "off"
+        app.launch()
+        // 这里会选九宫格、关掉上划：测完重新以 -hostTest 启动一次，设置回到默认，不带进别的测试
+        addTeardownBlock {
+            let app = XCUIApplication()
+            app.launchArguments = ["-hostTest"]
+            app.launch()
+            app.terminate()
+        }
+        focusAndWaitForKeyboard()
+        screenshot("letters-only-idle")
+        type("nihao")
+        let hello = app.buttons["你好"].firstMatch
+        XCTAssertTrue(hello.waitForExistence(timeout: 3))
+        screenshot("letters-only-composing")
+        hello.tap()
+        swipeUpKey("，")
+        waitForText("你好。")
+
+        tap("中文，点按切换到英文")
+        swipeUpKey("q")
+        swipeUpKey("p")
+        waitForText("你好。qp")
+        tap("上档")
+        screenshot("letters-only-uppercase")
+        type("q")
+        waitForText("你好。qpQ")
+        tap("数字")
+        tap("1")
+        waitForText("你好。qpQ1")
+        tap("字母")
+        tap("英文，点按切换到中文")
+
+        XCUIDevice.shared.appearance = .dark
+        Thread.sleep(forTimeInterval: 1)
+        screenshot("letters-only-dark")
+        XCUIDevice.shared.appearance = .light
+
+        // 九宫格：键名里不再有数字，上划 MNO 仍然是这个键（开始打拼音），不会打出 6
+        app.buttons["快捷设置"].firstMatch.tap()
+        let nineKey = app.buttons["九宫格"].firstMatch
+        XCTAssertTrue(nineKey.waitForExistence(timeout: 3))
+        // 面板刚打开时有 0.4 秒不收点按，免得连点误触
+        Thread.sleep(forTimeInterval: 0.6)
+        nineKey.tap()
+        app.buttons["关闭设置"].firstMatch.tap()
+        XCTAssertTrue(key("MNO").waitForExistence(timeout: 3))
+        screenshot("letters-only-nine-key")
+        swipeUpKey("MNO")
+        XCTAssertTrue(key("重输").waitForExistence(timeout: 3), "上划 MNO 没有当成按键")
+        tap("GHI")
+        screenshot("letters-only-nine-key-composing")
+        tap("重输")
+        waitForText("你好。qpQ1")
+
+        XCUIDevice.shared.orientation = .landscapeLeft
+        Thread.sleep(forTimeInterval: 1.5)
+        screenshot("letters-only-nine-key-landscape")
+        tap("中文，点按切换到英文")
+        XCTAssertTrue(key("q").waitForExistence(timeout: 3))
+        screenshot("letters-only-landscape")
+    }
+
     private func syllableChip(_ label: String) -> XCUIElement {
         app.buttons.matching(NSPredicate(format: "label == %@", label)).firstMatch
     }

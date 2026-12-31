@@ -47,6 +47,8 @@ final class KeyboardView: UIView {
         var t9SideRailMode: T9SideRailView.Mode = .empty
         /// 键帽上按这种双拼方案标声母和韵母；全拼、九宫格和英文是 nil
         var shuangpin: IMESettings.ShuangpinScheme?
+        /// 字母键和九宫格键能上划输入数字和符号，键帽上方有小字
+        var swipeUpSymbols = true
         var isComposing = false
     }
 
@@ -149,6 +151,7 @@ final class KeyboardView: UIView {
             || newConfig.showsGlobe != config.showsGlobe
             || newConfig.split != config.split
             || newConfig.nineKey != config.nineKey
+            || newConfig.swipeUpSymbols != config.swipeUpSymbols
             || (newConfig.page != .letters && newConfig.chineseMode != config.chineseMode)
         let nineKeyComposingChanged = !structuralRowsChanged
             && newConfig.nineKey
@@ -189,12 +192,12 @@ final class KeyboardView: UIView {
             let sampleBounds = bounds.width > 0 && bounds.height > 0
                 ? bounds
                 : CGRect(x: 0, y: 0, width: 390, height: 216)
-            let updatedSpecs = KeyboardGeometry.layoutNineKey(
+            let updatedSpecs = followingSwipeSetting(KeyboardGeometry.layoutNineKey(
                 page: newConfig.page,
                 showsGlobe: newConfig.showsGlobe,
                 isComposing: newConfig.isComposing,
                 in: sampleBounds
-            ).specs
+            ).specs)
             if updatedSpecs.count == specs.count {
                 specs = updatedSpecs
                 touchTracker.updateKeys(specs: updatedSpecs, frames: keyFrames)
@@ -239,7 +242,7 @@ final class KeyboardView: UIView {
     /// 换一套键：键帽、排布和触摸状态机当场一起换好，不等下一次排布。
     /// 已经排着队的触摸会赶在排布之前派发，那时还用旧页面的排布就会按错键
     private func installSpecs(_ newSpecs: [KeySpec]) {
-        specs = newSpecs
+        specs = followingSwipeSetting(newSpecs)
         while keyViews.count < specs.count {
             let view = KeyView()
             addSubview(view)
@@ -247,6 +250,11 @@ final class KeyboardView: UIView {
         }
         for (i, view) in keyViews.enumerated() { view.isHidden = i >= specs.count }
         arrangeKeys()
+    }
+
+    /// 键位表里的键按「上划输入数字和符号」的设置取舍。换键都经过这里，加了新键位也不会漏
+    private func followingSwipeSetting(_ newSpecs: [KeySpec]) -> [KeySpec] {
+        config.swipeUpSymbols ? newSpecs : newSpecs.map(\.withoutSwipeUpSymbol)
     }
 
     /// 按现在的键位和大小排布所有键，并同步给触摸状态机
@@ -350,6 +358,12 @@ final class KeyboardView: UIView {
         config.shuangpin.flatMap { ShuangpinKeymap.keymap(for: $0)?.keys[String(letter)] }
     }
 
+    /// 键帽上只有一个字母时的字号，和系统拼音键盘一样大（在 iOS 27.3 上量的：竖屏小写 25、大写 22，横屏 22、19）
+    private var plainLetterSize: CGFloat {
+        let lowercase = config.shift == .off
+        return config.landscape ? (lowercase ? 22 : 19) : (lowercase ? 25 : 22)
+    }
+
     private func face(for spec: KeySpec) -> KeyView.Face {
         let small: CGFloat = config.landscape ? 13 : 16
         let large: CGFloat = config.landscape ? 18 : 23
@@ -363,10 +377,10 @@ final class KeyboardView: UIView {
             face.title = config.shift == .off ? String(c) : c.uppercased()
             face.shuangpin = shuangpinKey(for: c)
             if face.shuangpin != nil {
-                face.fontSize = config.landscape ? 14 : 18
+                face.fontSize = subTitle != nil ? (config.landscape ? 14 : 18) : (config.landscape ? 17 : 22)
                 face.subFontSize = config.landscape ? 8.5 : 9.5
             } else {
-                face.fontSize = subTitle != nil ? (config.landscape ? 16 : 22) : large
+                face.fontSize = subTitle != nil ? (config.landscape ? 16 : 22) : plainLetterSize
             }
         case .t9Key(_, let letters):
             face.title = letters
@@ -436,7 +450,7 @@ final class KeyboardView: UIView {
     private func accessibilityTitle(for spec: KeySpec) -> String {
         switch spec.action {
         case .letter(let c): return String(c)
-        case .t9Key(let digit, let letters): return "\(letters)，数字 \(digit)"
+        case .t9Key(let digit, let letters): return spec.swipeUpAction == nil ? letters : "\(letters)，数字 \(digit)"
         case .t9Separator: return config.isComposing ? "分词" : "常用符号"
         case .t9Clear: return "重输"
         case .symbol(let s): return PunctuationMap.label(for: s, chineseMode: config.chineseMode)

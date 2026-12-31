@@ -11,7 +11,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     let preview = KeyPreviewView()
 
     /// 音节栏、候选栏、展开候选网格、符号面板、快捷设置面板均按需懒加载：
-    /// 冷启动唤起键盘时固定处于空闲态（只显示工具栏 + 字母按键区），首帧不创建任何 UIScrollView / UICollectionView / SwiftUI 视图树。
+    /// 冷启动唤起键盘时固定处于空闲态（只显示工具栏 + 按键区），首帧不创建它们的 UIScrollView / UICollectionView / SwiftUI 视图树。
     private(set) var stripIfLoaded: CompositionStripView?
     private(set) var barIfLoaded: CandidateBarView?
     private(set) var gridIfLoaded: CandidateGridView?

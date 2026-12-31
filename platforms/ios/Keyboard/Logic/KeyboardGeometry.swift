@@ -509,6 +509,8 @@ struct KeyboardTouchTracker {
         var lastPoint: CGPoint
         var isSwipedUp: Bool
         var consumed: Bool
+        /// 按下以后滑到过别的键
+        var hasSlid = false
         /// 第几个按下的。`tracked` 是无序的表，连打时要按这个先后提交
         let order: Int
     }
@@ -806,6 +808,9 @@ struct KeyboardTouchTracker {
                     return out
                 }
             }
+        } else if case .letter = spec.action, !state.hasSlid, dy < 0, -dy < swipeUpActivateDistance, -dy >= abs(dx) {
+            // 关掉上划的字母键：按在键帽上沿时指腹往上滚一点不算换键，滑够距离才换到上一行；换过键以后就跟着手指走
+            return out
         }
 
         // 横向或向下滑到别的字符键时换键（带 3pt 边界防抖，避免按在键缝附近轻微晃动时误跳邻键）
@@ -817,6 +822,7 @@ struct KeyboardTouchTracker {
         state.keyIndex = index
         state.anchorPoint = point
         state.isSwipedUp = false
+        state.hasSlid = true
         tracked[id] = state
         out.preview = preview(for: index, swipedUp: false)
         return out

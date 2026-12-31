@@ -185,15 +185,16 @@ final class KeyView: UIView {
         super.layoutSubviews()
         let compact = bounds.height < 36
         if face?.shuangpin != nil {
-            // 从上到下：上划符号、字母、韵母
+            // 从上到下：上划符号（关掉上划时没有，高度让给字母）、字母、韵母
             let top: CGFloat = compact ? 0.5 : 1.5
             let subHeight: CGFloat = compact ? 9 : 12
             let finalsHeight: CGFloat = compact ? 9.5 : 11.5
             let width = max(0, bounds.width - 2)
-            subLabel.frame = CGRect(x: 1, y: top, width: width, height: subHeight)
+            let hasSymbol = face?.subTitle != nil
+            subLabel.frame = hasSymbol ? CGRect(x: 1, y: top, width: width, height: subHeight) : .zero
             let finalsTop = bounds.height - finalsHeight - (compact ? 0.5 : 2)
             shuangpinLabel?.frame = CGRect(x: 1, y: finalsTop, width: width, height: finalsHeight)
-            let letterTop = top + subHeight - 1
+            let letterTop = hasSymbol ? top + subHeight - 1 : top
             label.frame = CGRect(x: 1, y: letterTop, width: width, height: max(0, finalsTop + 1 - letterTop))
         } else if face?.subTitle != nil {
             let subTop: CGFloat = compact ? 1.5 : 2.5

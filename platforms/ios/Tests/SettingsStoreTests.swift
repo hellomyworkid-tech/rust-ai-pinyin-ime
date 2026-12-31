@@ -24,6 +24,7 @@ final class SettingsStoreTests: XCTestCase {
         settings.keyClickSound = false
         settings.haptics = false
         settings.splitUnfoldedKeyboard = false
+        settings.swipeUpSymbols = false
         try settings.save(to: fileURL)   // 目录不存在，要自己建
         XCTAssertEqual(IMESettings.load(from: fileURL), settings)
     }
@@ -133,6 +134,70 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(loaded, store.settings)
     }
 
+    /// 开了完全访问时，键盘的快捷面板直接写同一个文件。App 内存里的还是旧的，不能整份盖回去
+    func testChangeIsMadeOnTheLatestFile() throws {
+        let store = SettingsStore(initial: IMESettings(), read: { .read(from: self.fileURL) }, persist: { try $0.save(to: self.fileURL) })
+        store.update { $0.aiMode = .local }
+        var keyboard = IMESettings.load(from: fileURL)
+        keyboard.inputMode = .nineKey
+        try keyboard.save(to: fileURL)
+
+        store.update { $0.haptics = false }
+        let saved = IMESettings.load(from: fileURL)
+        XCTAssertEqual(saved.inputMode, .nineKey)
+        XCTAssertEqual(saved.aiMode, .local)
+        XCTAssertFalse(saved.haptics)
+        XCTAssertEqual(store.settings, saved)
+    }
+
+    /// 改成的值文件里已经是了：不用写，但界面要跟上
+    func testChangeAlreadyInTheFileOnlyRefreshes() throws {
+        var writes = 0
+        var external = IMESettings()
+        external.inputMode = .nineKey
+        let store = SettingsStore(initial: IMESettings(), read: { external }, persist: { _ in writes += 1 })
+        store.update { $0.keyboardLayout = .nineKey }
+        XCTAssertEqual(writes, 0)
+        XCTAssertEqual(store.settings, external)
+    }
+
+    /// 文件读不出来时以内存里的为准，不能当成默认设置存回去
+    func testUnreadableFileDoesNotResetTheOtherSettings() throws {
+        var initial = IMESettings()
+        initial.inputMode = .shuangpin
+        initial.fuzzy.nL = true
+        let store = SettingsStore(initial: initial, read: { .read(from: self.fileURL) }, persist: { try $0.save(to: self.fileURL) })
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("不是 JSON".utf8).write(to: fileURL)
+        store.reload()
+        XCTAssertEqual(store.settings, initial)
+        store.update { $0.haptics = false }
+        let saved = IMESettings.load(from: fileURL)
+        XCTAssertEqual(saved.inputMode, .shuangpin)
+        XCTAssertTrue(saved.fuzzy.nL)
+        XCTAssertFalse(saved.haptics)
+    }
+
+    /// 每一项都数得到，改成没有值也算；合起来是一个选择的几项一起数
+    func testChangedSettingsAreCounted() throws {
+        var changed = IMESettings()
+        changed.haptics = false
+        changed.fuzzy.nL = true
+        changed.shuangpin = true
+        changed.countEdits(since: IMESettings())
+        XCTAssertEqual(changed.edits, ["haptics": 1, "fuzzy.nL": 1, "keyboardLayout": 1, "shuangpin": 1, "shuangpinScheme": 1])
+        for (id, count) in [("a", 1), (nil, 2)] as [(String?, Int)] {
+            let before = changed
+            changed.localModelID = id
+            changed.countEdits(since: before)
+            XCTAssertEqual(changed.edits["localModelID"], count)
+            XCTAssertEqual(changed.edits["aiMode"], count)
+            XCTAssertEqual(changed.edits["haptics"], 1)
+        }
+        try changed.save(to: fileURL)
+        XCTAssertEqual(IMESettings.load(from: fileURL), changed)
+    }
+
     func testUnchangedValueDoesNotWrite() {
         var writes = 0
         let store = SettingsStore(initial: IMESettings(), persist: { _ in writes += 1 })
@@ -160,6 +225,26 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertNil(store.saveError)
     }
 
+    /// 上一次没存进去的改动，下一次存成功时一起存
+    func testUnsavedChangeIsSavedWithTheNextOne() {
+        var fail = true
+        var file = IMESettings()
+        let store = SettingsStore(initial: IMESettings(), read: { file }, persist: {
+            if fail { throw CocoaError(.fileWriteOutOfSpace) }
+            file = $0
+        })
+        store.update { $0.haptics = false }
+        fail = false
+        store.update { $0.keyClickSound = false }
+        XCTAssertFalse(file.haptics)
+        XCTAssertFalse(file.keyClickSound)
+        // 存进去以后，又以文件里的为准
+        file.inputMode = .nineKey
+        store.update { $0.emojiCandidates = false }
+        XCTAssertEqual(file.inputMode, .nineKey)
+        XCTAssertFalse(file.emojiCandidates)
+    }
+
     func testKeyboardSaveAndLoadPrefersSharedWhenWritableAndCleansOverride() throws {
         let overrideURL = directory.appendingPathComponent("KeyboardContainer/settings_override.json")
         var stale = IMESettings()
@@ -176,7 +261,8 @@ final class SettingsStoreTests: XCTestCase {
         XCTAssertEqual(IMESettings.loadForKeyboard(sharedURL: fileURL, overrideURL: overrideURL), updated)
     }
 
-    func testKeyboardSaveFallsBackToOverrideAndNewerSharedWins() throws {
+    /// 两边各改各的那些情形见 KeyboardSettingsOverrideTests
+    func testKeyboardSaveFallsBackToOverride() throws {
         let fm = FileManager.default
         let roDir = directory.appendingPathComponent("ReadOnlyGroup", isDirectory: true)
         try fm.createDirectory(at: roDir, withIntermediateDirectories: true)
@@ -184,9 +270,7 @@ final class SettingsStoreTests: XCTestCase {
         let overrideURL = directory.appendingPathComponent("KeyboardContainer/settings_override.json")
         defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: roDir.path) }
 
-        let initial = IMESettings()
-        try initial.save(to: roSharedURL)
-        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -20)], ofItemAtPath: roSharedURL.path)
+        try IMESettings().save(to: roSharedURL)
         // 模拟未开启完全访问：共享目录不可写
         try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: roDir.path)
 
@@ -198,28 +282,17 @@ final class SettingsStoreTests: XCTestCase {
 
         XCTAssertTrue(fm.fileExists(atPath: overrideURL.path), "共享目录不可写时应回退写入键盘容器")
         XCTAssertEqual(IMESettings.loadForKeyboard(sharedURL: roSharedURL, overrideURL: overrideURL), fromKeyboard)
-
-        // 随后用户在宿主 App 里修改了设置：共享文件更新时间更晚，应以共享文件为准并清理旧覆盖文件
-        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: roDir.path)
-        var fromApp = IMESettings()
-        fromApp.aiMode = .local
-        fromApp.localModelID = "qwen2.5-0.5b-2026.12.26"
-        fromApp.emojiCandidates = true
-        try fromApp.save(to: roSharedURL)
-        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: 20)], ofItemAtPath: roSharedURL.path)
-
-        XCTAssertEqual(IMESettings.loadForKeyboard(sharedURL: roSharedURL, overrideURL: overrideURL), fromApp)
-        XCTAssertFalse(fm.fileExists(atPath: overrideURL.path), "共享文件更新后应清理过期的本地覆盖文件")
+        XCTAssertEqual(IMESettings.load(from: roSharedURL), IMESettings())
     }
 
     func testSettingsStoreReloadPicksUpExternalKeyboardChanges() throws {
-        let store = SettingsStore(initial: IMESettings(), persist: { try $0.save(to: self.fileURL) })
+        let store = SettingsStore(initial: IMESettings(), read: { .read(from: self.fileURL) }, persist: { try $0.save(to: self.fileURL) })
         var external = IMESettings()
         external.aiMode = .off
         external.emojiCandidates = false
         try external.save(to: fileURL)
 
-        store.reload(using: { IMESettings.load(from: self.fileURL) })
+        store.reload()
         XCTAssertEqual(store.settings, external)
     }
 

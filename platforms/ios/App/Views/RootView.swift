@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct RootView: View {
     enum SectionTab: Hashable {
@@ -58,6 +59,10 @@ struct RootView: View {
             voice.refresh()
             downloads.refresh()
             voiceASRDownloads.refresh()
+        }
+        // 在首页的试打字框里也能打开键盘快捷面板改设置，这时 App 一直在前台
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardDidHideNotification)) { _ in
+            settings.reload()
         }
         .alert("设置没有保存", isPresented: Binding(
             get: { settings.saveError != nil },
