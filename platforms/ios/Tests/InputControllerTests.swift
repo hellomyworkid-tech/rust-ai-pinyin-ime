@@ -235,9 +235,10 @@ final class InputControllerTests: XCTestCase {
         type("a")
         controller.space()  // 上文：你好吗<a>
         controller.backspace()
+        let reads = output.contextReads
         type("b")
         XCTAssertEqual(engine.contexts.last, "你好吗<a")
-        XCTAssertEqual(output.contextReads, 1)
+        XCTAssertEqual(output.contextReads, reads, "点按删除以后本地副本照样能用")
     }
 
     func testMoveCursorWhenIdleAdjustsHostPositionAndInvalidatesContext() {
@@ -275,7 +276,6 @@ final class InputControllerTests: XCTestCase {
 
         XCTAssertTrue(controller.moveCursor(byCharacterOffset: 10))
         XCTAssertEqual(controller.view.cursorBytePos, 5)
-        let callCountAtRightWall = engine.handledKeys.count
         XCTAssertFalse(controller.moveCursor(byCharacterOffset: 1))
         XCTAssertFalse(controller.moveCursor(byCharacterOffset: 2))
     }
@@ -362,6 +362,37 @@ final class InputControllerTests: XCTestCase {
                        [.candidates(10, 10), .candidates(20, 10)])
         XCTAssertFalse(engine.handledKeys.contains(.pageDown), "不翻引擎的页（SW-1）")
         XCTAssertEqual(controller.view.pageIndex, 0)
+    }
+
+    /// 候选列表靠它知道什么时候该回到开头：按键、点音节、撤销删掉的拼音都是新的一批，往后加载和 AI 重排不是
+    func testEachChangeOfThePinyinIsANewBatchOfCandidates() {
+        engine.candidateCount = 25
+        engine.pageSize = 10
+        var last = controller.candidateBatch
+        func assertBatch(isNew: Bool, _ note: String, _ body: () -> Void, line: UInt = #line) {
+            body()
+            XCTAssertEqual(controller.candidateBatch != last, isNew, note, line: line)
+            last = controller.candidateBatch
+        }
+        assertBatch(isNew: true, "打字母") { type("n") }
+        assertBatch(isNew: true, "再打一个，候选一模一样") { type("i") }
+        assertBatch(isNew: false, "往后加载") { controller.loadMoreCandidates() }
+        assertBatch(isNew: true, "退格") { controller.backspace() }
+        assertBatch(isNew: false, "AI 结果到了") { engine.fireAsyncUpdate() }
+        XCTAssertEqual(engine.count(.refreshAfterAI), 1)
+        assertBatch(isNew: true, "点音节") { controller.tapSyllable(at: 0) }
+        assertBatch(isNew: true, "点九键左边的音节") {
+            controller.selectT9Syllable(IMET9Syllable(syllable: "ni", start: 0, end: 2, isLocked: false))
+        }
+        type("ihao")
+        last = controller.candidateBatch
+        assertBatch(isNew: true, "清掉拼音") {
+            controller.backspace()
+            controller.clearBackward()
+            controller.endBackspace()
+        }
+        assertBatch(isNew: true, "撤销，拼音回来了") { controller.acceptUndoOffer() }
+        XCTAssertTrue(controller.isComposing)
     }
 
     func testSpaceAfterLoadingMoreGoesToTheEngineOnPageZero() {

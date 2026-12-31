@@ -67,6 +67,21 @@ final class RustEngineAITests: XCTestCase {
         XCTAssertTrue(view.visibleCandidates.contains { $0.text == "实验" }, "被换下来的原首选还在")
     }
 
+    /// 宿主给的文字里夹着 NUL（C 字符串到它就断了）：用后面离光标近的那段，不是把整段都丢掉
+    func testContextAfterANulCharacterIsUsed() async {
+        var requests: [IMEChoiceRequest] = []
+        let asked = expectation(description: "选词请求")
+        asked.assertForOverFulfill = false
+        engine.onChoiceRequest = { request in
+            requests.append(request)
+            if request.pinyin == "shiyan" { asked.fulfill() }
+        }
+        engine.setContext("前面的话\0" + context)
+        type("shiyan")
+        await fulfillment(of: [asked], timeout: 5)
+        XCTAssertEqual(requests.last?.context, context)
+    }
+
     func testRemovingTheCallbackStopsRequests() async {
         var count = 0
         engine.onChoiceRequest = { _ in count += 1 }

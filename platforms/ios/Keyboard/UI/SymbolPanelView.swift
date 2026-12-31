@@ -6,6 +6,9 @@ protocol SymbolPanelDelegate: AnyObject {
     func symbolPanelDidToggleLock(_ panel: SymbolPanelView)
     func symbolPanelDidTapBack(_ panel: SymbolPanelView)
     func symbolPanelDidTriggerBackspace(_ panel: SymbolPanelView)
+    /// 按住删除键，每隔一小段时间来一次；tick 是第几次，从 0 数起
+    func symbolPanel(_ panel: SymbolPanelView, didRepeatBackspace tick: Int)
+    func symbolPanelDidEndBackspace(_ panel: SymbolPanelView)
     func symbolPanelDidTouchDown(_ panel: SymbolPanelView)
 }
 
@@ -53,7 +56,12 @@ final class SymbolPanelView: UIView, UICollectionViewDataSource, UICollectionVie
     private var slots: [SymbolGridSlot] = []
     private var packedWidth: CGFloat = 0
     private var packedLandscape = false
-    private var repeatTimer: Timer?
+    private lazy var backspaceRepeater = BackspaceRepeater { [weak self] tick in
+        guard let self else { return }
+        self.delegate?.symbolPanel(self, didRepeatBackspace: tick)
+    }
+    /// 按下删除键通知过，还没有通知抬起
+    private var isDeleting = false
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -138,13 +146,13 @@ final class SymbolPanelView: UIView, UICollectionViewDataSource, UICollectionVie
 
     override var isHidden: Bool {
         didSet {
-            if isHidden { stopRepeating() }
+            if isHidden { endBackspace() }
         }
     }
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window == nil { stopRepeating() }
+        if window == nil { endBackspace() }
     }
 
     func apply(_ newState: State, force: Bool = false) {
@@ -296,24 +304,20 @@ final class SymbolPanelView: UIView, UICollectionViewDataSource, UICollectionVie
 
     @objc private func backspaceTouchDown() {
         delegate?.symbolPanelDidTouchDown(self)
+        isDeleting = true
         delegate?.symbolPanelDidTriggerBackspace(self)
-        stopRepeating()
-        repeatTimer = Timer.scheduledTimer(withTimeInterval: KeyboardView.repeatDelay, repeats: false) { [weak self] _ in
-            guard let self else { return }
-            self.repeatTimer = Timer.scheduledTimer(withTimeInterval: KeyboardView.repeatInterval, repeats: true) { [weak self] _ in
-                guard let self else { return }
-                self.delegate?.symbolPanelDidTriggerBackspace(self)
-            }
-        }
+        backspaceRepeater.start()
     }
 
     @objc private func backspaceTouchEnd() {
-        stopRepeating()
+        endBackspace()
     }
 
-    private func stopRepeating() {
-        repeatTimer?.invalidate()
-        repeatTimer = nil
+    private func endBackspace() {
+        backspaceRepeater.stop()
+        guard isDeleting else { return }
+        isDeleting = false
+        delegate?.symbolPanelDidEndBackspace(self)
     }
 
     // MARK: - UICollectionView

@@ -30,6 +30,19 @@ final class ShuangpinTests: XCTestCase {
         XCTAssertEqual(IMESettings.load(from: url), IMESettings())
     }
 
+    /// 键位提示默认显示，旧版存的设置里没有这一项也一样；关掉以后存得住，双拼还是双拼
+    func testHintsAreOnByDefaultAndCanBeTurnedOff() throws {
+        XCTAssertTrue(IMESettings().shuangpinHints)
+        func decode(_ json: String) throws -> IMESettings { try JSONDecoder().decode(IMESettings.self, from: Data(json.utf8)) }
+        XCTAssertTrue(try decode(#"{"shuangpin": true}"#).shuangpinHints)
+        XCTAssertTrue(try decode(#"{"shuangpinHints": 0.5}"#).shuangpinHints)
+        XCTAssertFalse(try decode(#"{"shuangpinHints": false}"#).shuangpinHints)
+        var settings = xiaohe
+        settings.shuangpinHints = false
+        XCTAssertEqual(try JSONDecoder().decode(IMESettings.self, from: JSONEncoder().encode(settings)), settings)
+        XCTAssertEqual(settings.activeShuangpinScheme, .xiaohe)
+    }
+
     /// 双拼只管 26 键：去九宫格再回来，还是双拼
     func testNineKeyLeavesTheSchemeAlone() {
         var settings = xiaohe
@@ -190,7 +203,8 @@ final class ShuangpinTests: XCTestCase {
 
     /// 26 个字母键都标上，每种宽度的手机上都放得下；字母、上划符号、韵母互不重叠
     func testKeyCapsShowInitialsAndFinals() throws {
-        for (size, landscape, split) in [(CGSize(width: 375, height: 216), false, false), (CGSize(width: 390, height: 216), false, false),
+        for (size, landscape, split) in [(CGSize(width: 320, height: 216), false, false),
+                                         (CGSize(width: 375, height: 216), false, false), (CGSize(width: 390, height: 216), false, false),
                                          (CGSize(width: 440, height: 224), false, false), (CGSize(width: 667, height: 160), true, false),
                                          (CGSize(width: 844, height: 160), true, false), (CGSize(width: 669, height: 208), false, true)] {
             let keyboard = KeyboardView(frame: CGRect(origin: .zero, size: size))

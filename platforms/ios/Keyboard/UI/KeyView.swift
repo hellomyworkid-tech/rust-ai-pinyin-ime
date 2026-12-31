@@ -134,9 +134,11 @@ final class KeyView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func configure(_ newFace: Face, accessibilityLabel: String, accessibilityHint: String? = nil) {
+    func configure(_ newFace: Face, accessibilityLabel: String, accessibilityHint: String? = nil,
+                   accessibilityValue: String? = nil) {
         self.accessibilityLabel = accessibilityLabel
         self.accessibilityHint = accessibilityHint
+        self.accessibilityValue = accessibilityValue
         guard newFace != face else { return }
         let layoutChanged = (newFace.subTitle != nil) != (face?.subTitle != nil)
             || (newFace.shuangpin != nil) != (face?.shuangpin != nil)
@@ -173,8 +175,9 @@ final class KeyView: UIView {
         let new = UILabel()
         new.textAlignment = .center
         new.adjustsFontSizeToFitWidth = true
-        // 375 点宽的手机上「iang uang」要缩到七成多；窄体字越小字距越宽，不是按比例缩的
-        new.minimumScaleFactor = 0.7
+        // 375 点宽的手机上「iang uang」要缩到七成多；窄体字越小字距越宽，不是按比例缩的。
+        // 开了「放大显示」的手机只有 320 点宽，要缩到六成，每一点也大两成，看上去和 375 点宽的差不多
+        new.minimumScaleFactor = 0.6
         new.baselineAdjustment = .alignCenters
         new.alpha = isTrackpadDimmed ? 0 : 1
         addSubview(new)

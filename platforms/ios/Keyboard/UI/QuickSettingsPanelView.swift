@@ -806,7 +806,8 @@ private final class OpenAppRowButton: UIControl {
             subtitleLabel.frame = CGRect(x: subX, y: 0, width: subW, height: bounds.height)
         } else {
             titleLabel.adjustsFontSizeToFitWidth = true
-            titleLabel.minimumScaleFactor = 0.8
+            // 手机开了「放大显示」（320 点宽）时，八成还差一点
+            titleLabel.minimumScaleFactor = 0.7
             titleLabel.frame = CGRect(x: titleX, y: 0, width: availableText, height: bounds.height)
             subtitleLabel.frame = .zero
         }

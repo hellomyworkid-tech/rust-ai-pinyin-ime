@@ -14,6 +14,7 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
     private let settingsButton = SafeHitButton(type: .system)
     private let statusLabel = UILabel()
     private let restoreOriginalButton = SafeHitButton(type: .system)
+    private let undoDeletionButton = SafeHitButton(type: .system)
     private let heldVoiceButton = SafeHitButton(type: .system)
     private let voiceButton = SafeHitButton(type: .system)
     private let splitButton = SafeHitButton(type: .system)
@@ -21,6 +22,7 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
 
     var onToggleSettings: (() -> Void)?
     var onRestoreOriginal: (() -> Void)?
+    var onUndoDeletion: (() -> Void)?
     var onRestoreHeldVoice: (() -> Void)?
     var onToggleVoice: (() -> Void)?
     var onToggleSplit: (() -> Void)?
@@ -32,6 +34,7 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
 
     private var isPanelOpen = false
     private var showsRestoreOriginal = false
+    private var showsUndoDeletion = false
     private var showsHeldVoice = false
     private var showsVoiceButton = false
     private var isVoiceActive = false
@@ -54,6 +57,20 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
     private var predictionRevision: UInt64 = 0
     private var scrollInteracting = false
 
+    /// 选完词以后多久之内不接点按
+    static let touchLockout: TimeInterval = 0.3
+    private var touchesIgnoredUntil: TimeInterval = 0
+
+    /// 选完词，候选栏的位置上马上换成这条工具条。紧跟着的一下多半是连点候选，不能点到设置、麦克风或联想词
+    func ignoreTouchesAfterPick() {
+        touchesIgnoredUntil = CACurrentMediaTime() + Self.touchLockout
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard let hit = super.hitTest(point, with: event) else { return nil }
+        return CACurrentMediaTime() < touchesIgnoredUntil ? self : hit
+    }
+
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
     }
@@ -73,6 +90,8 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
 
         setUpPill(restoreOriginalButton, title: "还原原文", label: "还原语音原文", identifier: "voiceRestoreOriginalButton")
         restoreOriginalButton.addAction(UIAction { [weak self] _ in self?.onRestoreOriginal?() }, for: .touchUpInside)
+        setUpPill(undoDeletionButton, title: "撤销删除", label: "撤销删除", identifier: "undoDeletionButton")
+        undoDeletionButton.addAction(UIAction { [weak self] _ in self?.onUndoDeletion?() }, for: .touchUpInside)
         setUpPill(heldVoiceButton, title: "恢复语音", label: "恢复未上屏的语音", identifier: "voiceRestoreHeldButton")
         heldVoiceButton.addAction(UIAction { [weak self] _ in self?.onRestoreHeldVoice?() }, for: .touchUpInside)
 
@@ -100,7 +119,7 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
-    /// 麦克风左边的胶囊按钮：「还原原文」和「恢复语音」用同一个位置，不会同时出现
+    /// 麦克风左边的胶囊按钮：「还原原文」「撤销删除」「恢复语音」用同一个位置，不会同时出现
     private func setUpPill(_ button: SafeHitButton, title: String, label: String, identifier: String) {
         button.setTitle(title, for: .normal)
         button.titleLabel?.font = .systemFont(ofSize: 12.5, weight: .medium)
@@ -145,6 +164,13 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
     }
 
     /// 和「还原原文」不同，旁边的下一词联想照常显示
+    func setUndoDeletionVisible(_ visible: Bool) {
+        guard visible != showsUndoDeletion else { return }
+        showsUndoDeletion = visible
+        applyAppearance()
+    }
+
+    /// 旁边的下一词联想同样照常显示
     func setHeldVoiceVisible(_ visible: Bool) {
         guard visible != showsHeldVoice else { return }
         showsHeldVoice = visible
@@ -301,11 +327,12 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
         scroll.setContentOffset(.zero, animated: false)
     }
 
+    private var showsNotice: Bool { !isPanelOpen && !showsRestoreOriginal && notice != nil }
+
     private func updateMiddleVisibility() {
-        let showNotice = !isPanelOpen && !showsRestoreOriginal && notice != nil
-        let showPredictions = !isPanelOpen && !showsRestoreOriginal && !showNotice && !idlePredictions.isEmpty
-        statusLabel.isHidden = showNotice || showPredictions
-        noticeBar?.isHidden = !showNotice
+        let showPredictions = !isPanelOpen && !showsRestoreOriginal && !showsNotice && !idlePredictions.isEmpty
+        statusLabel.isHidden = showsNotice || showPredictions
+        noticeBar?.isHidden = !showsNotice
         predictionScrollView?.isHidden = !showPredictions
     }
 
@@ -315,6 +342,7 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
             settingsButton.accessibilityLabel = "返回键盘"
 
             restoreOriginalButton.isHidden = true
+            undoDeletionButton.isHidden = true
             heldVoiceButton.isHidden = true
             voiceButton.isHidden = true
             splitButton.isHidden = true
@@ -336,6 +364,7 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
             settingsButton.accessibilityLabel = "快捷设置"
 
             restoreOriginalButton.isHidden = !showsRestoreOriginal
+            undoDeletionButton.isHidden = !showsUndoDeletion
             heldVoiceButton.isHidden = !showsHeldVoice
             voiceButton.isHidden = !showsVoiceButton
             if showsVoiceButton {
@@ -420,7 +449,7 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
         } else {
             voiceButton.frame = .zero
         }
-        for pill in [restoreOriginalButton, heldVoiceButton] {
+        for pill in [restoreOriginalButton, undoDeletionButton, heldVoiceButton] {
             guard !pill.isHidden else {
                 pill.frame = .zero
                 continue
@@ -447,9 +476,11 @@ final class IdleToolbarView: UIView, UIScrollViewDelegate {
         statusLabel.frame = middleRect
         let pillH = max(24, min(32, bounds.height - 10))
         let pillY = floor((bounds.height - pillH) / 2)
-        if let noticeBar, !noticeBar.isHidden {
-            noticeBar.frame = CGRect(x: middleRect.minX, y: pillY,
-                                     width: min(middleRect.width, noticeBar.fittingWidth), height: pillH)
+        if let noticeBar, showsNotice {
+            // 旁边的按钮占了地方、怎么也放不下时先收起来，按钮没了再出来
+            let width = noticeBar.fit(middleRect.width)
+            noticeBar.isHidden = width == nil
+            noticeBar.frame = CGRect(x: middleRect.minX, y: pillY, width: width ?? 0, height: pillH)
         }
         if let scroll = predictionScrollView, !scroll.isHidden {
             scroll.frame = middleRect

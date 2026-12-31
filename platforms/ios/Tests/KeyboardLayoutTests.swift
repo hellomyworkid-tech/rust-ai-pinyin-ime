@@ -121,6 +121,7 @@ final class KeyboardLayoutTests: XCTestCase {
         XCTAssertTrue(KeySpec(.letter("a")).showsPreview)
         XCTAssertTrue(KeySpec(.symbol(",")).showsPreview)
         XCTAssertTrue(KeySpec(.literal(".")).showsPreview)
+        XCTAssertFalse(KeySpec(.literal("\n")).showsPreview)
         XCTAssertFalse(KeySpec(.space).showsPreview)
         XCTAssertTrue(KeySpec(.shift).isFunctionKey)
         XCTAssertFalse(KeySpec(.space).isFunctionKey)
@@ -642,6 +643,8 @@ final class KeyboardLayoutTests: XCTestCase {
     func testQuickSettingsPanelAndUnfoldedNineKeyRootViewLayout() {
         // 1) 快捷设置面板第三行：左侧全拼/双拼/九宫格分段 + 右侧打开 AI 拼音入口，在直板竖屏与 Duo 展开态下均不重叠
         for (size, isUnfolded, layoutMode) in [
+            (CGSize(width: 320, height: 216), false, IMESettings.KeyboardLayoutMode.qwerty),
+            (CGSize(width: 375, height: 216), false, IMESettings.KeyboardLayoutMode.qwerty),
             (CGSize(width: 390, height: 216), false, IMESettings.KeyboardLayoutMode.qwerty),
             (CGSize(width: 390, height: 216), false, IMESettings.KeyboardLayoutMode.nineKey),
             (CGSize(width: 951, height: 208), true, IMESettings.KeyboardLayoutMode.qwerty),
@@ -670,6 +673,11 @@ final class KeyboardLayoutTests: XCTestCase {
                 XCTAssertLessThan(segmentContainer.frame.maxX, openBtn.frame.minX)
                 XCTAssertTrue(panel.bounds.insetBy(dx: -0.5, dy: -0.5).contains(segmentContainer.frame))
                 XCTAssertTrue(panel.bounds.insetBy(dx: -0.5, dy: -0.5).contains(openBtn.frame))
+                openBtn.layoutIfNeeded()
+                for label in openBtn.subviews.compactMap({ $0 as? UILabel }) where !label.isHidden {
+                    XCTAssertGreaterThanOrEqual(label.frame.width, label.intrinsicContentSize.width * label.minimumScaleFactor,
+                                                "\(size.width) 点宽放不下「\(label.text ?? "")」")
+                }
             }
 
             if isUnfolded {
@@ -1015,7 +1023,7 @@ final class KeyboardLayoutTests: XCTestCase {
         let lexicon = [LexiconCatalog.current], model = ModelCatalog.all[0]
         let notices: [KeyboardNotice] = [.noLexicon, .basicLexicon, .update(lexicon: lexicon, model: nil),
                                          .update(lexicon: [], model: model), .update(lexicon: lexicon, model: model)]
-        for width in [375, 390, 393, 402, 420, 430, 440] as [CGFloat] {
+        for width in [320, 375, 390, 393, 402, 420, 430, 440] as [CGFloat] {
             let toolbar = IdleToolbarView(frame: CGRect(x: 0, y: 0, width: width, height: 50))
             toolbar.setVoiceControl(visible: true, active: false)
             for notice in notices {
@@ -1027,11 +1035,47 @@ final class KeyboardLayoutTests: XCTestCase {
                 let message = try XCTUnwrap(controls.first { $0.accessibilityIdentifier == "keyboardNotice" })
                 let close = try XCTUnwrap(controls.first { $0.accessibilityIdentifier == "keyboardNoticeClose" })
                 let label = try XCTUnwrap(message.subviews.compactMap { $0 as? UILabel }.first)
-                XCTAssertEqual(label.text, notice.text)
+                // 开了「放大显示」的手机用短的，其余都放得下全文；读屏念的一直是全文
+                XCTAssertFalse(bar.isHidden)
+                XCTAssertEqual(label.text, width == 320 ? notice.shortText : notice.text)
+                XCTAssertEqual(message.accessibilityLabel, notice.text)
                 XCTAssertGreaterThanOrEqual(label.frame.width, label.intrinsicContentSize.width * label.minimumScaleFactor,
-                                            "\(width) 点宽放不下「\(notice.text)」")
+                                            "\(width) 点宽放不下「\(label.text ?? "")」")
                 XCTAssertEqual(close.isHidden, !notice.isDismissible)
                 XCTAssertLessThanOrEqual(label.frame.maxX, notice.isDismissible ? close.frame.minX : bar.bounds.maxX)
+            }
+        }
+    }
+
+    /// 旁边多出「撤销删除」「恢复语音」时，提示换成短的；放不下就先收起来，不露半句话。按钮没了，全文回来
+    func testNoticeMakesRoomForTheButtonsNextToIt() throws {
+        for width in [320, 375, 390, 402, 440] as [CGFloat] {
+            let toolbar = IdleToolbarView(frame: CGRect(x: 0, y: 0, width: width, height: 50))
+            toolbar.setVoiceControl(visible: true, active: false)
+            for notice in [.basicLexicon, .update(lexicon: [LexiconCatalog.current], model: ModelCatalog.all[0])] as [KeyboardNotice] {
+                toolbar.setNotice(notice)
+                func check(_ note: String) throws -> String? {
+                    toolbar.layoutIfNeeded()
+                    let bar = try XCTUnwrap(toolbar.noticeBar)
+                    guard !bar.isHidden else { return nil }
+                    bar.layoutIfNeeded()
+                    let label = try XCTUnwrap(bar.subviews.flatMap(\.subviews).compactMap { $0 as? UILabel }.first)
+                    XCTAssertGreaterThanOrEqual(label.frame.width, label.intrinsicContentSize.width * label.minimumScaleFactor, "\(width) \(note)")
+                    let next = toolbar.subviews.filter { $0 is UIButton && !$0.isHidden && $0.frame.minX > bar.frame.minX }.map(\.frame.minX).min()
+                    XCTAssertLessThan(bar.frame.maxX, try XCTUnwrap(next), "\(width) \(note)")
+                    return label.text
+                }
+                let alone = try check("只有提示")
+                XCTAssertNotNil(alone)
+                toolbar.setUndoDeletionVisible(true)
+                let one = try check("有「撤销删除」")
+                XCTAssertEqual(one == nil, width == 320, "\(width)")
+                if width == 390 { XCTAssertEqual(one, notice.shortText) }
+                toolbar.setHeldVoiceVisible(true)
+                _ = try check("再加「恢复语音」")
+                toolbar.setHeldVoiceVisible(false)
+                toolbar.setUndoDeletionVisible(false)
+                XCTAssertEqual(try check("按钮没了"), alone)
             }
         }
     }

@@ -28,10 +28,13 @@ final class KeyPreviewView: UIView {
         fatalError("init(coder:) has not been implemented")
     }
 
-    /// keyFrame 是按键在父视图坐标里的框
-    func show(title: String, above keyFrame: CGRect) {
+    /// keyFrame 是按键在父视图坐标里的框。isHint：不是放大的键面，是几个字的说明，字小一些，气泡随文字变宽
+    func show(title: String, above keyFrame: CGRect, isHint: Bool = false) {
         guard let container = superview else { return }
-        let balloonWidth = keyFrame.width + 22
+        let font = isHint ? .systemFont(ofSize: 15, weight: .medium)
+            : KeyTypography.font(ofSize: 32, weight: .regular, for: title)
+        let textWidth = isHint ? ceil((title as NSString).size(withAttributes: [.font: font]).width) : 0
+        let balloonWidth = max(keyFrame.width, textWidth) + 22
         let balloonHeight = min(keyFrame.height * 1.15, 54)
         var balloon = CGRect(x: keyFrame.midX - balloonWidth / 2, y: keyFrame.minY - balloonHeight - 6,
                              width: balloonWidth, height: balloonHeight)
@@ -50,7 +53,7 @@ final class KeyPreviewView: UIView {
         path.append(UIBezierPath(rect: neck))
         shape.path = path.cgPath
         shape.shadowPath = path.cgPath
-        label.font = KeyTypography.font(ofSize: 32, weight: .regular, for: title)
+        label.font = font
         label.text = title
         label.frame = local(balloon).insetBy(dx: 2, dy: 2)
         isHidden = false

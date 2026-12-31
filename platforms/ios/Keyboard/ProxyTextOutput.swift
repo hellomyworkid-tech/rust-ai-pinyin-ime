@@ -18,6 +18,14 @@ final class ProxyTextOutput: TextOutput {
         MainActor.assumeIsolated { controller?.textDocumentProxy.documentContextAfterInput }
     }
 
+    var selectedText: String? {
+        MainActor.assumeIsolated { controller?.textDocumentProxy.selectedText }
+    }
+
+    func restoreText(_ text: String) {
+        MainActor.assumeIsolated { controller?.textDocumentProxy.insertText(text) }
+    }
+
     func insertText(_ text: String) {
         MainActor.assumeIsolated {
             willInsert?()

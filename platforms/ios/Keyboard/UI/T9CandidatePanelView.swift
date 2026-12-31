@@ -16,7 +16,7 @@ protocol T9CandidatePanelDelegate: AnyObject {
 final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollectionViewDelegateFlowLayout {
     enum Content: Equatable {
         case idle(words: [String])
-        case composing(candidates: [IMECandidate], hasMore: Bool, syllables: [IMET9Syllable])
+        case composing(candidates: [IMECandidate], batch: Int, hasMore: Bool, syllables: [IMET9Syllable])
     }
 
     weak var delegate: T9CandidatePanelDelegate?
@@ -35,6 +35,28 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
     private var idleTouch: (item: Int, word: String)?
     /// 空闲态按住期间暂存的后续 `.idle` 更新，松手后再应用
     private var deferredContent: (Content, Bool)?
+    private lazy var use = CandidateListUse(isAwayFromStart: { [weak self] in
+        guard let self, !self.isHidden else { return false }
+        return self.collectionView.contentOffset.y > self.rowHeight / 2
+    }, report: { [weak self] inUse in
+        guard let self else { return }
+        self.delegate?.t9CandidatePanel(self, isTouchingCandidate: inUse)
+    })
+    private var touchesIgnoredUntil: TimeInterval = 0
+
+    override var isHidden: Bool {
+        didSet { if isHidden, !oldValue { use.reset() } }
+    }
+
+    /// 选完词，候选的位置上马上换成联想词。紧跟着的一下多半是连点候选，不能多打一个词
+    func ignoreTouchesAfterPick() {
+        touchesIgnoredUntil = CACurrentMediaTime() + IdleToolbarView.touchLockout
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard let hit = super.hitTest(point, with: event) else { return nil }
+        return CACurrentMediaTime() < touchesIgnoredUntil ? self : hit
+    }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -91,8 +113,8 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
         guard newContent != content || newLandscape != landscape else { return }
         let shouldResetScroll: Bool
         switch (content, newContent) {
-        case (.composing(let oldCands, _, _), .composing(let newCands, _, _)):
-            shouldResetScroll = oldCands.first != newCands.first
+        case (.composing(let oldCands, let oldBatch, _, _), .composing(let newCands, let newBatch, _, _)):
+            shouldResetScroll = oldBatch != newBatch || oldCands.first != newCands.first
         case (.idle(let oldWords), .idle(let newWords)):
             shouldResetScroll = oldWords.first != newWords.first
         default:
@@ -104,14 +126,12 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
         switch newContent {
         case .idle:
             syllableRail.apply(.empty, landscape: newLandscape)
-        case .composing(_, _, let syllables):
+        case .composing(_, _, _, let syllables):
             syllableRail.apply(syllables.isEmpty ? .empty : .syllables(syllables), landscape: newLandscape)
         }
         pack()
         collectionView.reloadData()
-        if shouldResetScroll {
-            collectionView.setContentOffset(.zero, animated: false)
-        }
+        if shouldResetScroll { use.restart(collectionView) }
     }
 
     private func updateBorderColor() {
@@ -160,7 +180,7 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
             needed = words.map { word in
                 ceil((word as NSString).size(withAttributes: [.font: font]).width) + 18
             }
-        case .composing(let candidates, _, _):
+        case .composing(let candidates, _, _, _):
             needed = candidates.map { CandidateCell.width(for: $0, isFirst: true, landscape: landscape) }
         }
         let spans = GridPacking.spans(neededWidths: needed, unit: unit, columns: cols)
@@ -170,7 +190,7 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
     private var itemCount: Int {
         switch content {
         case .idle(let words): return words.count
-        case .composing(let candidates, _, _): return candidates.count
+        case .composing(let candidates, _, _, _): return candidates.count
         }
     }
 
@@ -188,7 +208,7 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
                 if indexPath.item < words.count {
                     gridCell.configureWord(words[indexPath.item], landscape: landscape)
                 }
-            case .composing(let candidates, _, _):
+            case .composing(let candidates, _, _, _):
                 if indexPath.item < candidates.count {
                     gridCell.configure(candidates[indexPath.item], isFirst: indexPath.item == 0, landscape: landscape)
                 }
@@ -218,7 +238,7 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
         case .idle(let words):
             guard indexPath.item < words.count else { return }
             delegate?.t9CandidatePanel(self, didSelectIdleWord: words[indexPath.item])
-        case .composing(let candidates, _, _):
+        case .composing(let candidates, _, _, _):
             guard indexPath.item < candidates.count else { return }
             delegate?.t9CandidatePanel(self, didSelectCandidateAt: indexPath.item)
         }
@@ -228,7 +248,7 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
         delegate?.t9CandidatePanelDidTouchDown(self)
         switch content {
         case .composing:
-            delegate?.t9CandidatePanel(self, isTouchingCandidate: true)
+            use.press()
         case .idle(let words):
             guard idleTouch == nil, indexPath.item < words.count else { return }
             idleTouch = (indexPath.item, words[indexPath.item])
@@ -237,12 +257,8 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
     }
 
     func collectionView(_ collectionView: UICollectionView, didUnhighlightItemAt indexPath: IndexPath) {
-        if case .composing = content {
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                self.delegate?.t9CandidatePanel(self, isTouchingCandidate: false)
-            }
-        }
+        // 取消高亮发生在 didSelect 之前，晚一拍再松开，保证选词先于压着的 AI 刷新
+        if case .composing = content { use.releaseLater() }
         if idleTouch?.item == indexPath.item {
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.idleTouch?.item == indexPath.item else { return }
@@ -256,9 +272,21 @@ final class T9CandidatePanelView: UIView, UICollectionViewDataSource, UICollecti
         }
     }
 
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        use.beginScrolling()
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { use.endScrolling() }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        use.endScrolling()
+    }
+
     func collectionView(_ collectionView: UICollectionView, willDisplay cell: UICollectionViewCell,
                         forItemAt indexPath: IndexPath) {
-        guard case .composing(let candidates, let hasMore, _) = content,
+        guard case .composing(let candidates, _, let hasMore, _) = content,
               hasMore,
               !requestedMore,
               indexPath.item >= candidates.count - columnCount else { return }

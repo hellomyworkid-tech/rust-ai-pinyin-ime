@@ -181,7 +181,8 @@ final class RustEngine: IMEEngine {
     }
 
     func setContext(_ textBeforeCursor: String?) {
-        ime_engine_set_context(handle, textBeforeCursor)
+        // 引擎读到第一个 NUL 就停：文字里真有的话，只给它后面、离光标最近的那一段
+        ime_engine_set_context(handle, textBeforeCursor?.components(separatedBy: "\0").last)
     }
 
     func reset() {

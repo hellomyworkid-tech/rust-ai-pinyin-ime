@@ -7,6 +7,7 @@ import Foundation
 ///   （空格插空格，回车插换行，退格删一个字）。
 /// - 输入中途按标点或数字：先 commitFullSentence 上屏整句，再插入标点或数字。引擎不处理标点。
 /// - 一段输入开始时把上文（最多 64 字）交给 engine.setContext；之后本地维护，不每次按键都去问宿主。
+/// - 删除键在按下时删一个字；手指不抬、接着滑动或按住时做的事见「删除键」一节。
 /// - 引擎始终停在第 0 页：候选「加载更多」用 engine.candidates(from:count:)，不翻引擎的页，
 ///   所以空格上屏的总是用户看到的第一个候选。
 /// - AI 结果到达时，手指正按着候选、已经往后加载了候选、或者展开了候选网格，就先压着，
@@ -29,9 +30,25 @@ final class InputController {
 
     private(set) var view = IMEView.idle
     private(set) var pager = CandidatePager()
+    /// 第几批候选。按键、点音节、选词都算换了一批，列表要回到开头；AI 重排和往后加载的还是同一批
+    private(set) var candidateBatch = 0
     private(set) var context = ContextTracker()
     /// 空闲时滑动空格移光标用的宿主光标位置
     private var hostCursor = HostCursorTracker()
+    /// 删输入框里的文字，并记下删掉的是什么
+    private lazy var eraser = makeEraser()
+    /// 删除键删掉了什么，好放回去
+    private var deletions = DeletionHistory()
+    /// 正按着的删除键在删什么；nil 表示没有按着
+    private var deleteScope: DeleteScope?
+    /// 按着删除键把拼音删完的时刻
+    private var pinyinEndedAt: TimeInterval = 0
+    /// 按着的删除键是从连删的第几下开始删输入框里的文字的
+    private var firstTextTick: Int?
+    /// 这次按着时清空过：抬手以后还要接着清完
+    private var isClearing = false
+    /// 刚用删除键删掉了不少，工具条上给「撤销删除」；再按别的键就收起
+    private var offersUndo = false
     /// 折叠屏展开态九宫格或竖屏空闲下一词条展示的上下文联想 / 高频起手词
     private(set) var idlePredictions: [String] = []
     private var lastIdlePredictionKey: String?
@@ -48,6 +65,8 @@ final class InputController {
 
     /// 状态变了（视图、模式），界面据此重画
     var onChange: (() -> Void)?
+    /// 有话要告诉用户
+    var onNotice: ((String) -> Void)?
     /// 引擎建好时通知外面（接 AI 选词）
     var onEngineCreated: ((IMEEngine) -> Void)?
     /// 旧引擎丢掉了（词库换了），外面据此把 AI 从它身上摘下来；新引擎建好时还会有 onEngineCreated
@@ -58,11 +77,15 @@ final class InputController {
     private var prefersChinese = true
     /// 网址、邮箱、数字等输入框强制从英文开始
     private var forcedEnglish = false
+    /// 这个输入框的回车键是「发送」一类的：单独写进一个换行可能就发出去了
+    private var returnKeySends = false
     private var pendingAIRefresh = false
     /// 刚刚在中文句内英文词/时间后先输出了 `。`：若紧接着提交纯小写域名/后缀/小数位（如 `com`、`rs`、`500`），后置升级为半角 `.`
     private var pendingRetroactiveDot = false
     /// 单调时钟（秒），默认取 `KeyboardTrace.now`；单测可替换以验证耗时统计
     var now: () -> TimeInterval = { KeyboardTrace.now }
+    /// 过一会儿再做；单测可替换
+    var schedule: HostEraser.Schedule = { DispatchQueue.main.asyncAfter(deadline: .now() + $0, execute: $1) }
     private var latencyStats = KeyboardTrace.KeystrokeLatencyStats()
     /// 最近一次触发异步 AI 重排的按键完成时刻；AI 结果返回或输入结束时清空
     private var aiRequestedAt: TimeInterval?
@@ -138,8 +161,9 @@ final class InputController {
         let keysChanged = settings.keyboardLayout != newSettings.keyboardLayout
             || settings.activeShuangpinScheme != newSettings.activeShuangpinScheme
         settings = newSettings
-        if keysChanged, isComposing {
-            resetComposition()
+        if keysChanged {
+            if isComposing { resetComposition() }
+            deletions.dropPinyin()
         }
         engine?.apply(newSettings)
     }
@@ -195,6 +219,10 @@ final class InputController {
     /// 若同一输入框有暂存的未完成组合快照且不强制英文，则恢复该组合继续选字
     func beginField(_ traits: FieldTraits, restoring snapshot: String? = nil) {
         resetComposition()
+        deletions.removeAll()
+        offersUndo = false
+        eraser.reset()
+        returnKeySends = traits.returnKeyType != .default
         context.invalidate()
         hostCursor = HostCursorTracker()
         idlePredictions = []
@@ -230,6 +258,7 @@ final class InputController {
     func hostTextDidChange() {
         let correction = hostCursor.hostDidChange(at: now(), read: readHostCursorContext)
         if correction != 0 { output?.adjustTextPosition(byCharacterOffset: correction) }
+        eraser.hostDidChange()
         context.invalidate()
         lastIdlePredictionKey = nil
         idlePredictionGeneration &+= 1
@@ -268,6 +297,7 @@ final class InputController {
             return
         }
         let engine = ensureEngine()
+        deletions.dropPinyin()
         if !engine.isComposing { prepareContext(for: engine) }
         let start = now()
         let result: IMEResult
@@ -292,6 +322,7 @@ final class InputController {
     /// 九宫格音节筛选栏点选音节（锁定 / 再次点选解锁）
     func selectT9Syllable(_ option: IMET9Syllable) {
         guard let engine, engine.isComposing else { return }
+        deletions.dropPinyin()
         let result = engine.selectT9Syllable(option.syllable, start: option.start, end: option.end)
         aiRequestedAt = engine.aiPending ? now() : nil
         lastKeyRequestedAI = engine.aiPending
@@ -301,6 +332,7 @@ final class InputController {
     /// 九宫格「重输」键：一键清空当前未上屏组合
     func clearComposition() {
         guard isComposing else { return }
+        deletions.dropPinyin()
         resetComposition()
     }
 
@@ -345,6 +377,8 @@ final class InputController {
     /// 结合当前光标前上文刷新空闲态下一词联想列表（仅在空闲下一词展示区可见时按需调用，不增加普通直板机开销）
     func refreshIdlePredictions(limit: Int = 24, force: Bool = false) {
         activeIdlePredictionLimit = limit
+        // 光标正停在左边一格，马上移回来，那时会再刷新
+        guard !eraser.isLooking else { return }
         guard let engine else {
             if idlePredictions.isEmpty {
                 idlePredictions = Self.defaultStarterWords(limit: limit)
@@ -383,6 +417,7 @@ final class InputController {
             return
         }
         let engine = ensureEngine()
+        deletions.dropPinyin()
         if !engine.isComposing { prepareContext(for: engine) }
         let start = now()
         let result = engine.handle(.character(letter))
@@ -458,10 +493,6 @@ final class InputController {
         send(.enter) { insert("\n") }
     }
 
-    func backspace() {
-        send(.backspace) { deleteBackward() }
-    }
-
     /// 空格触控板左右移动光标：
     /// - 正在拼音组合时按音节左右移动拼音光标（方便滑动定位要改写的音节），到达首尾边界后立即停止，避免无意义的重复解码与触感抖动；
     /// - 空闲时按完整的字移动宿主输入框光标（不停在表情中间），并作废本地上文缓存以便下次输入重新读取新光标处的上文。
@@ -470,6 +501,7 @@ final class InputController {
     func moveCursor(byCharacterOffset offset: Int) -> Bool {
         guard offset != 0 else { return false }
         if let engine, engine.isComposing {
+            deletions.dropPinyin()
             let key: IMEKey = offset < 0 ? .cursorLeft : .cursorRight
             var moved = false
             for _ in 0..<abs(offset) {
@@ -496,6 +528,7 @@ final class InputController {
             }
             return moved
         }
+        forgetDeletions()
         let hostOffset = hostCursor.move(steps: offset, at: now(), read: readHostCursorContext)
         guard hostOffset != 0 else { return false }
         output?.adjustTextPosition(byCharacterOffset: hostOffset)
@@ -506,6 +539,7 @@ final class InputController {
 
     func toggleLanguage() {
         pendingRetroactiveDot = false
+        deletions.dropPinyin()
         let engine = ensureEngine()
         let wasEnglish = engine.isEnglishMode
         apply(engine.handle(.toggleChineseEnglish))
@@ -517,11 +551,13 @@ final class InputController {
     /// 点选候选，index 是 pager.candidates 里的下标（不一定等于引擎的全局下标，见 CandidatePager）
     func selectCandidate(at index: Int) {
         guard let engine, engine.isComposing, let globalIndex = pager.engineIndex(at: index) else { return }
+        deletions.dropPinyin()
         apply(engine.selectCandidate(at: globalIndex))
     }
 
     func tapSyllable(at index: Int) {
         guard let engine, engine.isComposing else { return }
+        deletions.dropPinyin()
         let result = engine.tapSyllable(at: index)
         aiRequestedAt = engine.aiPending ? now() : nil
         lastKeyRequestedAI = engine.aiPending
@@ -547,13 +583,264 @@ final class InputController {
         return true
     }
 
+    // MARK: - 删除键
+    //
+    // 按下时删一个字。手指不抬：
+    // - 按住：过一会儿开始连删，越按越快；
+    // - 左滑：每滑一小段多删一个字，往回滑一个一个放回来；
+    // - 上滑再松开：清空；下滑再松开：撤销最近一次删除。
+    // 按下时在打拼音的，滑动和清空只动拼音；按住的把拼音删完要停一下，才接着删前面的文字。
+
+    private enum DeleteScope {
+        case pinyin, text
+    }
+
+    /// 上滑一次最多清掉光标前这么多字
+    static let maxClear = 1000
+    /// 按住或滑动删掉这么多字以上，才在工具条上给「撤销删除」
+    static let minUndoOffer = 10
+    /// 按着删除键把拼音删完以后，停这么久再往前删文字
+    static let pauseAfterPinyin: TimeInterval = 0.45
+
+    /// 可以撤销的删除，工具条上显示用
+    enum UndoOffer: Equatable {
+        case clearedPinyin
+        case clearedText
+        case deleted(Int)
+    }
+
+    /// 键盘为了看前面还有什么字，暂时移开了光标
+    var isLookingBack: Bool { eraser.isLooking }
+
+    /// 按下删除键
+    func backspace() {
+        deletions.begin()
+        firstTextTick = nil
+        isClearing = false
+        offersUndo = false
+        if isComposing {
+            deleteScope = .pinyin
+            deletePinyin()
+        } else {
+            deleteScope = .text
+            send(.backspace) {
+                pendingRetroactiveDot = false
+                hostCursor.invalidate()
+                context.didDeleteBackward()
+                eraser.press()
+            }
+        }
+    }
+
+    /// 按住删除键，每隔一小段时间来一次；tick 是第几次，从 0 数起
+    func repeatBackspace(tick: Int) {
+        guard let scope = deleteScope else { return }
+        if scope == .pinyin {
+            if isComposing {
+                deletions.become(.hold)
+                deletePinyin()
+                return
+            }
+            guard now() - pinyinEndedAt >= Self.pauseAfterPinyin else { return }
+            deleteScope = .text
+        }
+        // 正等着宿主：这一下不攒着，免得它缓过来以后一口气删掉很多
+        guard !isHoldStale, !eraser.isLooking else { return }
+        deletions.become(.hold)
+        let first = firstTextTick ?? tick
+        firstTextTick = first
+        eraser.erase(tick - first < 12 ? 1 : (tick - first < 24 ? 2 : 3), reach: .pastStart)
+        hostWasEdited()
+    }
+
+    /// 按下时没在打拼音，按着的时候却打起来了（另一只手、外接键盘）：不能再动前面的文字
+    private var isHoldStale: Bool { deleteScope == .text && isComposing }
+
+    /// 按着删除键左右滑：count 为正再删几个字，为负放回这次删掉的几个。没有可删、可放回的返回 false
+    func slideDelete(by count: Int) -> Bool {
+        guard let scope = deleteScope, count != 0, !isHoldStale else { return false }
+        if scope == .pinyin {
+            var changed = false
+            for _ in 0..<abs(count) {
+                if count > 0 {
+                    guard isComposing else { break }
+                    deletions.become(.slide)
+                    deletePinyin()
+                } else {
+                    guard let snapshot = deletions.takeSnapshot(), restorePinyin(snapshot) else { break }
+                }
+                changed = true
+            }
+            return changed
+        }
+        if count > 0 {
+            guard !eraser.isAtStart else { return false }
+            deletions.become(.slide)
+            eraser.erase(count, reach: .unseen)
+        } else {
+            guard eraser.hasBacklog || deletions.hasOwnEntry else { return false }
+            eraser.putBack(-count)
+        }
+        hostWasEdited()
+        return true
+    }
+
+    /// 上滑松开时有没有可清空的
+    var canClear: Bool { deleteScope == .pinyin ? isComposing : !isHoldStale && eraser.mayHaveText }
+
+    /// 清空：在打拼音就清掉拼音，不然清掉光标前的文字，光标后的不动
+    func clearBackward() {
+        guard let scope = deleteScope, canClear else { return }
+        deletions.become(.clear)
+        if scope == .pinyin {
+            if let snapshot = compositionSnapshot() { deletions.add(snapshot: snapshot) }
+            resetComposition()
+        } else {
+            isClearing = true
+            eraser.erase(Self.maxClear, reach: .seen)
+            hostWasEdited()
+        }
+    }
+
+    /// 现在撤销的话，放回哪几条
+    private var undoable: [DeletionHistory.Entry] {
+        guard deleteScope == nil else { return deletions.undoable(onlyPinyin: isComposing || deleteScope == .pinyin) }
+        // 没有按着删除键（旁白的「撤销删除」）：就是最近那一次
+        let last = deletions.lastOperation
+        return isComposing ? Array(last.prefix(while: \.isPinyin)) : last
+    }
+
+    /// 下滑松开时有没有可撤销的
+    var canUndoDeletion: Bool { canPutBack(undoable) }
+
+    /// 按着删除键下滑，或者旁白的「撤销删除」：撤销最近一次删除
+    func undoDeletion() {
+        putBack(undoable)
+    }
+
+    /// 删除键抬起
+    func endBackspace() {
+        guard deleteScope != nil else { return }
+        deleteScope = nil
+        // 清空是松开时才开始的，要接着清完；滑动和按住的到此为止
+        if !isClearing { eraser.dropBacklog() }
+        deletions.end()
+        let operation = deletions.lastOperation
+        let isWorthOffering = isClearing || deletions.hasOwnEntry && operation.contains {
+            $0.action == .clear || ($0.action != .tap && $0.count >= Self.minUndoOffer)
+        }
+        guard isWorthOffering != offersUndo else { return }
+        offersUndo = isWorthOffering
+        onChange?()
+    }
+
+    /// 刚删掉了不少，工具条上给「撤销删除」
+    var undoOffer: UndoOffer? {
+        guard offersUndo, !isComposing else { return nil }
+        let operation = deletions.lastOperation
+        guard canPutBack(operation) else { return nil }
+        guard let text = operation.first(where: { !$0.isPinyin }) else { return .clearedPinyin }
+        return text.action == .clear ? .clearedText : .deleted(text.count)
+    }
+
+    /// 点了工具条上的「撤销删除」
+    func acceptUndoOffer() {
+        guard undoOffer != nil else { return }
+        putBack(deletions.lastOperation)
+    }
+
+    /// 以前删掉的不能再放回来了：键盘写了别的字、移了光标、换了输入框或者收起了
+    func forgetDeletions() {
+        eraser.forget()
+        deletions.removeAll()
+        guard offersUndo else { return }
+        offersUndo = false
+        // 英文字母和标点上屏后不会刷新界面：等这个字写进去再刷新一次，把按钮收掉
+        schedule(0) { [weak self] in self?.onChange?() }
+    }
+
+    private func makeEraser() -> HostEraser {
+        let eraser = HostEraser(output: { [weak self] in self?.output },
+                                now: { [weak self] in self?.now() ?? 0 },
+                                schedule: { [weak self] in self?.schedule($0, $1) })
+        eraser.onErase = { [weak self] in self?.deletions.add(text: $0) }
+        eraser.nextPiece = { [weak self] in
+            guard let self else { return nil }
+            return self.deletions.takeText(joiningNewlines: self.returnKeySends)
+        }
+        eraser.onMismatch = { [weak self] in
+            self?.deletions.dropText()
+            self?.context.invalidate()
+        }
+        eraser.onRestoreFailed = { [weak self] in self?.onNotice?("内容已变化，无法撤销") }
+        eraser.onSettle = { [weak self] in
+            self?.context.invalidate()
+            self?.onChange?()
+        }
+        return eraser
+    }
+
+    private func deletePinyin() {
+        if let snapshot = compositionSnapshot() { deletions.add(snapshot: snapshot) }
+        send(.backspace) {}
+        if !isComposing { pinyinEndedAt = now() }
+    }
+
+    private func restorePinyin(_ snapshot: String) -> Bool {
+        let engine = ensureEngine()
+        if !engine.isComposing { prepareContext(for: engine) }
+        guard case .update(let restored) = engine.restoreComposition(snapshot) else { return false }
+        aiRequestedAt = engine.aiPending ? now() : nil
+        lastKeyRequestedAI = engine.aiPending
+        setView(restored)
+        return true
+    }
+
+    /// entries 近的在前，也就是文字靠左的在前
+    private func text(of entries: [DeletionHistory.Entry]) -> String {
+        entries.map { entry in
+            if case .text(let text) = entry.content { return text }
+            return ""
+        }.joined()
+    }
+
+    private func canPutBack(_ entries: [DeletionHistory.Entry]) -> Bool {
+        guard !entries.isEmpty else { return false }
+        let text = text(of: entries)
+        // 有选中的文字时不放：写进去会把选中的换掉
+        return text.isEmpty || output?.selectedText?.isEmpty != false && !(returnKeySends && text.allSatisfy(\.isNewline))
+    }
+
+    private func putBack(_ entries: [DeletionHistory.Entry]) {
+        guard canPutBack(entries) else { return }
+        let text = text(of: entries)
+        // 几条都是拼音时，最早那条的第一份最完整
+        var snapshot: String?
+        for case .pinyin(let snapshots) in entries.map(\.content) { snapshot = snapshots.first }
+        deletions.removeLast(entries.count)
+        offersUndo = false
+        if !text.isEmpty {
+            eraser.restore(text)
+            hostWasEdited()
+        }
+        if let snapshot, !restorePinyin(snapshot) { onChange?() }
+    }
+
+    /// 删除键改了输入框里的文字
+    private func hostWasEdited() {
+        pendingRetroactiveDot = false
+        hostCursor.invalidate()
+        context.invalidate()
+        onChange?()
+    }
+
     // MARK: - AI
 
     /// AI 结果到了：重排候选（引擎返回的总是第 0 页，往后加载过的候选一并丢掉）
     func refreshAfterAI() {
         pendingAIRefresh = false
         guard let engine, engine.isComposing else { return }
-        setView(engine.refreshAfterAI())
+        setView(engine.refreshAfterAI(), isNewBatch: false)
     }
 
     /// 手指按在字母键上（true）时，正在算的 AI 结果等字母打出来就作废了，先停下省电；没打出字母（false）就接着算
@@ -632,6 +919,7 @@ final class InputController {
     // MARK: - 内部
 
     private func send(_ key: IMEKey, passThrough: () -> Void) {
+        if key != .backspace { deletions.dropPinyin() }
         guard let engine, isChineseMode || engine.isComposing else {
             passThrough()
             onChange?()
@@ -666,7 +954,8 @@ final class InputController {
         idlePredictionGeneration &+= 1
         lastKeyRequestedAI = false
         if !context.isFresh {
-            context.refresh(from: output?.documentContextBeforeInput)
+            // 刚清空就接着打字：删除键的事还没做完，光标可能正停在左边一格
+            context.refresh(from: eraser.isLooking ? eraser.expectedText : output?.documentContextBeforeInput)
         }
         // 刚问过宿主：给 nil（空输入框通常如此）就是没有上文。传 nil 会让引擎沿用之前输入框里的上屏历史
         engine.setContext(context.text ?? "")
@@ -685,7 +974,8 @@ final class InputController {
         }
     }
 
-    private func setView(_ newView: IMEView) {
+    private func setView(_ newView: IMEView, isNewBatch: Bool = true) {
+        if isNewBatch { candidateBatch &+= 1 }
         view = newView
         pager.apply(newView)
         if engine?.isComposing != true {
@@ -709,6 +999,7 @@ final class InputController {
 
     private func insert(_ text: String) {
         guard !text.isEmpty else { return }
+        forgetDeletions()
         hostCursor.invalidate()
         if pendingRetroactiveDot {
             pendingRetroactiveDot = false
@@ -721,12 +1012,5 @@ final class InputController {
         }
         output?.insertText(text)
         context.didInsert(text)
-    }
-
-    private func deleteBackward() {
-        pendingRetroactiveDot = false
-        hostCursor.invalidate()
-        output?.deleteBackward()
-        context.didDeleteBackward()
     }
 }

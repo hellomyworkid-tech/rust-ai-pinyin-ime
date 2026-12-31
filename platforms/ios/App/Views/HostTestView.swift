@@ -57,6 +57,8 @@ private struct DarkKeyboardField: UIViewRepresentable {
 /// UI 测试的准备工作：每次以 -hostTest 启动都把设置写成已知状态，测试之间互不影响。
 /// - HOST_TEST_AI_MODE=off|apple|local：AI 选词方式（默认是设置的默认值）；
 /// - HOST_TEST_SWIPE_UP_SYMBOLS=0：关掉「上划输入数字和符号」；
+/// - HOST_TEST_SHUANGPIN=1：用小鹤双拼；HOST_TEST_SHUANGPIN_HINTS=0：关掉「双拼键位提示」；
+/// - HOST_TEST_DELETE_GESTURES=0：关掉「删除键手势」；
 /// - HOST_TEST_MODEL=<Mac 上的 GGUF 路径> 和 HOST_TEST_MODEL_ID=<ModelCatalog 里的 id>：
 ///   把模型放进 App Group 的模型目录并选中它（只在模拟器里有意义：模拟器看得到 Mac 的文件，
 ///   同一卷上的拷贝是瞬间完成的克隆）。
@@ -77,6 +79,9 @@ enum HostTestSetup {
         if environment["HOST_TEST_SWIPE_UP_SYMBOLS"] == "0" {
             settings.swipeUpSymbols = false
         }
+        if environment["HOST_TEST_SHUANGPIN"] == "1" { settings.inputMode = .shuangpin }
+        if environment["HOST_TEST_SHUANGPIN_HINTS"] == "0" { settings.shuangpinHints = false }
+        if environment["HOST_TEST_DELETE_GESTURES"] == "0" { settings.deleteKeyGestures = false }
         if let marker = AppGroup.debugSimulateUnfoldedURL {
             let files = FileManager.default
             if environment["HOST_TEST_SIMULATE_UNFOLDED"] == "1" {

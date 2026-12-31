@@ -106,6 +106,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
     var isComposing = false {
         didSet {
             guard isComposing != oldValue else { return }
+            if isComposing { symbolPanelCoversTop = false }
             updateVisibility()
             setNeedsLayout()
         }
@@ -126,9 +127,14 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         }
     }
 
+    /// 符号面板连顶栏一起盖住（没在输入时打开的）。打开以后不再变：输入中打开、锁定后连着点符号时，
+    /// 第一个符号就结束了输入，面板这时长高的话，手指底下会换成下一行的符号
+    private var symbolPanelCoversTop = true
+
     var isSymbolPanelVisible = false {
         didSet {
             guard isSymbolPanelVisible != oldValue else { return }
+            if isSymbolPanelVisible { symbolPanelCoversTop = !isComposing }
             updateVisibility()
             setNeedsLayout()
         }
@@ -259,7 +265,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
             keyboard.frame = keysFrame
         }
         gridIfLoaded?.frame = keysFrame
-        symbolPanelIfLoaded?.frame = isComposing ? keysFrame : bounds
+        symbolPanelIfLoaded?.frame = symbolPanelCoversTop ? bounds : keysFrame
         settingsPanelIfLoaded?.frame = keysFrame
         // 语音输入以整块毛玻璃悬浮层覆盖整个键盘区（含顶栏与键区），底层实时键盘透出柔和虚化背景
         voicePanelIfLoaded?.frame = bounds
@@ -291,7 +297,7 @@ final class KeyboardRootView: UIView, UIInputViewAudioFeedback {
         let showSettings = !isComposing && isSettingsExpanded && !showVoice
         let showSymbols = isSymbolPanelVisible && !showSettings && !showGrid && !showVoice
         let showT9Panel = unfoldedNineKey && !showSettings && !showSymbols && !showGrid
-        toolbar.isHidden = isComposing || showSymbols
+        toolbar.isHidden = isComposing || (showSymbols && symbolPanelCoversTop)
         if isComposing {
             _ = strip
             if !unfoldedNineKey {

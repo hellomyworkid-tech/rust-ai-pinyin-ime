@@ -23,6 +23,18 @@ struct InputSettingsView: View {
                 .disabled(settings.settings.keyboardLayout == .nineKey)
                 .accessibilityIdentifier("picker-pinyinScheme")
 
+                if settings.settings.activeShuangpinScheme != nil {
+                    Toggle(isOn: settings.binding(\.shuangpinHints)) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("双拼键位提示")
+                            Text("在键帽上标出每个键对应的声母和韵母")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .accessibilityIdentifier("toggle-shuangpinHints")
+                }
+
                 Toggle(isOn: settings.binding(\.swipeUpSymbols)) {
                     VStack(alignment: .leading, spacing: 2) {
                         Text("上划输入数字和符号")
@@ -114,6 +126,16 @@ struct InputSettingsView: View {
                     }
                 }
                 .accessibilityIdentifier("toggle-portraitIdleNextWordBar")
+
+                Toggle(isOn: settings.binding(\.deleteKeyGestures)) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("删除键手势")
+                        Text("左滑逐字删除，滑回恢复；上滑清空，下滑撤销")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .accessibilityIdentifier("toggle-deleteKeyGestures")
 
                 Toggle("按键音", isOn: settings.binding(\.keyClickSound))
                     .accessibilityIdentifier("toggle-keyClickSound")

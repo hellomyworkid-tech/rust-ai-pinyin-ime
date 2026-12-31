@@ -65,6 +65,14 @@ final class T9SideRailView: UIView {
         }
     }
 
+    // 竖栏外面到屏幕左边、到按键区顶还有几个点宽的缝，不属于任何键：按在那里也算按在最近的一项上
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        guard !isEmbedded, point.x < bounds.maxX, point.y < bounds.maxY else {
+            return super.hitTest(point, with: event)
+        }
+        return super.hitTest(CGPoint(x: max(point.x, 0), y: max(point.y, 0)), with: event)
+    }
+
     private func applyChrome() {
         if isEmbedded {
             backgroundColor = KeyboardTheme.t9PanelRailBackground

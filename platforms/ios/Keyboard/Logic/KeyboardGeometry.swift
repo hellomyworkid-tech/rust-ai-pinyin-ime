@@ -464,8 +464,16 @@ enum KeyboardGeometry {
     }
 }
 
-/// 按键区的纯触摸状态机：支持多指连打提前提交、上划选数字/标点、滑回取消上划、横向滑向邻键换键、长按空格触控板移动光标。
-/// 不依赖 UIKit，方便直接对坐标序列做单元测试。
+/// 按着删除键上滑或下滑、松开后做的事
+enum DeleteGesture: Equatable {
+    /// 上滑：清空
+    case clear
+    /// 下滑：撤销最近一次删除
+    case undo
+}
+
+/// 按键区的纯触摸状态机：支持多指连打提前提交、上划选数字/标点、滑回取消上划、横向滑向邻键换键、长按空格触控板移动光标、
+/// 按着删除键滑动。不依赖 UIKit，方便直接对坐标序列做单元测试。
 struct KeyboardTouchTracker {
     /// 落在所有 touchFrame 之外（如分离键盘中间的空白折痕区）时的最大吸附距离（pt）：
     /// 保留键帽边缘微偏容错，同时避免手指误碰宽幅中缝空白区时触发远处的按键
@@ -473,8 +481,22 @@ struct KeyboardTouchTracker {
     /// 长按空格尚未激活触控板前允许的微移阈值（pt）：横向宽容拇指肚自然滚动（18pt），纵向严控跨行误滑（14pt）
     static let trackpadCancelDistanceX: CGFloat = 18
     static let trackpadCancelDistanceY: CGFloat = 14
+    /// 在空格键上没有先按住、直接横着滑过这么远：是想移光标，不是要打空格
+    static let spaceSlideDistance: CGFloat = 44
     /// 触控板模式下横向每滑动多少 pt 移动一格光标（空闲态逐字，组合态由 KeyboardView 放宽为按音节步进）
     static let defaultTrackpadStepWidth: CGFloat = 10
+
+    /// 按着删除键横着滑过这么远，开始逐字删、逐字放回；已经在连删时手指多少会动，要滑得更远才算
+    static let deleteSlideDistance: CGFloat = 18
+    static let deleteSlideDistanceWhileRepeating: CGFloat = 30
+    /// 之后每滑这么远一个字；离开按下的地方远了以后滑得快些
+    static let deleteSlideStep: CGFloat = 10
+    static let deleteSlideFastStep: CGFloat = 6
+    static let deleteSlideFastDistance: CGFloat = 110
+    /// 上滑、下滑过这么远，松开就清空、撤销；滑回到这么近就不做了
+    static let deleteArmDistance: CGFloat = 32
+    static let deleteArmDistanceWhileRepeating: CGFloat = 48
+    static let deleteDisarmDistance: CGFloat = 20
 
     struct Preview: Equatable {
         let keyIndex: Int
@@ -496,6 +518,16 @@ struct KeyboardTouchTracker {
         var forwardGlobe = false
         var startBackspaceRepeat = false
         var stopBackspaceRepeat = false
+        /// 按着删除键滑出来的步数：正的再删几个字，负的放回几个
+        var deleteSteps = 0
+        /// 上滑、下滑刚过了线，松开就做
+        var armedDelete: DeleteGesture?
+        /// 又滑回来了，松开也不做
+        var disarmedDelete = false
+        /// 松开了，现在做
+        var firedDelete: DeleteGesture?
+        /// 删除键抬起，或者触摸被取消了
+        var deleteEnded = false
         var startSpaceTrackpad = false
         var cancelSpaceTrackpad = false
         var trackpadActivated = false
@@ -515,6 +547,24 @@ struct KeyboardTouchTracker {
         let order: Int
     }
 
+    /// 按着删除键的那根手指。删除在按下时就做了，之后的滑动是手势
+    private struct DeleteTouch {
+        enum Phase: Equatable {
+            /// 还没滑出方向
+            case pressed
+            /// 手指离按下的地方合几步（右边为正）、还不够一步的零头
+            case sliding(position: CGFloat, remainder: CGFloat)
+            case armed(DeleteGesture)
+        }
+
+        let id: AnyHashable
+        let origin: CGPoint
+        var phase = Phase.pressed
+        var isRepeating = false
+        /// 横着最远滑到过多远
+        var reach: CGFloat = 0
+    }
+
     /// 键位表和排布只能一起换（见 `updateKeys`），免得一个是新页面的、另一个还是旧页面的
     private(set) var specs: [KeySpec]
     private(set) var frames: [KeyboardGeometry.KeyFrame]
@@ -526,6 +576,9 @@ struct KeyboardTouchTracker {
     private var activeTrackpadTouchID: AnyHashable?
     private var trackpadLastX: CGFloat = 0
     private var trackpadRemainderX: CGFloat = 0
+    /// 删除键能不能滑动
+    var deleteGestures = true
+    private var deleteTouch: DeleteTouch?
 
     init(specs: [KeySpec] = [], frames: [KeyboardGeometry.KeyFrame] = []) {
         self.specs = specs
@@ -534,11 +587,24 @@ struct KeyboardTouchTracker {
 
     var isTrackpadActive: Bool { activeTrackpadTouchID != nil }
 
+    var isHoldingDelete: Bool { deleteTouch != nil }
+
+    /// 正按着删除键滑动，这时别的手指碰到的键不算。横着只带出去一点的不在内：那多半是点删除键时手指蹭了一下，
+    /// 另一只手接着打的字要算数
+    private var isGesturingDelete: Bool {
+        guard let touch = deleteTouch else { return false }
+        switch touch.phase {
+        case .pressed: return false
+        case .sliding: return touch.reach >= Self.deleteSlideDistanceWhileRepeating
+        case .armed: return true
+        }
+    }
+
     var pressedKeyIndices: Set<Int> {
         if isTrackpadActive { return [] }
         return Set(tracked.values.filter { state in
             guard let action = keySpec(at: state.keyIndex)?.action else { return false }
-            return !state.consumed || action == .backspace || action == .shift || action == .globe
+            return (!state.consumed && !isAway(state)) || action == .backspace || action == .shift || action == .globe
         }.map(\.keyIndex))
     }
 
@@ -558,9 +624,19 @@ struct KeyboardTouchTracker {
         }
     }
 
+    /// 一个普通键的高度
+    private var keyHeight: CGFloat { frames.first?.frame.height ?? 42 }
+
     var swipeUpActivateDistance: CGFloat {
-        let keyHeight = frames.first?.frame.height ?? 42
-        return max(14, (keyHeight * 0.38).rounded())
+        max(14, (keyHeight * 0.38).rounded())
+    }
+
+    /// 手指已经滑开，这时抬起不触发：离开这个键能按到的范围超过一个键高，或者在空格上横着滑过去了
+    private func isAway(_ state: TrackedTouch) -> Bool {
+        guard let spec = keySpec(at: state.keyIndex), spec.canSlideAway,
+              frames.indices.contains(state.keyIndex) else { return false }
+        if spec.action == .space, abs(state.lastPoint.x - state.anchorPoint.x) >= Self.spaceSlideDistance { return true }
+        return distance(state.lastPoint, frames[state.keyIndex].touchFrame) > keyHeight * keyHeight
     }
 
     var swipeUpCancelDistance: CGFloat {
@@ -671,10 +747,24 @@ struct KeyboardTouchTracker {
         }
     }
 
+    /// 又有手指要按下：还按着的换页键、中英键先生效。它们会换掉整页键位，新的这一下要按换好以后的键位算；
+    /// 等到抬手才换的话，这一下按的是旧页面上的键，换页时还会被作废
+    mutating func commitHeldModeKey() -> Outcome {
+        var out = Outcome()
+        guard !isTrackpadActive, !isGesturingDelete else { return out }
+        let held = tracked
+            .filter { !$0.value.consumed && keySpec(at: $0.value.keyIndex)?.changesKeys == true && !isAway($0.value) }
+            .min { $0.value.order < $1.value.order }
+        guard let (id, state) = held else { return out }
+        tracked[id]?.consumed = true
+        recordTriggered(state, into: &out)
+        return out
+    }
+
     mutating func begin(id: AnyHashable, at point: CGPoint) -> Outcome {
         var out = Outcome()
-        // 光标触控板激活期间忽略其他手指的误触，防止拖动光标时误打字
-        guard !isTrackpadActive else { return out }
+        // 光标触控板激活期间、按着删除键滑动时忽略其他手指的误触，防止误打字
+        guard !isTrackpadActive, !isGesturingDelete else { return out }
         guard let index = keyIndex(at: point), let spec = keySpec(at: index) else { return out }
 
         // 第二指按下时立即取消空格长按倒计时，避免双手快速连打误入触控板
@@ -682,10 +772,15 @@ struct KeyboardTouchTracker {
             pendingSpaceTrackpadID = nil
             out.cancelSpaceTrackpad = true
         }
+        // 还按着删除键就去按别的键：按着的到此为止，不然会接着删刚打的，或者删前面的文字
+        if deleteTouch != nil {
+            deleteTouch = nil
+            out.deleteEnded = true
+        }
 
         // 多指连打：新手指按下时，先让还按着的字符键和空格按当前姿态（普通或已上划）、照按下的先后生效
         let held = tracked
-            .filter { !$0.value.consumed && keySpec(at: $0.value.keyIndex)?.isTypableKey == true }
+            .filter { !$0.value.consumed && keySpec(at: $0.value.keyIndex)?.isTypableKey == true && !isAway($0.value) }
             .sorted { $0.value.order < $1.value.order }
         for (otherID, state) in held {
             tracked[otherID]?.consumed = true
@@ -706,6 +801,7 @@ struct KeyboardTouchTracker {
             out.hidePreview = true
         case .backspace:
             tracked[id]?.consumed = true
+            deleteTouch = DeleteTouch(id: id, origin: point)
             out.triggered.append(.backspace)
             out.startBackspaceRepeat = true
             out.hidePreview = true
@@ -762,6 +858,7 @@ struct KeyboardTouchTracker {
             return out
         }
         guard !isTrackpadActive else { return out }
+        if id == deleteTouch?.id { return moveDelete(to: point) }
         guard var state = tracked[id], !state.consumed, let spec = keySpec(at: state.keyIndex) else { return out }
         state.lastPoint = point
         tracked[id] = state
@@ -828,8 +925,63 @@ struct KeyboardTouchTracker {
         return out
     }
 
+    /// 按住删除键的连删开始了
+    mutating func deleteDidRepeat() {
+        deleteTouch?.isRepeating = true
+    }
+
+    /// 离按下的地方 dx 远，合几步。只看手指在哪里，滑得快、一下跳过一大段也不会少算
+    private static func deleteSlidePosition(_ dx: CGFloat) -> CGFloat {
+        let near = min(abs(dx), deleteSlideFastDistance)
+        let steps = near / deleteSlideStep + (abs(dx) - near) / deleteSlideFastStep
+        return dx < 0 ? -steps : steps
+    }
+
+    private mutating func moveDelete(to point: CGPoint) -> Outcome {
+        var out = Outcome()
+        guard deleteGestures, var touch = deleteTouch else { return out }
+        let dx = point.x - touch.origin.x, dy = point.y - touch.origin.y
+        touch.reach = max(touch.reach, abs(dx))
+        switch touch.phase {
+        case .pressed:
+            let slide = touch.isRepeating ? Self.deleteSlideDistanceWhileRepeating : Self.deleteSlideDistance
+            let arm = max(touch.isRepeating ? Self.deleteArmDistanceWhileRepeating : Self.deleteArmDistance, keyHeight * 0.75)
+            if abs(dx) >= slide, abs(dx) > abs(dy) {
+                // 过线就算一步，之后从这里数起。往左删的再滑回按下的地方正好是两步：过线那一步，和按下时删的那一个
+                let line = Self.deleteSlidePosition(dx < 0 ? -slide : slide)
+                touch.phase = .sliding(position: line, remainder: dx < 0 && !touch.isRepeating ? 2.1 + line : 0)
+                deleteTouch = touch
+                out = moveDelete(to: point)
+                out.deleteSteps += dx < 0 ? 1 : -1
+                out.stopBackspaceRepeat = true
+                return out
+            }
+            guard abs(dy) >= arm, abs(dy) > abs(dx) else { return out }
+            let gesture: DeleteGesture = dy < 0 ? .clear : .undo
+            touch.phase = .armed(gesture)
+            out.armedDelete = gesture
+            out.stopBackspaceRepeat = true
+        case .sliding(let last, let remainder):
+            let position = Self.deleteSlidePosition(dx), moved = position - last + remainder
+            let steps = moved.rounded(.towardZero)
+            out.deleteSteps = -Int(steps)
+            touch.phase = .sliding(position: position, remainder: moved - steps)
+        case .armed(let gesture):
+            guard (gesture == .clear ? -dy : dy) < Self.deleteDisarmDistance else { return out }
+            touch.phase = .pressed
+            out.disarmedDelete = true
+        }
+        deleteTouch = touch
+        return out
+    }
+
     mutating func end(id: AnyHashable, trigger: Bool = true) -> Outcome {
         var out = Outcome()
+        if let touch = deleteTouch, touch.id == id {
+            if trigger, case .armed(let gesture) = touch.phase { out.firedDelete = gesture }
+            out.deleteEnded = true
+            deleteTouch = nil
+        }
         if id == pendingSpaceTrackpadID {
             pendingSpaceTrackpadID = nil
             out.cancelSpaceTrackpad = true
@@ -841,10 +993,11 @@ struct KeyboardTouchTracker {
         }
         guard let state = tracked.removeValue(forKey: id) else { return out }
         let action = keySpec(at: state.keyIndex)?.action
-        if action == .backspace { out.stopBackspaceRepeat = true }
+        // 两根手指都按过删除键：先按的那根抬起，不停掉后一根的连删
+        if action == .backspace, deleteTouch == nil { out.stopBackspaceRepeat = true }
         if action == .globe {
             out.forwardGlobe = true
-        } else if trigger, !state.consumed {
+        } else if trigger, !state.consumed, !isAway(state) {
             recordTriggered(state, into: &out)
         }
         if !tracked.values.contains(where: { !$0.consumed && ($0.isSwipedUp || keySpec(at: $0.keyIndex)?.showsPreview == true) }) {
@@ -858,6 +1011,7 @@ struct KeyboardTouchTracker {
         pendingSpaceTrackpadID = nil
         activeTrackpadTouchID = nil
         trackpadRemainderX = 0
+        deleteTouch = nil
     }
 
     /// 换键位表和排布，两样总是同一个页面的。保留位置与主动作未变的在途触摸
@@ -876,6 +1030,7 @@ struct KeyboardTouchTracker {
                 tracked.removeValue(forKey: id)
                 if pendingSpaceTrackpadID == id { pendingSpaceTrackpadID = nil }
                 if activeTrackpadTouchID == id { activeTrackpadTouchID = nil }
+                if deleteTouch?.id == id { deleteTouch = nil }
             }
         }
     }

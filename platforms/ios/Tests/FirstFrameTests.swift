@@ -33,6 +33,7 @@ final class FirstFrameTests: XCTestCase {
         var swipeUpSymbols = true
         var nineKey = false
         var shuangpin: IMESettings.ShuangpinScheme?
+        var deleteGestures = true
     }
 
     private func save(_ change: (inout IMESettings) -> Void) {
@@ -59,7 +60,8 @@ final class FirstFrameTests: XCTestCase {
         XCTAssertTrue(keyboard.isConfigured)
         return Look(swipeUpSymbols: keyboard.config.swipeUpSymbols,
                     nineKey: keyboard.config.nineKey,
-                    shuangpin: keyboard.config.shuangpin)
+                    shuangpin: keyboard.config.shuangpin,
+                    deleteGestures: keyboard.config.deleteGestures)
     }
 
     func testKeysFollowTheSettingsFromTheStart() throws {
@@ -68,6 +70,8 @@ final class FirstFrameTests: XCTestCase {
             ("关掉上划", { $0.swipeUpSymbols = false }, Look(swipeUpSymbols: false)),
             ("九宫格", { $0.keyboardLayout = .nineKey }, Look(nineKey: true)),
             ("双拼", { $0.shuangpin = true }, Look(shuangpin: .xiaohe)),
+            ("双拼，键帽上不标", { $0.shuangpin = true; $0.shuangpinHints = false }, Look()),
+            ("关掉删除键手势", { $0.deleteKeyGestures = false }, Look(deleteGestures: false)),
         ]
         for item in cases {
             save(item.change)

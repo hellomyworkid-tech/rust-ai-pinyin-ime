@@ -77,9 +77,16 @@ final class NoticeBarView: UIView {
     private var closeWidth: CGFloat { closeButton.isHidden ? 0 : 34 }
     private var labelTrailing: CGFloat { closeButton.isHidden ? 10 : closeWidth }
 
-    /// 放得下全部文字的宽度
-    var fittingWidth: CGFloat {
-        Self.labelX + ceil(label.intrinsicContentSize.width) + labelTrailing
+    /// 按能用的宽度换文字：全文放不下用短的，短的也放不下返回 nil（先不显示）。返回提示条该有的宽度
+    func fit(_ width: CGFloat) -> CGFloat? {
+        guard let notice else { return nil }
+        let room = width - Self.labelX - labelTrailing
+        let smallest = label.font.withSize(label.font.pointSize * label.minimumScaleFactor)
+        guard let text = [notice.text, notice.shortText].first(where: {
+            ceil(($0 as NSString).size(withAttributes: [.font: smallest]).width) <= room
+        }) else { return nil }
+        label.text = text
+        return min(width, Self.labelX + ceil(label.intrinsicContentSize.width) + labelTrailing)
     }
 
     override func layoutSubviews() {

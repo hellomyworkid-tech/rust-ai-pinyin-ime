@@ -150,23 +150,31 @@ final class ShuangpinUITests: XCTestCase {
         expect(field, toBe: "我对天发誓这是我的誓言")
     }
 
-    /// App 的「输入设置」里选小鹤双拼，首页的试打框里键盘就按双拼打；选九宫格时这一项不能选
+    /// App 的「输入设置」里选小鹤双拼，首页的试打框里键盘就按双拼打；选九宫格时这一项不能选。
+    /// 「双拼键位提示」只在用双拼时出现，关掉以后照样按双拼打
     func testChooseSchemeInTheApp() {
         app.launchArguments = ["-simulateDownloads"]
         app.launch()
         app.tabBars.buttons["输入设置"].tap()
         let picker = app.buttons["picker-pinyinScheme"].firstMatch
         XCTAssertTrue(picker.waitForExistence(timeout: 5))
+        let hints = app.switches["toggle-shuangpinHints"].firstMatch
         choose("全拼", in: picker)
+        XCTAssertFalse(hints.exists)
         shot("shuangpin-app-settings-full")
         choose("小鹤双拼", in: picker)
+        XCTAssertTrue(hints.waitForExistence(timeout: 3))
         shot("shuangpin-app-settings")
 
         app.buttons["九宫格（T9 拼音）"].firstMatch.tap()
         XCTAssertFalse(picker.isEnabled)
+        XCTAssertTrue(hints.waitForNonExistence(timeout: 3))
         shot("shuangpin-app-settings-nine-key")
         app.buttons["全键盘（26 键）"].firstMatch.tap()
         XCTAssertTrue(picker.isEnabled)
+        XCTAssertTrue(hints.waitForExistence(timeout: 3))
+        setHints(hints, on: false)
+        shot("shuangpin-app-settings-no-hints")
 
         app.tabBars.buttons["首页"].tap()
         let field = app.textViews["tryTextField"]
@@ -176,6 +184,7 @@ final class ShuangpinUITests: XCTestCase {
             tries += 1
         }
         focus(field)
+        shot("shuangpin-no-hints")
         type("nihc")
         let hello = app.buttons["你好"].firstMatch
         XCTAssertTrue(hello.waitForExistence(timeout: 5))
@@ -188,7 +197,16 @@ final class ShuangpinUITests: XCTestCase {
         app.tabBars.buttons["输入设置"].tap()
         XCTAssertTrue(picker.waitForExistence(timeout: 5))
         XCTAssertTrue(shows("小鹤双拼", picker))
+        XCTAssertEqual(hints.value as? String, "0")
+        setHints(hints, on: true)
         choose("全拼", in: picker)
+    }
+
+    private func setHints(_ toggle: XCUIElement, on: Bool, file: StaticString = #filePath, line: UInt = #line) {
+        if (toggle.value as? String == "1") != on {
+            toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+        }
+        XCTAssertEqual(toggle.value as? String, on ? "1" : "0", file: file, line: line)
     }
 
     private func choose(_ title: String, in picker: XCUIElement, file: StaticString = #filePath, line: UInt = #line) {

@@ -59,6 +59,16 @@ enum KeyboardNotice: Equatable {
         }
     }
 
+    /// 地方不够放 `text` 时用的（手机开了「放大显示」，或旁边有「撤销删除」这类按钮）
+    var shortText: String {
+        switch self {
+        case .noLexicon: return "还没有中文词库"
+        case .basicLexicon: return "完整词库未下载"
+        case .update(let lexicon, let model):
+            return model == nil ? "词库有新版" : lexicon.isEmpty ? "模型有新版" : "词库和模型有新版"
+        }
+    }
+
     /// 点提示时打开 App 的哪一页：词库在首页，本地模型在「AI 选词」。两样都有时先去首页，那里两样都看得到
     var destination: URL {
         if case .update(let lexicon, _) = self, lexicon.isEmpty { return URL(string: "aipinyin://ai")! }

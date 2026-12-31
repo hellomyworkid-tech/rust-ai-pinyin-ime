@@ -60,16 +60,36 @@ struct KeySpec: Equatable {
     /// 字母键和字符键按下时显示放大气泡
     var showsPreview: Bool {
         switch action {
+        // 九宫格的「换行」是功能键，没有可放大的字
+        case .literal("\n"): return false
         case .letter, .symbol, .literal: return true
         default: return false
         }
     }
 
     /// 参与多指连打提前提交的输入键（包含九宫格数字字母键和空格）。
-    /// 回车、中英、换页键不参与：提前生效会把消息发出去，或者换掉另一指正按着的键
+    /// 回车（包括九宫格的「换行」）、中英、换页键不参与：提前生效会把消息发出去，或者换掉另一指正按着的键
     var isTypableKey: Bool {
         switch action {
+        case .literal("\n"): return false
         case .letter, .t9Key, .t9Separator, .symbol, .literal, .space: return true
+        default: return false
+        }
+    }
+
+    /// 按下以后把手指滑开再抬起，就不触发（按错了可以反悔）。字母和符号键滑开是换到别的键，
+    /// 九宫格的字母键抬手总要出字，都不在内
+    var canSlideAway: Bool {
+        switch action {
+        case .returnKey, .literal("\n"), .space, .toggleLanguage, .page, .t9Clear: return true
+        default: return false
+        }
+    }
+
+    /// 会换掉整页键位的键。别的手指按下时要先让它生效，见 KeyboardTouchTracker.commitHeldModeKey
+    var changesKeys: Bool {
+        switch action {
+        case .page, .toggleLanguage: return true
         default: return false
         }
     }

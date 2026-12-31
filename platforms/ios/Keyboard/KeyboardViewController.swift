@@ -438,6 +438,13 @@ final class KeyboardViewController: UIInputViewController {
         rootView.toolbar.onRestoreOriginal = { [weak self] in
             self?.restorePendingVoiceOriginal()
         }
+        rootView.toolbar.onUndoDeletion = { [weak self] in
+            guard let self else { return }
+            self.ensureSettingsLoaded()
+            self.feedback.keyDown()
+            self.input.acceptUndoOffer()
+            self.render()
+        }
         rootView.toolbar.onRestoreHeldVoice = { [weak self] in
             guard let self else { return }
             self.ensureSettingsLoaded()
@@ -521,6 +528,7 @@ final class KeyboardViewController: UIInputViewController {
         output.willInsert = { [weak self] in self?.declineHeldVoice() }
         input.output = output
         input.onChange = { [weak self] in self?.render() }
+        input.onNotice = { [weak self] in self?.showTemporaryNotice($0) }
         input.onEngineCreated = { [weak self] engine in self?.ai.attach(engine) }
         input.onEngineDropped = { [weak self] in self?.aiStorage?.detachEngine() }
         let center = NotificationCenter.default
@@ -756,6 +764,7 @@ final class KeyboardViewController: UIInputViewController {
         documentID = nil
         hadActiveComposition = false
         input.resetComposition()
+        input.forgetDeletions()
         aiStorage?.keyboardWillHide()
         if didRegisterWithCoordinator {
             LocalModelCoordinator.shared.controllerDidDisappear(ObjectIdentifier(self))
@@ -817,6 +826,9 @@ final class KeyboardViewController: UIInputViewController {
             // 换了输入框（或同一输入框在消失后重新获得焦点）：首帧前或异步收尾未完时不抢做磁盘/XPC
             let policy: RestorePolicy = (!isVisible || appearSetupPending) ? .deferAll : .immediate
             syncField(policy: policy)
+        } else if input.isLookingBack {
+            // 键盘自己为了看前面还有什么字移了一下光标，马上移回来：别的都不用跟着变
+            input.hostTextDidChange()
         } else {
             hostInterrupted = false
             // 说话时用户移动了光标或改了字：留下文字时按新的位置记。
@@ -1018,8 +1030,9 @@ final class KeyboardViewController: UIInputViewController {
         config.split = split
         config.nineKey = nineKey
         config.t9SideRailMode = t9RailMode
-        config.shuangpin = chinese ? settings.activeShuangpinScheme : nil
+        config.shuangpin = chinese && settings.shuangpinHints ? settings.activeShuangpinScheme : nil
         config.swipeUpSymbols = settings.swipeUpSymbols
+        config.deleteGestures = settings.deleteKeyGestures
         config.isComposing = composing
         rootView.keyboard.apply(config)
         // 新的键面先按旧位置排了一遍：当场布局，免得这一拍里落下的手指按错键
@@ -1034,9 +1047,9 @@ final class KeyboardViewController: UIInputViewController {
             let pager = input.pager
             rootView.strip.show(CompositionModel(view: input.view), landscape: landscape, prominent: unfoldedNineKey)
             if !unfoldedNineKey {
-                rootView.bar.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
+                rootView.bar.show(pager.candidates, batch: input.candidateBatch, hasMore: pager.hasMore, landscape: landscape)
                 if rootView.isGridExpanded {
-                    rootView.grid.show(pager.candidates, hasMore: pager.hasMore, landscape: landscape)
+                    rootView.grid.show(pager.candidates, batch: input.candidateBatch, hasMore: pager.hasMore, landscape: landscape)
                 }
             }
         } else {
@@ -1080,15 +1093,22 @@ final class KeyboardViewController: UIInputViewController {
         }
         let showSettings = !composing && !voiceActive && rootView.isSettingsExpanded
         let showSymbols = page == .symbols
-        let canOfferVoicePill = !composing
+        let canOfferPill = !composing
             && !voiceActive
             && !showSettings
             && !showSymbols
             && !rootView.keyboard.isTrackpadActive
-        let canRestoreVoiceOriginal = canOfferVoicePill && pendingVoiceOriginal != nil
-        let canOfferHeldVoice = canOfferVoicePill && !canRestoreVoiceOriginal && matchingHeldVoice != nil
+        let canRestoreVoiceOriginal = canOfferPill && pendingVoiceOriginal != nil
+        let undoOffer = canOfferPill && !canRestoreVoiceOriginal ? input.undoOffer : nil
+        let canOfferHeldVoice = canOfferPill && !canRestoreVoiceOriginal && undoOffer == nil && matchingHeldVoice != nil
         if canRestoreVoiceOriginal && temporaryNotice == nil {
             status = settings.voicePolish ? "已整理语音" : "已按个人词库更正"
+        } else if let undoOffer, temporaryNotice == nil {
+            switch undoOffer {
+            case .clearedPinyin: status = "已清空拼音"
+            case .clearedText: status = "已清空"
+            case .deleted(let count): status = "已删除 \(count) 字"
+            }
         } else if canOfferHeldVoice && temporaryNotice == nil {
             status = "有语音未上屏"
         }
@@ -1097,6 +1117,7 @@ final class KeyboardViewController: UIInputViewController {
         #endif
         rootView.toolbar.setStatus(status)
         rootView.toolbar.setRestoreOriginalVisible(canRestoreVoiceOriginal)
+        rootView.toolbar.setUndoDeletionVisible(undoOffer != nil)
         rootView.toolbar.setHeldVoiceVisible(canOfferHeldVoice)
         rootView.toolbar.setVoiceControl(visible: settings.voiceInput && !composing, active: voiceActive)
         let unfoldedAccessory: IdleToolbarView.UnfoldedAccessory
@@ -1120,8 +1141,8 @@ final class KeyboardViewController: UIInputViewController {
             && !rootView.keyboard.isTrackpadActive
             && temporaryNotice == nil
             && !canRestoreVoiceOriginal
-        // 有「恢复语音」时先不显示提示：状态文字要说明有语音没上屏
-        let showsNotice = isIdle && !canOfferHeldVoice
+        // 有「恢复语音」「撤销删除」时先不显示提示：状态文字要说明这个按钮是做什么的
+        let showsNotice = isIdle && !canOfferHeldVoice && undoOffer == nil
         rootView.toolbar.setNotice(showsNotice ? notice : nil)
         if showsNotice, notice != nil { prepareNoticeLink() }
         rootView.isSymbolPanelVisible = showSymbols
@@ -1134,6 +1155,7 @@ final class KeyboardViewController: UIInputViewController {
                 rootView.t9CandidatePanel.apply(
                     .composing(
                         candidates: input.pager.candidates,
+                        batch: input.candidateBatch,
                         hasMore: input.pager.hasMore,
                         syllables: input.view.effectiveT9Syllables
                     ),
@@ -1316,6 +1338,10 @@ final class KeyboardViewController: UIInputViewController {
         rootView.isGridExpanded = false
         input.selectCandidate(at: index)
         input.isGridExpanded = false
+        if !input.isComposing {
+            rootView.toolbar.ignoreTouchesAfterPick()
+            rootView.t9CandidatePanelIfLoaded?.ignoreTouchesAfterPick()
+        }
     }
 }
 
@@ -1368,6 +1394,31 @@ extension KeyboardViewController: KeyboardViewDelegate {
         case .globe:
             break
         }
+    }
+
+    func keyboardView(_ keyboardView: KeyboardView, didRepeatBackspace tick: Int) {
+        input.repeatBackspace(tick: tick)
+    }
+
+    func keyboardView(_ keyboardView: KeyboardView, didSlideBackspaceBy count: Int) {
+        if input.slideDelete(by: count) { feedback.trackpadStep() }
+    }
+
+    func keyboardView(_ keyboardView: KeyboardView, willPerform gesture: DeleteGesture) -> Bool {
+        let isPossible = gesture == .clear ? input.canClear : input.canUndoDeletion
+        if isPossible { feedback.trackpadActivated() }
+        return isPossible
+    }
+
+    func keyboardView(_ keyboardView: KeyboardView, didPerform gesture: DeleteGesture) {
+        switch gesture {
+        case .clear: input.clearBackward()
+        case .undo: input.undoDeletion()
+        }
+    }
+
+    func keyboardViewDidEndBackspace(_ keyboardView: KeyboardView) {
+        input.endBackspace()
     }
 
     func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView) {
@@ -1636,6 +1687,14 @@ extension KeyboardViewController: SymbolPanelDelegate {
 
     func symbolPanelDidTriggerBackspace(_ panel: SymbolPanelView) {
         input.backspace()
+    }
+
+    func symbolPanel(_ panel: SymbolPanelView, didRepeatBackspace tick: Int) {
+        input.repeatBackspace(tick: tick)
+    }
+
+    func symbolPanelDidEndBackspace(_ panel: SymbolPanelView) {
+        input.endBackspace()
     }
 
     func symbolPanelDidTouchDown(_ panel: SymbolPanelView) {

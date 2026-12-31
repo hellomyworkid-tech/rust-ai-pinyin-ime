@@ -45,6 +45,12 @@ final class KeyboardSmokeTests: XCTestCase {
         start.press(forDuration: 0.02, thenDragTo: end)
     }
 
+    /// 按着删除键滑到 (dx, dy) 那么远再松开
+    private func dragDeleteKey(dx: CGFloat = 0, dy: CGFloat = 0) {
+        let start = key("删除").coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        start.press(forDuration: 0.05, thenDragTo: start.withOffset(CGVector(dx: dx, dy: dy)))
+    }
+
     private func type(_ letters: String) {
         for c in letters { tap(String(c)) }
     }
@@ -221,7 +227,7 @@ final class KeyboardSmokeTests: XCTestCase {
         waitForText("你好。qp")
         tap("上档")
         screenshot("letters-only-uppercase")
-        type("q")
+        type("Q")
         waitForText("你好。qpQ")
         tap("数字")
         tap("1")
@@ -257,6 +263,58 @@ final class KeyboardSmokeTests: XCTestCase {
         tap("中文，点按切换到英文")
         XCTAssertTrue(key("q").waitForExistence(timeout: 3))
         screenshot("letters-only-landscape")
+    }
+
+    /// 删除键：上滑清空，按钮和下滑都能撤销，左滑连着删；正在打字时只清拼音；关掉手势以后滑动不起作用
+    func testDeleteKeyGestures() {
+        focusAndWaitForKeyboard()
+        for word in [("nihao", "你好"), ("shijie", "世界")] {
+            type(word.0)
+            let candidate = app.buttons[word.1].firstMatch
+            XCTAssertTrue(candidate.waitForExistence(timeout: 3))
+            candidate.tap()
+        }
+        waitForText("你好世界")
+        let undo = app.buttons["撤销删除"].firstMatch
+
+        dragDeleteKey(dy: -90)
+        XCTAssertTrue(undo.waitForExistence(timeout: 3))
+        XCTAssertFalse(fieldText.contains("你"), "上滑没有清空：\(fieldText)")
+        screenshot("delete-cleared")
+        undo.tap()
+        waitForText("你好世界")
+        XCTAssertTrue(undo.waitForNonExistence(timeout: 3))
+
+        dragDeleteKey(dy: -90)
+        XCTAssertTrue(undo.waitForExistence(timeout: 3))
+        dragDeleteKey(dy: 45)
+        waitForText("你好世界")
+
+        // 只删了几个字，不给按钮，下滑照样能撤销
+        dragDeleteKey(dx: -80)
+        XCTAssertFalse(fieldText.contains("你"), "左滑没有连着删：\(fieldText)")
+        XCTAssertFalse(undo.exists)
+        dragDeleteKey(dy: 45)
+        waitForText("你好世界")
+
+        type("nihao")
+        XCTAssertTrue(app.buttons["你好"].firstMatch.waitForExistence(timeout: 3))
+        dragDeleteKey(dy: -90)
+        XCTAssertTrue(app.buttons["你好"].firstMatch.waitForNonExistence(timeout: 3))
+        waitForText("你好世界")
+        undo.tap()
+        XCTAssertTrue(app.buttons["你好"].firstMatch.waitForExistence(timeout: 3), "清掉的拼音没有放回来")
+
+        app.terminate()
+        app.launchEnvironment["HOST_TEST_DELETE_GESTURES"] = "0"
+        app.launch()
+        focusAndWaitForKeyboard()
+        type("nihao")
+        app.buttons["你好"].firstMatch.tap()
+        waitForText("你好")
+        dragDeleteKey(dy: -90)
+        waitForText("你")
+        XCTAssertFalse(undo.exists)
     }
 
     private func syllableChip(_ label: String) -> XCUIElement {

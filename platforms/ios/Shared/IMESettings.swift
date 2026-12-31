@@ -110,6 +110,10 @@ struct IMESettings: Codable, Equatable {
     var shuangpinScheme: ShuangpinScheme = .xiaohe
     /// 字母键和九宫格键上划输入数字和符号，键帽上方标出来；关闭后不标，也没有上划
     var swipeUpSymbols = true
+    /// 用双拼时在键帽上标出每个键的声母和韵母；关闭后键帽只有字母，大小和全拼时一样
+    var shuangpinHints = true
+    /// 按着删除键左滑逐字删、滑回来逐字恢复，上滑清空，下滑撤销；关闭后只有点按和按住
+    var deleteKeyGestures = true
     /// iPhone Duo 展开态九宫格时按键区是否靠右（true = 左候选右九宫格；false = 左九宫格右候选）
     var nineKeyRightHanded = true
     /// 在键盘顶部工具栏显示离线语音输入麦克风按钮
@@ -146,6 +150,8 @@ struct IMESettings: Codable, Equatable {
         shuangpin = c.value(.shuangpin) ?? d.shuangpin
         shuangpinScheme = c.value(.shuangpinScheme) ?? d.shuangpinScheme
         swipeUpSymbols = c.value(.swipeUpSymbols) ?? d.swipeUpSymbols
+        shuangpinHints = c.value(.shuangpinHints) ?? d.shuangpinHints
+        deleteKeyGestures = c.value(.deleteKeyGestures) ?? d.deleteKeyGestures
         nineKeyRightHanded = c.value(.nineKeyRightHanded) ?? d.nineKeyRightHanded
         voiceInput = c.value(.voiceInput) ?? d.voiceInput
         voiceASRMode = c.value(.voiceASRMode) ?? d.voiceASRMode

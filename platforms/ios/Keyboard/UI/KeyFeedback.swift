@@ -33,7 +33,7 @@ final class KeyFeedback {
         generator?.impactOccurred()
     }
 
-    /// 长按空格进入触控板光标控制时的触感确认
+    /// 长按空格进入触控板光标控制、按着删除键上滑或下滑过线时的触感确认
     func trackpadActivated() {
         guard hapticsEnabled, let view else { return }
         if trackpadActivateGenerator == nil {
@@ -46,7 +46,7 @@ final class KeyFeedback {
         trackpadStepGenerator?.prepare()
     }
 
-    /// 触控板滑动每移动一格光标时的细腻步进触感
+    /// 触控板滑动每移动一格光标、按着删除键每滑过一个字时的细腻步进触感
     func trackpadStep() {
         guard hapticsEnabled, let view else { return }
         if trackpadStepGenerator == nil {

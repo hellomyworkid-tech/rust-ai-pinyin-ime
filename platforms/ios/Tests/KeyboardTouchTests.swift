@@ -7,6 +7,7 @@ final class KeyboardTouchTests: XCTestCase {
     private final class Host: KeyboardViewDelegate {
         var config: KeyboardView.Config
         var actions: [KeyAction] = []
+        var onTrigger: ((KeyAction) -> Void)?
         var trackpadChanges: [Bool] = []
         var cursorMoves = 0
         var punctuation: [String] = []
@@ -15,6 +16,7 @@ final class KeyboardTouchTests: XCTestCase {
 
         func keyboardView(_ keyboardView: KeyboardView, didTrigger action: KeyAction) {
             actions.append(action)
+            defer { onTrigger?(action) }
             switch action {
             case .page(let page): config.page = page
             case .t9Separator: config.page = .symbols
@@ -26,6 +28,21 @@ final class KeyboardTouchTests: XCTestCase {
             keyboardView.apply(config)
         }
         var usesNineKey = false
+        /// 按住删除键连删的次数、滑动的步数、松开前后的手势、抬起的次数
+        var repeats: [Int] = []
+        var slides: [Int] = []
+        var armed: [DeleteGesture] = []
+        var performed: [DeleteGesture] = []
+        var deleteEnds = 0
+        var canPerform = true
+        func keyboardView(_ keyboardView: KeyboardView, didRepeatBackspace tick: Int) { repeats.append(tick) }
+        func keyboardView(_ keyboardView: KeyboardView, didSlideBackspaceBy count: Int) { slides.append(count) }
+        func keyboardView(_ keyboardView: KeyboardView, willPerform gesture: DeleteGesture) -> Bool {
+            armed.append(gesture)
+            return canPerform
+        }
+        func keyboardView(_ keyboardView: KeyboardView, didPerform gesture: DeleteGesture) { performed.append(gesture) }
+        func keyboardViewDidEndBackspace(_ keyboardView: KeyboardView) { deleteEnds += 1 }
         func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView) {}
         func keyboardView(_ keyboardView: KeyboardView, didChangeTrackpadActive active: Bool) { trackpadChanges.append(active) }
         func keyboardView(_ keyboardView: KeyboardView, didMoveCursorBy offset: Int) { cursorMoves += 1 }
@@ -142,16 +159,180 @@ final class KeyboardTouchTests: XCTestCase {
         let keyboard = laidOut(host.config, size: CGSize(width: 390, height: 216))
         keyboard.delegate = host
         let page = try center("数字", in: keyboard), send = try center("发送", in: keyboard)
-        keyboard.dispatchTouchBegin(id: 1, at: page)
-        keyboard.dispatchTouchBegin(id: 2, at: send)
-        keyboard.dispatchTouchEnd(id: 1)
-        keyboard.dispatchTouchMove(id: 2, to: page)
+        keyboard.dispatchTouchBegin(id: 1, at: send)
+        keyboard.dispatchTouchBegin(id: 2, at: page)
         keyboard.dispatchTouchEnd(id: 2)
         XCTAssertEqual(host.actions, [.page(.numbers)])
+        keyboard.dispatchTouchMove(id: 1, to: page)
+        keyboard.dispatchTouchMove(id: 1, to: send)
+        keyboard.dispatchTouchEnd(id: 1)
+        XCTAssertEqual(host.actions, [.page(.numbers)])
+    }
+
+    /// 换页键、中英键还没抬起就按了下一个键：先换页，这一下按新的键位算。以前会丢掉这个字
+    func testKeyPressedWhileHoldingAPageKeyLandsOnTheNewPage() throws {
+        let size = CGSize(width: 390, height: 216)
+        let cases: [(from: KeyboardView.Config, held: String, to: KeyboardView.Config, target: String, nineKey: Bool,
+                     expected: [KeyAction])] = [
+            (config(), "数字", config(.numbers), "1", false, [.page(.numbers), .symbol("1")]),
+            (config(.numbers), "字母", config(), "q", false, [.page(.letters), .letter("q")]),
+            (config(), "中文，点按切换到英文", config(chinese: false), "q", false, [.toggleLanguage, .letter("q")]),
+            (config(chinese: false), "英文，点按切换到中文", config(nineKey: true), "ABC，数字 2", true,
+             [.toggleLanguage, .t9Key(digit: "2", letters: "ABC")]),
+        ]
+        for c in cases {
+            for liftHeldFirst in [true, false] {
+                let host = Host(c.from)
+                host.usesNineKey = c.nineKey
+                let keyboard = laidOut(c.from, size: size)
+                keyboard.delegate = host
+                let target = try center(c.target, in: laidOut(c.to, size: size))
+                keyboard.dispatchTouchBegin(id: 1, at: try center(c.held, in: keyboard))
+                XCTAssertEqual(host.actions, [], "单独按着还不换页，滑开可以反悔")
+                keyboard.dispatchTouchBegin(id: 2, at: target)
+                XCTAssertEqual(host.actions, [c.expected[0]])
+                for id in liftHeldFirst ? [1, 2] : [2, 1] { keyboard.dispatchTouchEnd(id: id) }
+                XCTAssertEqual(host.actions, c.expected, "按着「\(c.held)」按「\(c.target)」")
+                XCTAssertFalse(keys(in: keyboard).contains { $0.isPressed })
+            }
+        }
+    }
+
+    /// 先换到的是符号面板：按键区马上被盖住，后按的那一下不算
+    func testKeyPressedWhileHoldingTheSymbolKeyIsCovered() throws {
+        let host = Host(config(.numbers))
+        let root = makeRoot(host, composing: false)
+        host.onTrigger = { if $0 == .page(.symbols) { root.isSymbolPanelVisible = true } }
+        root.keyboard.dispatchTouchBegin(id: 1, at: try center("符号", in: root.keyboard))
+        root.keyboard.dispatchTouchBegin(id: 2, at: try center("5", in: root.keyboard))
+        root.keyboard.dispatchTouchEnd(id: 2)
+        root.keyboard.dispatchTouchEnd(id: 1)
+        XCTAssertEqual(host.actions, [.page(.symbols)])
+    }
+
+    // MARK: - 滑开就不触发
+
+    /// 回车、空格、中英、换页这些键按错了可以滑开反悔；手指在键附近晃一下照样算
+    func testSlidingAwayFromAFunctionKeyCancelsIt() throws {
+        let size = CGSize(width: 390, height: 216)
+        var composing = config(nineKey: true)
+        composing.isComposing = true
+        let cases: [(KeyboardView.Config, String, KeyAction)] = [
+            (config(), "发送", .returnKey), (config(), "空格", .space), (config(), "数字", .page(.numbers)),
+            (config(), "中文，点按切换到英文", .toggleLanguage),
+            (config(nineKey: true), "发送", .returnKey), (config(nineKey: true), "换行", .literal("\n")),
+            (composing, "重输", .t9Clear), (config(nineKey: true), "空格", .space),
+        ]
+        for (form, label, action) in cases {
+            let host = Host(form)
+            host.usesNineKey = form.nineKey
+            let keyboard = laidOut(form, size: size)
+            keyboard.delegate = host
+            let key = try XCTUnwrap(keys(in: keyboard).first { $0.accessibilityLabel == label })
+            let start = CGPoint(x: key.frame.midX, y: key.frame.midY)
+            let away = CGPoint(x: start.x, y: key.frame.minY > 100 ? key.frame.minY - 70 : key.frame.maxY + 70)
+
+            keyboard.dispatchTouchBegin(id: 1, at: start)
+            XCTAssertTrue(key.isPressed)
+            keyboard.dispatchTouchMove(id: 1, to: away)
+            XCTAssertFalse(key.isPressed, "「\(label)」滑开以后不再亮着")
+            keyboard.dispatchTouchEnd(id: 1)
+            XCTAssertEqual(host.actions, [], "「\(label)」滑开以后抬起不触发")
+
+            // 滑开又滑回来，照常触发
+            keyboard.dispatchTouchBegin(id: 2, at: start)
+            keyboard.dispatchTouchMove(id: 2, to: away)
+            keyboard.dispatchTouchMove(id: 2, to: CGPoint(x: start.x, y: start.y + 3))
+            XCTAssertTrue(key.isPressed)
+            keyboard.dispatchTouchEnd(id: 2)
+            XCTAssertEqual(host.actions, [action], label)
+
+            // 滑出去不远：手指抬起时常见的晃动
+            host.actions = []
+            let settled = laidOut(form, size: size)
+            settled.delegate = host
+            settled.dispatchTouchBegin(id: 3, at: start)
+            settled.dispatchTouchMove(id: 3, to: CGPoint(x: start.x + 12, y: key.frame.minY - 20))
+            settled.dispatchTouchEnd(id: 3)
+            XCTAssertEqual(host.actions, [action], label)
+        }
+    }
+
+    /// 滑开的键，另一指按下时也不提前触发；字母和九宫格键不受影响
+    func testSlidAwayKeysAreNotCommittedByTheNextPress() throws {
+        let size = CGSize(width: 390, height: 216)
+        for label in ["空格", "数字"] {
+            let host = Host(config())
+            let keyboard = laidOut(host.config, size: size)
+            keyboard.delegate = host
+            let start = try center(label, in: keyboard)
+            keyboard.dispatchTouchBegin(id: 1, at: start)
+            keyboard.dispatchTouchMove(id: 1, to: CGPoint(x: start.x, y: start.y - 120))
+            keyboard.dispatchTouchBegin(id: 2, at: try center("b", in: keyboard))
+            XCTAssertEqual(host.actions, [], label)
+            keyboard.dispatchTouchEnd(id: 2)
+            keyboard.dispatchTouchEnd(id: 1)
+            XCTAssertEqual(host.actions, [.letter("b")], label)
+        }
+        let nineKey = Host(config(nineKey: true))
+        let keyboard = laidOut(nineKey.config, size: size)
+        keyboard.delegate = nineKey
+        let mno = try center("MNO，数字 6", in: keyboard)
+        keyboard.dispatchTouchBegin(id: 1, at: mno)
+        keyboard.dispatchTouchMove(id: 1, to: CGPoint(x: mno.x + 90, y: mno.y))
+        keyboard.dispatchTouchEnd(id: 1)
+        XCTAssertEqual(nineKey.actions.count, 1, "九宫格的字母键滑到哪儿抬起都要出字")
+    }
+
+    /// 在空格上没按住就横着滑：想移光标，不打空格（输入中打空格会把首选上屏）
+    func testQuickSlideAlongSpaceTypesNothing() throws {
+        let host = Host(config())
+        let keyboard = laidOut(host.config, size: CGSize(width: 390, height: 216))
+        keyboard.delegate = host
+        let space = try center("空格", in: keyboard)
+        for (distance, expected) in [(CGFloat(50), 0), (-50, 0), (30, 1), (-30, 1)] {
+            host.actions = []
+            keyboard.dispatchTouchBegin(id: 1, at: space)
+            keyboard.dispatchTouchMove(id: 1, to: CGPoint(x: space.x + distance, y: space.y))
+            keyboard.dispatchTouchEnd(id: 1)
+            XCTAssertEqual(host.actions, Array(repeating: .space, count: expected), "横滑 \(distance)")
+        }
+        // 长按进了光标模式的照旧
+        keyboard.dispatchTouchBegin(id: 2, at: space)
+        wait(KeyboardView.spaceTrackpadDelay + 0.1)
+        keyboard.dispatchTouchMove(id: 2, to: CGPoint(x: space.x + 50, y: space.y))
+        XCTAssertTrue(keyboard.isTrackpadActive)
+        XCTAssertGreaterThan(host.cursorMoves, 0)
+        keyboard.dispatchTouchEnd(id: 2)
     }
 
     /// 第二指按下让第一指的键先生效、界面当场换页：第二指已经作废，它的气泡不能再弹出来（没有人会去收）
     func testPreviewOfDroppedTouchIsNotShown() throws {
+        let root = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 266))
+        let host = Host(config())
+        let keyboard = laidOut(host.config, size: CGSize(width: 390, height: 216))
+        let preview = KeyPreviewView()
+        root.addSubview(keyboard)
+        root.addSubview(preview)
+        keyboard.preview = preview
+        keyboard.delegate = host
+        // 逗号让输入结束，控制器把界面换到数字页（这里直接换）
+        host.onTrigger = { [unowned host, unowned keyboard] action in
+            guard action == .symbol(",") else { return }
+            host.config.page = .numbers
+            keyboard.apply(host.config)
+        }
+        keyboard.dispatchTouchBegin(id: 1, at: try center("，", in: keyboard))
+        XCTAssertFalse(preview.isHidden)
+        keyboard.dispatchTouchBegin(id: 2, at: try center("b", in: keyboard))
+        XCTAssertEqual(host.actions, [.symbol(",")])
+        XCTAssertTrue(preview.isHidden)
+        keyboard.dispatchTouchEnd(id: 2)
+        XCTAssertEqual(host.actions, [.symbol(",")])
+    }
+
+    /// 九宫格的「换行」是功能键：按下不弹气泡（以前弹出一个空白的），别的手指按下时也不提前触发
+    func testNineKeyNewlineActsLikeReturn() throws {
         let root = UIView(frame: CGRect(x: 0, y: 0, width: 390, height: 266))
         let host = Host(config(nineKey: true))
         let keyboard = laidOut(host.config, size: CGSize(width: 390, height: 216))
@@ -160,12 +341,14 @@ final class KeyboardTouchTests: XCTestCase {
         root.addSubview(preview)
         keyboard.preview = preview
         keyboard.delegate = host
-        keyboard.dispatchTouchBegin(id: 1, at: try center("常用符号", in: keyboard))
-        keyboard.dispatchTouchBegin(id: 2, at: try center("换行", in: keyboard))
-        XCTAssertEqual(host.actions, [.t9Separator])
+        keyboard.dispatchTouchBegin(id: 1, at: try center("换行", in: keyboard))
         XCTAssertTrue(preview.isHidden)
+        keyboard.dispatchTouchBegin(id: 2, at: try center("ABC，数字 2", in: keyboard))
+        XCTAssertEqual(host.actions, [])
+        keyboard.dispatchTouchEnd(id: 1)
+        XCTAssertEqual(host.actions, [.literal("\n")])
         keyboard.dispatchTouchEnd(id: 2)
-        XCTAssertEqual(host.actions, [.t9Separator])
+        XCTAssertEqual(host.actions, [.literal("\n"), .t9Key(digit: "2", letters: "ABC")])
     }
 
     /// 键位表和排布对不上时，对不上的序号当没有这个键，不越界
@@ -232,32 +415,39 @@ final class KeyboardTouchTests: XCTestCase {
             let root = makeRoot(host, composing: panel.composing)
             let backspace = try center("删除", in: root.keyboard)
             root.keyboard.dispatchTouchBegin(id: 1, at: backspace)
-            wait(KeyboardView.repeatDelay + 4 * KeyboardView.repeatInterval)
-            XCTAssertGreaterThan(host.actions.count, 1, "按住应当连删")
+            wait(BackspaceRepeater.delay + 4 * BackspaceRepeater.interval)
+            XCTAssertEqual(host.actions, [.backspace])
+            XCTAssertGreaterThan(host.repeats.count, 1, "按住应当连删")
+            XCTAssertEqual(host.repeats, Array(0..<host.repeats.count))
 
             panel.set(root, true)
-            let deleted = host.actions.count
+            let deleted = host.repeats.count
+            XCTAssertEqual(host.deleteEnds, 1, "\(panel.name)盖住就算抬起")
             XCTAssertFalse(keys(in: root.keyboard).contains { $0.isPressed }, panel.name)
-            wait(4 * KeyboardView.repeatInterval)
-            XCTAssertEqual(host.actions.count, deleted, "\(panel.name)盖住以后还在删")
+            wait(4 * BackspaceRepeater.interval)
+            XCTAssertEqual(host.repeats.count, deleted, "\(panel.name)盖住以后还在删")
             root.keyboard.dispatchTouchEnd(id: 1)
-            XCTAssertEqual(host.actions.count, deleted, panel.name)
+            XCTAssertEqual(host.repeats.count, deleted, panel.name)
+            XCTAssertEqual(host.deleteEnds, 1, panel.name)
 
             // 盖上之前就排着队的按下，盖住以后才派发
             root.keyboard.dispatchTouchBegin(id: 2, at: backspace)
             root.keyboard.dispatchTouchEnd(id: 2)
-            XCTAssertEqual(host.actions.count, deleted, panel.name)
+            XCTAssertEqual(host.actions, [.backspace], panel.name)
+            XCTAssertEqual(host.deleteEnds, 1, panel.name)
 
             // 收起面板后照常连删，抬手即停
             panel.set(root, false)
             root.layoutIfNeeded()
             root.keyboard.dispatchTouchBegin(id: 3, at: backspace)
-            wait(KeyboardView.repeatDelay + 4 * KeyboardView.repeatInterval)
-            XCTAssertGreaterThan(host.actions.count, deleted + 1, panel.name)
+            wait(BackspaceRepeater.delay + 4 * BackspaceRepeater.interval)
+            XCTAssertEqual(host.actions, [.backspace, .backspace], panel.name)
+            XCTAssertGreaterThan(host.repeats.count, deleted + 1, panel.name)
             root.keyboard.dispatchTouchEnd(id: 3)
-            let total = host.actions.count
-            wait(3 * KeyboardView.repeatInterval)
-            XCTAssertEqual(host.actions.count, total)
+            XCTAssertEqual(host.deleteEnds, 2, panel.name)
+            let total = host.repeats.count
+            wait(3 * BackspaceRepeater.interval)
+            XCTAssertEqual(host.repeats.count, total)
         }
     }
 
@@ -313,6 +503,47 @@ final class KeyboardTouchTests: XCTestCase {
         root.isSettingsExpanded = false
         rail.onSelectPunctuation?("，")
         XCTAssertEqual(host.punctuation, ["，"])
+    }
+
+    /// 竖栏外面到屏幕左边、到按键区顶还有几个点宽的缝：按在那里算按在竖栏最近的一项上，别处不受影响
+    func testNineKeyRailTakesPressesInTheGapAroundIt() throws {
+        var nineKey = config(nineKey: true)
+        nineKey.t9SideRailMode = .punctuation(["，", "。", "？", "！"])
+        let keyboard = laidOut(nineKey, size: CGSize(width: 390, height: 216))
+        let rail = try XCTUnwrap(keyboard.subviews.compactMap { $0 as? T9SideRailView }.first)
+        rail.layoutIfNeeded()
+        XCTAssertGreaterThan(rail.frame.minX, 0)
+        XCTAssertGreaterThan(rail.frame.minY, 0)
+        func hit(_ x: CGFloat, _ y: CGFloat) -> String? {
+            var view = keyboard.hitTest(CGPoint(x: x, y: y), with: nil)
+            while let current = view, !(current is UIControl) { view = current.superview }
+            return view?.accessibilityLabel
+        }
+        let inside = hit(rail.frame.midX, rail.frame.minY + 10)
+        XCTAssertNotNil(inside)
+        XCTAssertEqual(hit(0.5, rail.frame.minY + 10), inside)
+        XCTAssertEqual(hit(rail.frame.midX, 0.5), inside)
+        XCTAssertEqual(hit(0.5, 0.5), inside)
+        // 右边、下面归别的键
+        XCTAssertNil(hit(rail.frame.maxX + 1, rail.frame.minY + 10))
+        XCTAssertNil(hit(rail.frame.midX, rail.frame.maxY + 1))
+    }
+
+    // MARK: - 旁白
+
+    /// 上档键要念得出现在是哪种状态，字母键念出来的大小写和要打的一样
+    func testVoiceOverTellsTheShiftState() throws {
+        for (shift, value, letter) in [(ShiftState.Mode.off, "小写", "a"), (.once, "下一个字母大写", "A"), (.locked, "大写锁定", "A")] {
+            var form = config(chinese: false)
+            form.shift = shift
+            let keyboard = laidOut(form, size: CGSize(width: 390, height: 216))
+            let key = try XCTUnwrap(keys(in: keyboard).first { $0.accessibilityLabel == "上档" })
+            XCTAssertEqual(key.accessibilityValue, value)
+            XCTAssertNoThrow(try center(letter, in: keyboard))
+            form.page = .numbers
+            keyboard.apply(form)
+            XCTAssertFalse(keys(in: keyboard).contains { $0.accessibilityValue != nil }, "换页以后别的键不带着这句")
+        }
     }
 
     // MARK: - 空格与字母连打

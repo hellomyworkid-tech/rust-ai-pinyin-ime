@@ -2,7 +2,7 @@ import UIKit
 
 protocol CandidateBarDelegate: AnyObject {
     func candidateBar(_ bar: CandidateBarView, didSelect index: Int)
-    /// 手指按在 / 离开候选上（期间到达的 AI 结果先不刷新）
+    /// 候选栏正被用着 / 用完了（期间到达的 AI 结果先不刷新），见 CandidateListUse
     func candidateBar(_ bar: CandidateBarView, isTouching: Bool)
     /// 滑到了末尾，需要下一页
     func candidateBarNeedsMore(_ bar: CandidateBarView)
@@ -13,24 +13,43 @@ protocol CandidateBarDelegate: AnyObject {
 final class CandidateBarView: UIView, UIScrollViewDelegate {
     weak var delegate: CandidateBarDelegate?
 
-    private let scrollView = TouchCancellingScrollView()
+    private let scrollView: UIScrollView
     private let expandButton = UIButton(type: .system)
     private let expandSeparator = UIView()
     /// 展开网格时候选栏位置上的提示
     private let summaryLabel = UILabel()
     private var cells: [CandidateCell] = []
     private var candidates: [IMECandidate] = []
+    private var batch = 0
     private var hasMore = false
     private var landscape = false
     private var requestedMore = false
+    private lazy var use = CandidateListUse(isAwayFromStart: { [weak self] in
+        // 第一个候选已经滑出去大半
+        guard let self, !self.isHidden, let first = self.cells.first else { return false }
+        return self.scrollView.contentOffset.x > first.frame.midX
+    }, report: { [weak self] inUse in
+        guard let self else { return }
+        self.delegate?.candidateBar(self, isTouching: inUse)
+    })
 
     static let expandButtonWidth: CGFloat = 44
+
+    override var isHidden: Bool {
+        didSet { if isHidden, !oldValue { use.reset() } }
+    }
 
     var horizontalInset: CGFloat = 0 {
         didSet { if horizontalInset != oldValue { setNeedsLayout() } }
     }
 
-    override init(frame: CGRect) {
+    override convenience init(frame: CGRect) {
+        self.init(frame: frame, scrollView: TouchCancellingScrollView())
+    }
+
+    /// 测试里可以换上假的滚动区
+    init(frame: CGRect, scrollView: UIScrollView) {
+        self.scrollView = scrollView
         super.init(frame: frame)
         scrollView.showsHorizontalScrollIndicator = false
         scrollView.showsVerticalScrollIndicator = false
@@ -69,18 +88,20 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
         summaryLabel.isHidden = !expanded
     }
 
-    /// 显示候选。列表没变就什么都不做；第一项变了（新输入）就滚回开头
-    func show(_ newCandidates: [IMECandidate], hasMore newHasMore: Bool, landscape newLandscape: Bool) {
+    /// 显示候选。换了一批（见 InputController.candidateBatch），或者第一项变了，就滚回开头
+    func show(_ newCandidates: [IMECandidate], batch newBatch: Int, hasMore newHasMore: Bool, landscape newLandscape: Bool) {
         hasMore = newHasMore
         requestedMore = false
-        guard newCandidates != candidates || newLandscape != landscape else { return }
-        let restart = newCandidates.first != candidates.first || newCandidates.count < candidates.count
-        candidates = newCandidates
-        landscape = newLandscape
-        expandButton.isHidden = newCandidates.isEmpty
-        expandSeparator.isHidden = newCandidates.isEmpty
-        layoutCells()
-        if restart { scrollView.contentOffset = .zero }
+        let restart = newBatch != batch || newCandidates.first != candidates.first
+        batch = newBatch
+        if newCandidates != candidates || newLandscape != landscape {
+            candidates = newCandidates
+            landscape = newLandscape
+            expandButton.isHidden = newCandidates.isEmpty
+            expandSeparator.isHidden = newCandidates.isEmpty
+            layoutCells()
+        }
+        if restart { use.restart(scrollView) }
     }
 
     override func layoutSubviews() {
@@ -124,17 +145,29 @@ final class CandidateBarView: UIView, UIScrollViewDelegate {
     }
 
     @objc private func cellTouchDown(_ cell: CandidateCell) {
-        delegate?.candidateBar(self, isTouching: true)
+        use.press()
     }
 
     @objc private func cellTouchUpInside(_ cell: CandidateCell) {
-        // 先选，再松开「正在触摸」：压着的 AI 刷新不能抢在选词之前改掉下标
+        // 先选，再松开：压着的 AI 刷新不能抢在选词之前改掉下标
         delegate?.candidateBar(self, didSelect: cell.index)
-        delegate?.candidateBar(self, isTouching: false)
+        use.release()
     }
 
     @objc private func cellTouchEnded(_ cell: CandidateCell) {
-        delegate?.candidateBar(self, isTouching: false)
+        use.releaseLater()
+    }
+
+    func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        use.beginScrolling()
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { use.endScrolling() }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        use.endScrolling()
     }
 
     func scrollViewDidScroll(_ scrollView: UIScrollView) {

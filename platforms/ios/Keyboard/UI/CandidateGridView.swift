@@ -14,6 +14,7 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
     private let layout = UICollectionViewFlowLayout()
     private lazy var collectionView = UICollectionView(frame: .zero, collectionViewLayout: layout)
     private var candidates: [IMECandidate] = []
+    private var batch = 0
     private var hasMore = false
     private var landscape = false
     private var requestedMore = false
@@ -49,15 +50,17 @@ final class CandidateGridView: UIView, UICollectionViewDataSource, UICollectionV
         fatalError("init(coder:) has not been implemented")
     }
 
-    func show(_ newCandidates: [IMECandidate], hasMore newHasMore: Bool, landscape newLandscape: Bool) {
+    func show(_ newCandidates: [IMECandidate], batch newBatch: Int, hasMore newHasMore: Bool, landscape newLandscape: Bool) {
         hasMore = newHasMore
         requestedMore = false
-        guard newCandidates != candidates || newLandscape != landscape else { return }
-        let restart = newCandidates.first != candidates.first
-        candidates = newCandidates
-        landscape = newLandscape
-        pack()
-        collectionView.reloadData()
+        let restart = newBatch != batch || newCandidates.first != candidates.first
+        batch = newBatch
+        if newCandidates != candidates || newLandscape != landscape {
+            candidates = newCandidates
+            landscape = newLandscape
+            pack()
+            collectionView.reloadData()
+        }
         if restart { collectionView.setContentOffset(.zero, animated: false) }
     }
 

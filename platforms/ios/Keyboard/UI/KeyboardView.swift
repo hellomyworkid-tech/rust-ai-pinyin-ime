@@ -1,8 +1,18 @@
 import UIKit
 
 protocol KeyboardViewDelegate: AnyObject {
-    /// 键被触发（字母、字符、空格等在抬手时；上档、退格在按下时；退格按住会反复触发）
+    /// 键被触发（字母、字符、空格等在抬手时；上档、删除在按下时）
     func keyboardView(_ keyboardView: KeyboardView, didTrigger action: KeyAction)
+    /// 按住删除键，每隔一小段时间来一次；tick 是第几次，从 0 数起
+    func keyboardView(_ keyboardView: KeyboardView, didRepeatBackspace tick: Int)
+    /// 按着删除键横着滑：count 为正再删几个字，为负放回几个
+    func keyboardView(_ keyboardView: KeyboardView, didSlideBackspaceBy count: Int)
+    /// 按着删除键上滑、下滑过了线，松开就做。现在没有可做的返回 false，就不出提示
+    func keyboardView(_ keyboardView: KeyboardView, willPerform gesture: DeleteGesture) -> Bool
+    /// 过了线以后松开了。旁白的「撤销删除」也走这两步，那时没有按着删除键
+    func keyboardView(_ keyboardView: KeyboardView, didPerform gesture: DeleteGesture)
+    /// 删除键抬起，或者触摸被取消了
+    func keyboardViewDidEndBackspace(_ keyboardView: KeyboardView)
     /// 有键被按下（用于按键音、触感）
     func keyboardViewDidTouchDownKey(_ keyboardView: KeyboardView)
     /// 手指按到字母键上，抬起就会打出一个字母（true）；抬起了、改成上划或者触摸被取消了（false）。
@@ -21,6 +31,11 @@ protocol KeyboardViewDelegate: AnyObject {
 }
 
 extension KeyboardViewDelegate {
+    func keyboardView(_ keyboardView: KeyboardView, didRepeatBackspace tick: Int) {}
+    func keyboardView(_ keyboardView: KeyboardView, didSlideBackspaceBy count: Int) {}
+    func keyboardView(_ keyboardView: KeyboardView, willPerform gesture: DeleteGesture) -> Bool { false }
+    func keyboardView(_ keyboardView: KeyboardView, didPerform gesture: DeleteGesture) {}
+    func keyboardViewDidEndBackspace(_ keyboardView: KeyboardView) {}
     func keyboardView(_ keyboardView: KeyboardView, isLetterComing: Bool) {}
     func keyboardView(_ keyboardView: KeyboardView, didChangeTrackpadActive active: Bool) {}
     func keyboardView(_ keyboardView: KeyboardView, didMoveCursorBy offset: Int) {}
@@ -31,8 +46,38 @@ extension KeyboardViewDelegate {
     }
 }
 
+/// 按住删除键时的节奏：先等一会儿，再每隔一小段时间报一次
+final class BackspaceRepeater {
+    static let delay: TimeInterval = 0.45
+    static let interval: TimeInterval = 0.08
+
+    private var timer: Timer?
+    private let onRepeat: (Int) -> Void
+
+    init(onRepeat: @escaping (Int) -> Void) { self.onRepeat = onRepeat }
+
+    deinit { timer?.invalidate() }
+
+    func start() {
+        stop()
+        timer = Timer.scheduledTimer(withTimeInterval: Self.delay, repeats: false) { [weak self] _ in
+            guard let self else { return }
+            var tick = 0
+            self.timer = Timer.scheduledTimer(withTimeInterval: Self.interval, repeats: true) { [weak self] _ in
+                defer { tick += 1 }
+                self?.onRepeat(tick)
+            }
+        }
+    }
+
+    func stop() {
+        timer?.invalidate()
+        timer = nil
+    }
+}
+
 /// 按键区。所有键是一组复用的 KeyView，排布由 KeyboardGeometry 计算，触摸在这里统一处理：
-/// 支持多指连打（第二指按下时第一指的字立即生效）、在字母键间滑动换键、退格长按连删、长按空格移动光标。
+/// 支持多指连打（第二指按下时第一指的字立即生效）、在字母键间滑动换键、按住删除键连删和滑动、长按空格移动光标。
 final class KeyboardView: UIView {
     struct Config: Equatable {
         var page: KeyboardPage = .letters
@@ -49,6 +94,8 @@ final class KeyboardView: UIView {
         var shuangpin: IMESettings.ShuangpinScheme?
         /// 字母键和九宫格键能上划输入数字和符号，键帽上方有小字
         var swipeUpSymbols = true
+        /// 按着删除键可以滑动：左右逐字删、逐字放回，上滑清空，下滑撤销
+        var deleteGestures = true
         var isComposing = false
     }
 
@@ -111,13 +158,34 @@ final class KeyboardView: UIView {
     }()
 
     private var touchTracker = KeyboardTouchTracker()
-    private var repeatTimer: Timer?
+    private lazy var backspaceRepeater = BackspaceRepeater { [weak self] tick in
+        guard let self else { return }
+        self.touchTracker.deleteDidRepeat()
+        self.delegate?.keyboardView(self, didRepeatBackspace: tick)
+    }
+    /// 按下删除键通知过，还没有通知抬起
+    private var isDeleting = false
+    /// 旁白用不了滑动手势，在删除键上另给两个操作
+    private lazy var deleteActions = [
+        UIAccessibilityCustomAction(name: "清空") { [weak self] _ in
+            guard let self, !self.isCovered, !self.isDeleting else { return false }
+            self.delegate?.keyboardView(self, didTrigger: .backspace)
+            self.delegate?.keyboardView(self, didPerform: .clear)
+            self.delegate?.keyboardViewDidEndBackspace(self)
+            return true
+        },
+        // 手指下滑时按下的那一下免不了先删一个字，这里不用
+        UIAccessibilityCustomAction(name: "撤销删除") { [weak self] _ in
+            guard let self, !self.isCovered, !self.isDeleting,
+                  self.delegate?.keyboardView(self, willPerform: .undo) == true else { return false }
+            self.delegate?.keyboardView(self, didPerform: .undo)
+            return true
+        },
+    ]
     private var spaceTrackpadTimer: Timer?
     private(set) var isTrackpadActive = false
     private var isLetterComing = false
 
-    static let repeatDelay: TimeInterval = 0.45
-    static let repeatInterval: TimeInterval = 0.08
     static let spaceTrackpadDelay: TimeInterval = 0.35
     static let composingTrackpadStepWidth: CGFloat = 24
 
@@ -158,6 +226,7 @@ final class KeyboardView: UIView {
             && newConfig.isComposing != config.isComposing
         isConfigured = true
         config = newConfig
+        touchTracker.deleteGestures = newConfig.deleteGestures
         touchTracker.trackpadStepWidth = newConfig.isComposing
             ? Self.composingTrackpadStepWidth
             : KeyboardTouchTracker.defaultTrackpadStepWidth
@@ -201,6 +270,7 @@ final class KeyboardView: UIView {
             if updatedSpecs.count == specs.count {
                 specs = updatedSpecs
                 touchTracker.updateKeys(specs: updatedSpecs, frames: keyFrames)
+                endLostDelete()
             } else {
                 cancelAllTouches()
                 installSpecs(updatedSpecs)
@@ -217,9 +287,11 @@ final class KeyboardView: UIView {
         for (i, spec) in specs.enumerated() {
             keyViews[i].configure(face(for: spec),
                                   accessibilityLabel: accessibilityTitle(for: spec),
-                                  accessibilityHint: accessibilityHint(for: spec))
+                                  accessibilityHint: accessibilityHint(for: spec),
+                                  accessibilityValue: spec.action == .shift ? shiftAccessibilityValue : nil)
             // 地球键的无障碍与触摸统一由覆盖其上的原生 globeButton 承担，避免重复朗读/命中
             keyViews[i].isAccessibilityElement = (spec.action != .globe)
+            keyViews[i].accessibilityCustomActions = spec.action == .backspace && newConfig.deleteGestures ? deleteActions : nil
             if newConfig.split, spec.action == .space {
                 keyViews[i].accessibilityIdentifier = spaceOrdinal == 0 ? "spaceLeft" : "spaceRight"
                 spaceOrdinal += 1
@@ -304,6 +376,7 @@ final class KeyboardView: UIView {
             keyFrames = KeyboardGeometry.layout(rows: rows, in: bounds, metrics: metrics)
         }
         touchTracker.updateKeys(specs: specs, frames: keyFrames)
+        endLostDelete()
         for (i, frame) in keyFrames.enumerated() where i < keyViews.count {
             keyViews[i].frame = frame.frame
         }
@@ -447,9 +520,18 @@ final class KeyboardView: UIView {
         return face
     }
 
+    /// 上档键的图标变了，旁白要听得出来
+    private var shiftAccessibilityValue: String {
+        switch config.shift {
+        case .off: return "小写"
+        case .once: return "下一个字母大写"
+        case .locked: return "大写锁定"
+        }
+    }
+
     private func accessibilityTitle(for spec: KeySpec) -> String {
         switch spec.action {
-        case .letter(let c): return String(c)
+        case .letter(let c): return config.shift == .off ? String(c) : c.uppercased()
         case .t9Key(let digit, let letters): return spec.swipeUpAction == nil ? letters : "\(letters)，数字 \(digit)"
         case .t9Separator: return config.isComposing ? "分词" : "常用符号"
         case .t9Clear: return "重输"
@@ -508,6 +590,12 @@ final class KeyboardView: UIView {
     private func beginTouch(id: AnyHashable, at point: CGPoint, event: UIEvent?) {
         // 面板盖上来之前就排着队的按下，盖住以后才派发到这里
         guard !isCovered else { return }
+        let held = touchTracker.commitHeldModeKey()
+        if !held.triggered.isEmpty {
+            applyOutcome(held, event: event)
+            // 刚换到的是符号面板：按键区已经被盖住了
+            guard !isCovered else { return }
+        }
         applyOutcome(touchTracker.begin(id: id, at: point), event: event)
     }
 
@@ -546,11 +634,27 @@ final class KeyboardView: UIView {
         if outcome.didTouchDown {
             delegate?.keyboardViewDidTouchDownKey(self)
         }
+        if let gesture = outcome.firedDelete {
+            delegate?.keyboardView(self, didPerform: gesture)
+        }
+        if outcome.deleteEnded {
+            endDelete()
+        }
         if outcome.startBackspaceRepeat {
-            startRepeating()
+            isDeleting = true
+            backspaceRepeater.start()
         }
         if outcome.stopBackspaceRepeat {
-            stopRepeating()
+            backspaceRepeater.stop()
+        }
+        if outcome.deleteSteps != 0 {
+            delegate?.keyboardView(self, didSlideBackspaceBy: outcome.deleteSteps)
+        }
+        if let gesture = outcome.armedDelete, delegate?.keyboardView(self, willPerform: gesture) == true {
+            showDeleteHint(gesture)
+        }
+        if outcome.disarmedDelete {
+            preview?.hide()
         }
         // 先停后开：按下第二个空格时，一次结果里既要停掉前一个空格的计时，又要给这一个开始计时
         if outcome.cancelSpaceTrackpad {
@@ -604,9 +708,9 @@ final class KeyboardView: UIView {
     }
 
     private func cancelAllTouches() {
-        stopRepeating()
         stopSpaceTrackpadTimer()
         touchTracker.cancelAll()
+        endLostDelete()
         notifyLetterComing()
         setTrackpadActive(false)
         for i in 0..<keyViews.count {
@@ -662,22 +766,25 @@ final class KeyboardView: UIView {
         preview.show(title: title, above: convert(keyViews[index].frame, to: container))
     }
 
-    // MARK: - 退格连删
+    // MARK: - 删除键
 
-    private func startRepeating() {
-        stopRepeating()
-        repeatTimer = Timer.scheduledTimer(withTimeInterval: Self.repeatDelay, repeats: false) { [weak self] _ in
-            guard let self else { return }
-            self.repeatTimer = Timer.scheduledTimer(withTimeInterval: Self.repeatInterval, repeats: true) { [weak self] _ in
-                guard let self else { return }
-                self.delegate?.keyboardView(self, didTrigger: .backspace)
-            }
-        }
+    private func endDelete() {
+        backspaceRepeater.stop()
+        guard isDeleting else { return }
+        isDeleting = false
+        delegate?.keyboardViewDidEndBackspace(self)
     }
 
-    private func stopRepeating() {
-        repeatTimer?.invalidate()
-        repeatTimer = nil
+    /// 键位换掉、键盘被盖住时，触摸状态机会丢掉按着的手指，不会再有抬起
+    private func endLostDelete() {
+        if !touchTracker.isHoldingDelete { endDelete() }
+    }
+
+    private func showDeleteHint(_ gesture: DeleteGesture) {
+        guard let preview, let container = preview.superview,
+              let index = specs.firstIndex(where: { $0.action == .backspace }), keyViews.indices.contains(index) else { return }
+        preview.show(title: gesture == .clear ? "松开清空" : "松开撤销",
+                     above: convert(keyViews[index].frame, to: container), isHint: true)
     }
 
     // MARK: - 被面板盖住
