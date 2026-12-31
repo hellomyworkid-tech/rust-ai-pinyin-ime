@@ -191,17 +191,40 @@ impl ShuangpinScheme {
     /// 能这样读通就是中文，哪怕按键正好也是英文词（`code` 是「错的」）。
     /// 有拼不成音节的一对键时，才看是不是夹了英文：见 [`Self::read_mixed`]。大写字母总是英文的开头。
     pub fn read(&'static self, keys: &str, breaks: &[usize], lexicon: &CompiledLexicon) -> Reading {
+        self.read_with_english(keys, breaks, &[], lexicon)
+    }
+
+    /// 同 [`Self::read`]，`english` 里的几段按键（起止位置）已经定了是英文
+    pub fn read_with_english(
+        &'static self,
+        keys: &str,
+        breaks: &[usize],
+        english: &[(usize, usize)],
+        lexicon: &CompiledLexicon,
+    ) -> Reading {
         let mut reading = Reading {
             letters: String::with_capacity(keys.len() * 3),
             units: Vec::with_capacity(keys.len() / 2 + 1),
             key_len: keys.len(),
             is_all_shuangpin: true,
         };
-        let is_break = |pos: usize| pos == keys.len() || keys.as_bytes()[pos] == b'\'' || breaks.contains(&pos);
+        let english_end = |pos: usize| english.iter().find(|&&(start, _)| start == pos).map(|&(_, end)| end);
+        let is_break = |pos: usize| {
+            pos == keys.len()
+                || keys.as_bytes()[pos] == b'\''
+                || breaks.contains(&pos)
+                || english_end(pos).is_some()
+        };
         let mut start = 0;
         while start < keys.len() {
             if keys.as_bytes()[start] == b'\'' {
                 start += 1;
+                continue;
+            }
+            if let Some(end) = english_end(start) {
+                reading.is_all_shuangpin = false;
+                reading.push(start, Piece::English(end - start), keys);
+                start = end;
                 continue;
             }
             let end = (start + 1..=keys.len()).find(|&pos| is_break(pos)).unwrap_or(keys.len());
@@ -569,17 +592,6 @@ impl<'a> TypedPinyin<'a> {
         self.units
     }
 
-    /// 从 `start` 起的后半句
-    pub(crate) fn skip(self, start: usize) -> Self {
-        let offset = self.offset + start;
-        Self {
-            letters: &self.letters[start..],
-            units: self.units.map(|units| &units[units.partition_point(|u| u.letters.0 < offset)..]),
-            offset,
-            ..self
-        }
-    }
-
     /// `[start, end)` 这一段。切在音节中间时是 `None`
     pub(crate) fn slice(self, start: usize, end: usize) -> Option<Self> {
         let units = if self.has_units() { Some(self.units_in(start, end)?) } else { None };
@@ -745,13 +757,19 @@ impl<'a> TypedPinyin<'a> {
         self.units.map_or_else(|| UserDict::normalize_key(self.letters).len(), <[_]>::len)
     }
 
-    /// 个人词库里敲这串拼音用过的词。双拼只要音节对得上的：`xian` 敲成一个音节时没有「西安」
-    pub fn user_records(self, dict: &UserDict) -> Vec<UserWordRecord> {
-        let records = dict.top_user_records(self.letters);
+    /// 个人词库里敲这串拼音用过的词。双拼只要音节对得上的：`xian` 敲成一个音节时没有「西安」。
+    /// 全拼敲 `a` 就是 a，没有「安」（见 [`is_only_begun`]）；几个字的词本来就可以少敲最后几个字母
+    /// （`fanga` 方案），照旧
+    pub fn user_records(self, dict: &UserDict, lexicon: &CompiledLexicon) -> Vec<UserWordRecord> {
+        let mut records = dict.top_user_records(self.letters);
         match self.units {
-            Some(units) => records.into_iter().filter(|r| record_fits(r, units, self, false)).collect(),
-            None => records,
+            Some(units) => records.retain(|r| record_fits(r, units, self, false, lexicon)),
+            None => records.retain(|r| {
+                let mut chars = r.text.chars();
+                !matches!((chars.next(), chars.next()), (Some(ch), None) if is_only_begun(&r.code_key, ch, lexicon))
+            }),
         }
+        records
     }
 
     /// 个人词库里用声母能找到的词（`wzj` 文摘集）。双拼要整串都只敲了声母才算
@@ -763,16 +781,20 @@ impl<'a> TypedPinyin<'a> {
     }
 
     /// 个人词库里最后一个音节还没敲完的词（`xiongh` 凶悍）。双拼要只有最后一个音节没敲完才算
-    pub(crate) fn user_records_by_beginning(self, dict: &UserDict) -> Vec<UserWordRecord> {
+    pub(crate) fn user_records_by_beginning(
+        self,
+        dict: &UserDict,
+        lexicon: &CompiledLexicon,
+    ) -> Vec<UserWordRecord> {
         let records = dict.top_prefix_records(self.letters);
         match self.units {
-            Some(units) => records.into_iter().filter(|r| record_fits(r, units, self, true)).collect(),
+            Some(units) => records.into_iter().filter(|r| record_fits(r, units, self, true, lexicon)).collect(),
             None => records,
         }
     }
 
     /// 上面两种找到的全部记录。同一个词的几条都在，取哪条由调用方定
-    pub fn recalled_records(self, dict: &UserDict) -> Vec<UserWordRecord> {
+    pub fn recalled_records(self, dict: &UserDict, lexicon: &CompiledLexicon) -> Vec<UserWordRecord> {
         let by_beginning = dict.prefix_matches(self.letters);
         let Some(units) = self.units else {
             let mut records = dict.jianpin_matches(self.letters);
@@ -780,7 +802,7 @@ impl<'a> TypedPinyin<'a> {
             return records;
         };
         let mut records = self.records_by_initials(units, |initials| dict.jianpin_matches(initials));
-        records.extend(by_beginning.into_iter().filter(|r| record_fits(r, units, self, true)));
+        records.extend(by_beginning.into_iter().filter(|r| record_fits(r, units, self, true, lexicon)));
         records
     }
 
@@ -802,14 +824,40 @@ impl<'a> TypedPinyin<'a> {
     }
 
     /// 改过的整句能不能照当时的分段拼回来。双拼要每一段正好是几个音节、一个音节一个字：
-    /// 敲全拼时改过的「我先去西安」，用双拼敲「我先去先」时字母一样，不能用
-    pub fn fits_sentence(self, choice: &SentenceChoice) -> bool {
-        !self.has_units()
-            || choice.segments.iter().all(|&(start, end, char_count)| {
-                self.units_in(start, end).is_some_and(|units| units.len() == char_count)
-                    || self.may_be_english(start, end)
-            })
+    /// 敲全拼时改过的「我先去西安」，用双拼敲「我先去先」时字母一样，不能用；
+    /// 只敲了 `a` 时改过的「……最爱」，敲全了的「……最啊」也不能用（见 [`is_only_begun`]）
+    pub fn fits_sentence(self, choice: &SentenceChoice, lexicon: &CompiledLexicon) -> bool {
+        if !self.has_units() {
+            return true;
+        }
+        let mut chars = choice.text.chars().filter(|c| !c.is_whitespace());
+        choice.segments.iter().all(|&(start, end, char_count)| {
+            let text: Vec<char> = chars.by_ref().take(char_count).collect();
+            self.units_in(start, end).is_some_and(|units| {
+                units.len() == char_count
+                    && units.iter().zip(text).all(|(unit, ch)| {
+                        unit.is_open() || !is_only_begun(unit_letters(unit, self), ch, lexicon)
+                    })
+            }) || self.may_be_english(start, end)
+        })
     }
+}
+
+/// 单位的字母
+fn unit_letters<'a>(unit: &Unit, typed: TypedPinyin<'a>) -> &'a str {
+    &typed.letters[unit.letters.0 - typed.offset..unit.letters.1 - typed.offset]
+}
+
+/// 记录里这个字的音节是不是没敲完。双拼单敲一个 `a`、九宫格按一下 `2` 都能选「安」，记下的编码是 `a`，
+/// 和真读 a 的「啊」一样，只能看字：词库里它不读这个音，就是没敲完。
+///
+/// 词也一样：`fanga` 的「方案」。这样的记录只在又没敲完时用。拿去对敲全了的 a，「安」会排到「啊」前面。
+/// 别的声母（`w` 我）没有这个问题，它们自己不是音节；多于一个字母的读音对不上，是模糊音和纠错，不归这里管
+pub(crate) fn is_only_begun(syllable: &str, ch: char, lexicon: &CompiledLexicon) -> bool {
+    syllable.len() == 1
+        && is_valid_syllable(syllable)
+        && !ch.is_ascii()
+        && !lexicon.syllable_trie().exact_lookup(syllable).iter().any(|id| lexicon.entry(id).text().chars().eq([ch]))
 }
 
 /// 一条记录的每个字各是什么拼音。旧记录没有存音节边界，照全拼的切法切开
@@ -834,8 +882,14 @@ fn record_syllables(record: &UserWordRecord) -> Option<Vec<String>> {
 
 /// 记录的读音和敲的这几个单位对不对得上：一个汉字一个音节，英文字母要是照敲的。
 /// `completes_last`：最后一个音节只敲了第一个键，记录里是完整的
-fn record_fits(record: &UserWordRecord, units: &[Unit], typed: TypedPinyin<'_>, completes_last: bool) -> bool {
-    let letters_of = |u: &Unit| &typed.letters[u.letters.0 - typed.offset..u.letters.1 - typed.offset];
+fn record_fits(
+    record: &UserWordRecord,
+    units: &[Unit],
+    typed: TypedPinyin<'_>,
+    completes_last: bool,
+    lexicon: &CompiledLexicon,
+) -> bool {
+    let letters_of = |u: &Unit| unit_letters(u, typed);
     if record.text.is_ascii() {
         return units.iter().all(|u| u.is_literal);
     }
@@ -851,9 +905,11 @@ fn record_fits(record: &UserWordRecord, units: &[Unit], typed: TypedPinyin<'_>, 
     };
     let last = units.len().wrapping_sub(1);
     syllables.len() == units.len()
-        && units.iter().zip(&syllables).enumerate().all(|(i, (unit, syllable))| {
+        && units.iter().zip(&syllables).zip(record.text.chars()).enumerate().all(|(i, ((unit, syllable), ch))| {
             if completes_last && i == last {
                 unit.is_open() && unit.accepts(canonical_syllable(syllable))
+            } else if !unit.is_open() && is_only_begun(syllable, ch, lexicon) {
+                false
             } else {
                 letters_of(unit) == canonical_syllable(syllable) || unit.accepts(syllable) && !unit.is_open()
             }
@@ -1082,6 +1138,10 @@ mod tests {
         // 词表里没有的英文词
         assert_eq!(units(&XIAOHE, "kubectl"), "kubectl");
         assert_eq!(units(&XIAOHE, "wozdysaseprite"), "wo zai yong aseprite");
+        // 已经定了是英文的一段，不再拆成音节
+        let read = |english: &[(usize, usize)]| XIAOHE.read_with_english("wohatni", &[2, 5], english, &lexicon());
+        assert_eq!((read(&[]).units().len(), read(&[(2, 5)]).units().len()), (4, 3));
+        assert_eq!(read(&[(2, 5)]).units()[1].kind, UnitKind::English);
         // 敲错的不止一处，后面的也还是中文
         assert_eq!(units(&XIAOHE, "wobvnihcqmmazdfvuijp"), "wo b zh ni hao qian ma zai f zh shi jie");
     }
@@ -1156,7 +1216,7 @@ mod tests {
         };
         let whole = |keys: &str| {
             let reading = XIAOHE.read(keys, &[], &lexicon());
-            texts(reading.typed().user_records(&dict))
+            texts(reading.typed().user_records(&dict, &lexicon()))
         };
         assert_eq!(whole("xian"), ["西安"]);
         assert_eq!(whole("xm"), ["先"]);
@@ -1170,8 +1230,8 @@ mod tests {
         let reading = XIAOHE.read("w'z'j", &[], &lexicon());
         assert!(reading.typed().user_records_by_initials(&dict).is_empty(), "z 不是 zh");
         let reading = XIAOHE.read("xsh", &[], &lexicon());
-        assert_eq!(texts(reading.typed().user_records_by_beginning(&dict)), ["凶悍"]);
-        assert_eq!(texts(reading.typed().recalled_records(&dict)), ["凶悍"]);
+        assert_eq!(texts(reading.typed().user_records_by_beginning(&dict, &lexicon())), ["凶悍"]);
+        assert_eq!(texts(reading.typed().recalled_records(&dict, &lexicon())), ["凶悍"]);
     }
 
     #[test]
@@ -1185,10 +1245,64 @@ mod tests {
         let fits = |keys: &str| {
             let reading = XIAOHE.read(keys, &[], &lexicon());
             assert_eq!(reading.letters(), "woxianquxian");
-            reading.typed().fits_sentence(&choice)
+            reading.typed().fits_sentence(&choice, &lexicon())
         };
         assert!(fits("woxmquxian"));
         assert!(!fits("woxmquxm") && !fits("woxianquxm"));
-        assert!(TypedPinyin::from("woxianquxian").fits_sentence(&choice));
+        assert!(TypedPinyin::from("woxianquxian").fits_sentence(&choice, &lexicon()));
+    }
+
+    /// 单敲 `a` 选的「安」记在 `a` 下：只在又没敲完时算数，不拿去对敲全了的 a
+    #[test]
+    fn records_of_an_unfinished_syllable_only_fit_unfinished_keys() {
+        let lexicon = lexicon();
+        let mut dict = UserDict::new();
+        for (code, text) in [("a", "安"), ("a", "啊"), ("zui'a", "最爱"), ("zui'a", "最啊"), ("w", "我"), ("ang", "安")] {
+            dict.record_commit(code, text, None);
+        }
+        let texts = |typed: TypedPinyin<'_>| -> Vec<String> {
+            let mut texts: Vec<String> = typed.user_records(&dict, &lexicon).into_iter().map(|r| r.text).collect();
+            texts.sort();
+            texts
+        };
+        let double = |keys: &str| texts(XIAOHE.read(keys, &[], &lexicon).typed());
+        assert_eq!(double("a"), ["啊", "安"]);
+        assert_eq!(double("aa"), ["啊"]);
+        assert_eq!(double("zva"), ["最啊", "最爱"]);
+        assert_eq!(double("zvaa"), ["最啊"]);
+        assert_eq!(double("w"), ["我"]);
+        assert_eq!(double("ah"), ["安"], "模糊音选的照旧");
+        assert_eq!(texts("a".into()), ["啊"]);
+        assert_eq!(texts("zuia".into()), ["最啊", "最爱"], "全拼不知道是不是敲完了");
+        assert_eq!(texts("w".into()), ["我"]);
+        assert_eq!(texts("ang".into()), ["安"]);
+
+        // 改过的整句也一样
+        let choice = SentenceChoice {
+            text: "这是我的最爱".to_string(),
+            segments: vec![(0, 6, 2), (6, 10, 2), (10, 14, 2)],
+            count: 1,
+            seq: 1,
+        };
+        let fits = |keys: &str| {
+            let reading = XIAOHE.read(keys, &[], &lexicon);
+            assert_eq!(reading.letters(), "zheshiwodezuia");
+            reading.typed().fits_sentence(&choice, &lexicon)
+        };
+        assert!(fits("veuiwodezva") && !fits("veuiwodezvaa"));
+    }
+
+    /// 「字读不读 a、e、o」看词库的单字表：词库里的词，每个字都查得到
+    #[test]
+    fn every_word_in_the_lexicon_is_read_the_way_it_is_listed() {
+        let lexicon = lexicon();
+        for entry in lexicon.entries().filter(|e| e.syllable_key().split('\'').any(|s| s.len() == 1)) {
+            let syllables = entry.syllable_key().split('\'');
+            if syllables.clone().count() == entry.text().chars().count() {
+                for (syllable, ch) in syllables.zip(entry.text().chars()) {
+                    assert!(!is_only_begun(syllable, ch, &lexicon), "{} {}", entry.text(), entry.syllable_key());
+                }
+            }
+        }
     }
 }

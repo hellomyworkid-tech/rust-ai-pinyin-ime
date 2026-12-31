@@ -13,8 +13,9 @@ pub mod voice;
 
 pub use decoder::{
     is_classifier_phrase, is_countable_single_noun, is_ungrammatical_after_classifier, AppScene,
-    BilingualDecoder, Candidate, DecoderConfig, SegmentSpan,
+    BilingualDecoder, Candidate, DecoderConfig, SegmentSpan, UserPicks,
 };
+use decoder::PinnedWords;
 pub use lattice::{BilingualLattice, EdgeKind, LatticeEdge};
 pub use pinyin::{FuzzyPinyinConfig, PhonotacticDetector};
 pub use shuangpin::{ShuangpinScheme, TypedPinyin};
@@ -316,6 +317,31 @@ impl ImeCoreEngine {
         lattice
     }
 
+    /// 有锁定的字时解码用的晶格图：每个锁定段前面的字母都走得到它。
+    ///
+    /// 图按整串字母建，不知道哪里锁定了。锁定段前面的字母和锁定段开头正好拼成一个音节时（`d` + 锁定的 `ai`），
+    /// 那里只有拼进锁定段的边，解码时全部作废，后面就都走不到，连一条候选也没有。
+    /// 这几个字母其实只能自己拼，所以换成单独敲它们（`build_part`）得到的边。走得到的段不动，图的缓存也不动
+    fn lattice_with_pins(
+        mut lattice: Arc<BilingualLattice>,
+        pinned_segments: &HashMap<usize, (usize, String)>,
+        build_part: impl Fn(usize, usize) -> Option<BilingualLattice>,
+    ) -> Arc<BilingualLattice> {
+        let n = lattice.input.len();
+        let mut pins: Vec<(usize, usize)> = pinned_segments.iter().map(|(&start, &(end, _))| (start, end.min(n))).collect();
+        pins.sort_unstable();
+        let mut gap_start = 0usize;
+        for (start, end) in pins {
+            if gap_start < start && start < n && !lattice.reaches(gap_start, start) {
+                if let Some(part) = build_part(gap_start, start) {
+                    Arc::make_mut(&mut lattice).replace_part(gap_start, part);
+                }
+            }
+            gap_start = gap_start.max(end);
+        }
+        lattice
+    }
+
     /// 执行九宫格（T9 2–9 数字键）L1 解码（支持句中已选词块锁定与音节筛选栏锁定）
     pub fn decode_t9_with_pins(
         &self,
@@ -360,39 +386,66 @@ impl ImeCoreEngine {
 
     /// 执行九宫格（T9 2–9 数字键）L1 解码，完整支持前缀软锚定与触屏手指落点邻键提示
     #[allow(clippy::too_many_arguments)]
-    pub fn decode_t9_with_pins_anchors_and_touches(
+    pub fn decode_t9_with_pins_anchors_and_touches<'a>(
         &self,
         input: &str,
         scene: AppScene,
         surrounding_context: &str,
-        pinned_segments: &HashMap<usize, (usize, String)>,
+        picks: impl Into<UserPicks<'a>>,
         locked_syllables: &HashMap<usize, (usize, String)>,
         t9_soft_anchors: &HashMap<usize, (usize, String)>,
         t9_touch_hints: &HashMap<usize, (u8, f32)>,
     ) -> DecodeOutput {
         let start = Instant::now();
-        let lattice = self.get_or_build_t9_lattice(input, locked_syllables, t9_touch_hints);
+        let picks = picks.into();
+        let lattice = Self::lattice_with_pins(
+            self.get_or_build_t9_lattice(input, locked_syllables, t9_touch_hints),
+            &picks.words,
+            |start, end| {
+                let locks = locked_syllables
+                    .iter()
+                    .filter(|(&s, (e, _))| start <= s && *e <= end)
+                    .map(|(&s, (e, syllable))| (s - start, (e - start, syllable.clone())))
+                    .collect();
+                let touches = t9_touch_hints
+                    .iter()
+                    .filter(|(&pos, _)| start <= pos && pos < end)
+                    .map(|(&pos, &hint)| (pos - start, hint))
+                    .collect();
+                Some(BilingualLattice::build_t9_with_touches(
+                    &input[start..end],
+                    &self.lexicon,
+                    &self.fuzzy_config,
+                    &locks,
+                    &touches,
+                    &self.user_dict,
+                ))
+            },
+        );
         let lattice_edge_count: usize = lattice.edges_from.iter().map(|v| v.len()).sum();
-        let mut candidates = BilingualDecoder::decode_with_pins_and_soft_anchors(
+        let pinned_words = PinnedWords::new(&lattice, &self.lexicon, &picks);
+        let mut candidates = BilingualDecoder::decode_with_pins(
             &lattice,
             &self.lexicon,
             &self.user_dict,
             scene,
             surrounding_context,
             &self.decoder_config,
-            pinned_segments,
+            &picks.words,
+            &pinned_words,
             t9_soft_anchors,
         );
         if t9_soft_anchors.is_empty() {
-            self.apply_trigram_postprocess_with_pins(
+            self.apply_trigram_postprocess(
                 input.into(),
                 surrounding_context,
                 true,
-                pinned_segments,
                 locked_syllables,
+                &pinned_words,
                 &mut candidates,
             );
         }
+        Self::note_changes(&pinned_words, input.len(), &mut candidates);
         DecodeOutput {
             input: input.to_string(),
             candidates,
@@ -649,21 +702,33 @@ impl ImeCoreEngine {
         scene: AppScene,
         surrounding_context: &str,
     ) -> DecodeOutput {
-        self.decode_with_pins(input, scene, surrounding_context, &HashMap::new())
+        self.decode_with_pins(input, scene, surrounding_context, UserPicks::default())
     }
 
-    /// 执行带局部锁定片段 (`pinned_segments: start_pos -> (end_pos, text)`) 的混合解码
+    /// 大模型只看汉字，不知道用户看过哪一句、只改了哪里：换掉的字照样扣分
+    fn note_changes(pinned_words: &PinnedWords, input_len: usize, candidates: &mut [Candidate]) {
+        for c in candidates.iter_mut().filter(|c| c.consumed_len == input_len) {
+            c.l1_change_cost = pinned_words.change_cost(0, input_len, &c.syllable_spans);
+        }
+    }
+
+    /// 执行混合解码，用户在整句里选定的词（`picks`）不变
     pub fn decode_with_pins<'a>(
         &self,
         input: impl Into<TypedPinyin<'a>>,
         scene: AppScene,
         surrounding_context: &str,
-        pinned_segments: &HashMap<usize, (usize, String)>,
+        picks: impl Into<UserPicks<'a>>,
     ) -> DecodeOutput {
         let start = Instant::now();
         let input = input.into();
-        let lattice = self.get_or_build_lattice(input);
+        let picks = picks.into();
+        let lattice = Self::lattice_with_pins(self.get_or_build_lattice(input), &picks.words, |start, end| {
+            // 双拼的每个音节自成一块，不会和锁定段拼在一起
+            (!input.has_units()).then(|| BilingualLattice::build(input[start..end].into(), &self.lexicon, &self.fuzzy_config))
+        });
         let lattice_edge_count: usize = lattice.edges_from.iter().map(|v| v.len()).sum();
+        let pinned_words = PinnedWords::new(&lattice, &self.lexicon, &picks);
         let mut candidates = BilingualDecoder::decode_with_pins(
             &lattice,
             &self.lexicon,
@@ -671,16 +736,19 @@ impl ImeCoreEngine {
             scene,
             surrounding_context,
             &self.decoder_config,
-            pinned_segments,
+            &picks.words,
+            &pinned_words,
+            &HashMap::new(),
         );
-        self.apply_trigram_postprocess_with_pins(
+        self.apply_trigram_postprocess(
             input,
             surrounding_context,
             false,
-            pinned_segments,
             &HashMap::new(),
+            &pinned_words,
             &mut candidates,
         );
+        Self::note_changes(&pinned_words, input.len(), &mut candidates);
         DecodeOutput {
             input: input.to_string(),
             candidates,
@@ -689,270 +757,129 @@ impl ImeCoreEngine {
         }
     }
 
-    /// 当用户已选定句首连续前缀词（`pinned_segments` 覆盖 `0..pin_end`）时，把已选前缀拼入上文，
-    /// 对剩余未锁定拼音 `input[pin_end..]` 继续运行三元语言模型，解决「选了第一个词以后三元停用」的问题。
-    fn apply_trigram_postprocess_with_pins(
+    /// 只差「他」「她」「它」的整句放在一起定先后。
+    ///
+    /// 三个字同音，敲的键分不出指谁；词库却给它们不同的代价和搭配证据，只因为碰巧收了「她现在」、没收「它今天」
+    /// （没收的切成单字，反而能拿到隔词搭配）。这些说明的是后面的内容，不是指谁。所以同一组里：
+    /// - 搭配证据都取最高的，代价都从最低的算起，再加上这三个字单独各有多常用（词库里的单字代价，「他」最低）；
+    /// - 谁在最前先看三元模型给整句文字的分，它和怎么切分无关：「她的丈夫」这样明显领先的排前面，
+    ///   只差一点点的分不出来，就按哪个字更常用，也就是「他」。三元分在大模型裁决时另算，不折进代价；
+    /// - 用户选了别处的词，显示着的那个多半就是对的，换掉它照样多付（[`PinnedWords::change_cost`]）。
+    ///
+    /// 用户的选择说明了指谁：主动改选过带人称的词，或者自己的搭配里有它，这一组就照旧。
+    fn settle_third_person(
         &self,
-        input: TypedPinyin<'_>,
+        input: &str,
         surrounding_context: &str,
-        is_t9: bool,
-        pinned_segments: &HashMap<usize, (usize, String)>,
-        locked_syllables: &HashMap<usize, (usize, String)>,
-        candidates: &mut Vec<Candidate>,
+        pinned_words: &PinnedWords,
+        candidates: &mut [Candidate],
     ) {
-        if pinned_segments.is_empty() {
-            self.apply_trigram_postprocess(
-                input,
-                surrounding_context,
-                is_t9,
-                locked_syllables,
-                candidates,
-            );
-            return;
-        }
-        let Some(lm) = self.trigram_lm.as_ref() else {
-            return;
-        };
-        if candidates.is_empty() {
-            return;
-        }
-
-        // 仅处理从 0 开始的连续已选前缀（中间跳跃局部改词仍由原规则/局部引擎处理）
-        let mut pins: Vec<(usize, usize, &str)> = pinned_segments
-            .iter()
-            .map(|(&s, (e, t))| (s, *e, t.as_str()))
-            .collect();
-        pins.sort_by_key(|&(s, _, _)| s);
-        let bytes = input.as_bytes();
-        let mut cursor = 0usize;
-        let mut pinned_text = String::new();
-        for (s, e, t) in pins {
-            while cursor < bytes.len() && bytes[cursor] == b'\'' {
-                cursor += 1;
-            }
-            if s != cursor || e <= s || e > input.len() || t.is_empty() {
-                return;
-            }
-            pinned_text.push_str(t);
-            cursor = e;
-        }
-        while cursor < bytes.len() && bytes[cursor] == b'\'' {
-            cursor += 1;
-        }
-        let pin_end = cursor;
-        if pin_end == 0 || pin_end >= input.len() {
-            return;
-        }
-        let rem_input = input.skip(pin_end);
-        if rem_input.len() < 2 {
-            return;
-        }
-        if is_t9 {
-            if !crate::t9::is_t9_input(&rem_input) {
-                return;
-            }
-        } else if !rem_input
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b == b'\'')
-        {
-            return;
-        }
-        // 若存在跨越 pin_end 的音节锁则安全跳过
-        if locked_syllables
-            .iter()
-            .any(|(&ls, &(le, _))| ls < pin_end && le > pin_end)
-        {
-            return;
-        }
-        let rem_locks: HashMap<usize, (usize, String)> = locked_syllables
-            .iter()
-            .filter_map(|(&ls, (le, syl))| {
-                (ls >= pin_end && *le > ls).then(|| (ls - pin_end, (*le - pin_end, syl.clone())))
-            })
-            .collect();
-
-        let top_is_fuzzy_or_misread = is_fuzzy_or_misread(&candidates[0]);
-        let input_len = input.len();
-        if candidates[0].consumed_len != input_len
-            || !candidates[0].text.starts_with(&pinned_text)
-            || candidates[0].text.is_ascii()
-            || candidates[0].tag.starts_with("[记忆")
-            || matches!(
-                candidates[0].tag.as_str(),
-                "[中英混输]" | "[英文]" | "[简拼]"
-            )
-        {
-            return;
-        }
-        let has_exact_full_chinese = candidates.iter().any(|c| {
-            c.consumed_len == input_len
-                && c.text.starts_with(&pinned_text)
-                && !c.text.is_ascii()
-                && !is_fuzzy_or_misread(c)
-                && !matches!(c.tag.as_str(), "[中英混输]" | "[英文]" | "[简拼]")
-        });
-        if top_is_fuzzy_or_misread && !has_exact_full_chinese {
-            return;
-        }
-
-        let combined_ctx = format!("{surrounding_context}{pinned_text}");
-        let tri = crate::trigram_decoder::decode_trigram(
-            lm,
-            &self.lexicon,
-            rem_input,
-            &combined_ctx,
-            is_t9,
-            &rem_locks,
-            crate::trigram_decoder::TRIGRAM_TOP_PATHS,
-        );
-        if tri.candidates.is_empty() {
-            return;
-        }
-
-        for c in candidates.iter_mut() {
-            if c.consumed_len == input_len
-                && c.text.starts_with(&pinned_text)
-                && !c.text.is_ascii()
-                && !is_fuzzy_or_misread(c)
+        const PERSONS: [char; 3] = ['他', '她', '它'];
+        const WHOLE_WORD: &str = "[词库]";
+        /// 三元分比「他」高出这么多才算明显领先：log10，0.4 是两倍半的可能。再低，「他走了之后」（差 0.36）就成了「她」；
+        /// 「这位是」后面的「她的丈夫」（差 0.38）也就留给大模型或者用户自己改
+        const CLEAR_LEAD: f32 = 0.4;
+        let mut groups: Vec<(String, Vec<usize>)> = Vec::new();
+        for (i, c) in candidates.iter().enumerate() {
+            if c.consumed_len != input.len()
+                || !c.text.contains(PERSONS)
+                || c.trigram_score.is_none()
+                || is_fuzzy_or_misread(c)
             {
-                let rem_text = &c.text[pinned_text.len()..];
-                c.trigram_score = self.trigram_score_of(&tri, rem_text, c, pin_end);
+                continue;
+            }
+            let content = c.text.replace(PERSONS, "他");
+            match groups.iter_mut().find(|(known, _)| *known == content) {
+                Some((_, slots)) => slots.push(i),
+                None => groups.push((content, vec![i])),
             }
         }
-
-        // 从当前首选克隆已锁定前缀的精确分词与音节跨度，拼合剩余段三元路径时保持字节跨度 100% 连续
-        let prefix_seg_spans: Vec<SegmentSpan> = candidates[0]
-            .segment_spans
-            .iter()
-            .filter(|sp| sp.end <= pin_end)
-            .cloned()
-            .collect();
-        let prefix_syl_spans: Vec<SegmentSpan> = candidates[0]
-            .syllable_spans
-            .iter()
-            .filter(|sp| sp.end <= pin_end)
-            .cloned()
-            .collect();
-        let prefix_preedit = prefix_seg_spans
-            .iter()
-            .map(|sp| sp.code_key.as_str())
-            .collect::<Vec<_>>()
-            .join(" ");
-        let prefix_segments: Vec<String> = prefix_seg_spans
-            .iter()
-            .map(|sp| sp.text.clone())
-            .collect();
-
-        let build_combined =
-            |tp: &crate::trigram_decoder::TrigramPath, l1_cost: f32, tag: &str| -> Candidate {
-                let mut rem = tp.into_candidate(&self.lexicon, rem_input, l1_cost, tag);
-                for sp in &mut rem.segment_spans {
-                    sp.start += pin_end;
-                    sp.end += pin_end;
-                }
-                for sp in &mut rem.syllable_spans {
-                    sp.start += pin_end;
-                    sp.end += pin_end;
-                }
-                let mut full_seg_spans = prefix_seg_spans.clone();
-                full_seg_spans.extend(rem.segment_spans);
-                let mut full_syl_spans = prefix_syl_spans.clone();
-                full_syl_spans.extend(rem.syllable_spans);
-                let mut full_segments = prefix_segments.clone();
-                full_segments.extend(rem.segments);
-                let preedit = if prefix_preedit.is_empty() {
-                    rem.preedit
-                } else if rem.preedit.is_empty() {
-                    prefix_preedit.clone()
-                } else {
-                    format!("{prefix_preedit} {}", rem.preedit)
-                };
-                Candidate {
-                    text: format!("{pinned_text}{}", rem.text),
-                    preedit,
-                    consumed_len: input_len,
-                    l1_cost,
-                    final_score: 100.0 - l1_cost,
-                    ai_boosted: false,
-                    tag: tag.to_string(),
-                    pronunciation_hint: None,
-                    segments: full_segments,
-                    segment_spans: full_seg_spans,
-                    syllable_spans: full_syl_spans,
-                    l1_colloc_bonus: 0.0,
-                    l1_inferred_colloc_bonus: 0.0,
-                    l1_grammar_evidence: 0.0,
-                    l1_reading_penalty: rem.l1_reading_penalty,
-                    trigram_score: Some(tp.score),
-                }
-            };
-
-        let rule0_has_explicit_user_choice = self.uses_explicit_user_choice(&input, &candidates[0], pin_end);
-        let rule0_uses_supplement_word = self.uses_word_unknown_to_trigram(&candidates[0], pin_end);
-
-        let rule0_l1_cost = candidates[0].l1_cost;
-        let tri_top = &tri.candidates[0];
-        let tri_top_full_text = format!("{pinned_text}{}", tri_top.text);
-        let tri_rule0 = candidates[0].trigram_score.unwrap_or(tri.unlisted_score);
-        let r0_ev = (candidates[0].l1_colloc_bonus.max(0.0)
-            + candidates[0].l1_inferred_colloc_bonus.max(0.0))
-        .min(6.0);
-        let tri_in_l1_pos = candidates.iter().position(|c| {
-            c.consumed_len == input_len && c.text == tri_top_full_text && !c.tag.starts_with("[纠错")
-        });
-        let ev_advantage = if let Some(pos) = tri_in_l1_pos {
-            let t_ev = (candidates[pos].l1_colloc_bonus.max(0.0)
-                + candidates[pos].l1_inferred_colloc_bonus.max(0.0))
-            .min(6.0);
-            (r0_ev - t_ev).max(0.0)
-        } else if candidates[0].text[pinned_text.len()..].chars().count() <= 6 && r0_ev >= 1.5 {
-            r0_ev
-        } else {
-            0.0
-        };
-        let effective_margin =
-            crate::trigram_decoder::TRIGRAM_FIRST_FRAME_MARGIN + ev_advantage * 1.5;
-
-        if !top_is_fuzzy_or_misread
-            && !rule0_has_explicit_user_choice
-            && !rule0_uses_supplement_word
-            && tri_top_full_text != candidates[0].text
-            && (tri_top.score - tri_rule0) >= effective_margin
-        {
-            let promoted = if let Some(pos) = tri_in_l1_pos {
-                let mut c = candidates.remove(pos);
-                if c.tag == "[整句备选]" {
-                    c.tag = "[整句]".to_string();
-                }
-                c.l1_cost = rule0_l1_cost;
-                c.final_score = 100.0 - rule0_l1_cost;
-                c.trigram_score = Some(tri_top.score);
-                c
-            } else {
-                build_combined(tri_top, rule0_l1_cost, "[整句]")
-            };
-            candidates.insert(0, promoted);
+        groups.retain(|(_, slots)| slots.len() > 1);
+        if groups.is_empty() {
+            return;
         }
-
-        let already_listed = |text: &str| {
-            candidates
-                .iter()
-                .any(|c| c.consumed_len == input_len && c.text.strip_prefix(&pinned_text) == Some(text))
-        };
-        let supplements: Vec<Candidate> = tri
-            .supplements(already_listed)
-            .map(|tp| {
-                let gap = (tri_top.score - tp.score).max(0.05);
-                build_combined(tp, rule0_l1_cost + 2.5 + gap * 1.5, "[三元备选]")
+        let context_tail = decoder::extract_context_tail_words(surrounding_context);
+        groups.retain(|(_, slots)| {
+            !slots.iter().any(|&i| {
+                candidates[i].tag.starts_with("[记忆")
+                    || self.user_chose_person(input, &context_tail, &candidates[i])
             })
-            .collect();
-        candidates.extend(supplements);
+        });
+        if groups.is_empty() {
+            return;
+        }
+        let readings = self.lexicon.syllable_trie().exact_lookup("ta");
+        let char_costs = PERSONS.map(|p| {
+            let same = readings.iter().map(|id| self.lexicon.entry(id)).filter(|e| e.text().chars().eq([p]));
+            same.map(|e| e.cost()).reduce(f32::min).unwrap_or(0.0)
+        });
+        let rarity = |c: &Candidate| -> f32 {
+            let chars: f32 = c.text.chars().filter_map(|ch| PERSONS.iter().position(|&p| p == ch)).map(|k| char_costs[k]).sum();
+            chars + pinned_words.change_cost(0, input.len(), &c.syllable_spans)
+        };
+        for (_, slots) in &groups {
+            // 三元模型补进来的，代价是合成的，不能当标准
+            let is_supplement = |c: &Candidate| c.tag == "[三元备选]";
+            let mut members: Vec<Candidate> = slots.iter().map(|&i| candidates[i].clone()).collect();
+            let Some(lowest_cost) =
+                members.iter().filter(|c| !is_supplement(c)).map(|c| c.l1_cost).reduce(f32::min)
+            else {
+                continue;
+            };
+            let inferred = members.iter().map(|c| c.l1_inferred_colloc_bonus).fold(0.0, f32::max);
+            let (colloc, grammar) = members
+                .iter()
+                .map(|c| (c.l1_colloc_bonus, c.l1_grammar_evidence))
+                .fold((0.0, 0.0), |best, c| if c.0 > best.0 { c } else { best });
+            let usual = members.iter().min_by(|a, b| rarity(a).total_cmp(&rarity(b))).and_then(|c| c.trigram_score);
+            let leading = |c: &Candidate| c.trigram_score.filter(|score| usual.is_some_and(|usual| score - usual >= CLEAR_LEAD));
+            members.sort_by(|a, b| match (leading(a), leading(b)) {
+                (Some(x), Some(y)) => y.total_cmp(&x),
+                (x, y) => y.is_some().cmp(&x.is_some()).then(rarity(a).total_cmp(&rarity(b))),
+            });
+            let first_rarity = rarity(&members[0]);
+            for (mut c, &slot) in members.into_iter().zip(slots) {
+                // 「整句」「备选」说的是位置，跟着位置走，候选池的名额才不变；词库整词的标签跟着词走
+                if c.tag != WHOLE_WORD {
+                    c.tag = match candidates[slot].tag.as_str() {
+                        WHOLE_WORD if slot == 0 => "[整句]".to_string(),
+                        WHOLE_WORD => "[整句备选]".to_string(),
+                        tag => tag.to_string(),
+                    };
+                }
+                c.l1_cost = lowest_cost + (rarity(&c) - first_rarity).max(0.0);
+                // 展示顺序按它排，也跟着位置走
+                c.final_score = candidates[slot].final_score;
+                c.l1_colloc_bonus = colloc;
+                c.l1_inferred_colloc_bonus = inferred;
+                c.l1_grammar_evidence = grammar;
+                candidates[slot] = c;
+            }
+        }
     }
 
-    /// `from` 之后的分段里有没有用户主动改选过的词。句子里的小写英文词不算：它们的记忆在句子里本来就不加分
+    /// 这一句的「他」「她」「它」是不是用户自己定的：主动改选过带人称的词，或者带人称的词和旁边的词（包括光标前的）在自己的搭配里。
+    /// 单字不算：单敲 ta 时选了哪个，和句子里指谁无关
+    fn user_chose_person(&self, input: &str, context_tail: &[String], c: &Candidate) -> bool {
+        let has_person = |sp: &SegmentSpan| sp.text.contains(['他', '她', '它']);
+        c.segment_spans.iter().any(|sp| {
+            let raw = input.get(sp.start..sp.end).unwrap_or("");
+            has_person(sp)
+                && sp.text.chars().count() >= 2
+                && (self.user_dict.explicit_choice_count(raw, &sp.text) > 0
+                    || self.user_dict.explicit_choice_count(&sp.code_key, &sp.text) > 0)
+        }) || c.segment_spans.windows(2).any(|pair| {
+            (has_person(&pair[0]) || has_person(&pair[1]))
+                && self.user_dict.bigram_boost(&pair[0].text, &pair[1].text) > 0.0
+        }) || c.segment_spans.first().filter(|sp| has_person(sp)).is_some_and(|sp| {
+            context_tail.iter().any(|prev| self.user_dict.bigram_boost(prev, &sp.text) > 0.0)
+        })
+    }
+
+    /// 句子里有没有用户以前主动改选过的词，这次选定的不算（每条候选里都有）。小写英文词也不算：它们的记忆在句子里本来就不加分
     /// （见 [`decoder::edge_user_boost`]），规则选中它不是因为用户选过
-    fn uses_explicit_user_choice(&self, input: &str, c: &Candidate, from: usize) -> bool {
-        c.segment_spans.iter().filter(|sp| sp.start >= from).any(|sp| {
+    fn uses_explicit_user_choice(&self, input: &str, c: &Candidate, pinned_words: &PinnedWords) -> bool {
+        c.segment_spans.iter().filter(|sp| !pinned_words.covers(sp)).any(|sp| {
             let raw = input.get(sp.start..sp.end).unwrap_or("");
             (raw.len() == input.len() || !decoder::is_lowercase_english(&sp.text))
                 && (self.user_dict.explicit_choice_count(raw, &sp.text) > 0
@@ -961,9 +888,9 @@ impl ImeCoreEngine {
     }
 
     /// 候选里有没有三元模型看不到的词：它只沿主词库检索，补充词（「公户」「接娃」）和个人词库里自造的词都不在其中。
-    /// 只看 `from` 之后的分段。单字都在主词库里，不用查
-    fn uses_word_unknown_to_trigram(&self, c: &Candidate, from: usize) -> bool {
-        c.segment_spans.iter().filter(|sp| sp.start >= from).any(|sp| {
+    /// 用户这次选定的不算，每条候选里都有。单字都在主词库里，不用查
+    fn uses_word_unknown_to_trigram(&self, c: &Candidate, pinned_words: &PinnedWords) -> bool {
+        c.segment_spans.iter().filter(|sp| !pinned_words.covers(sp)).any(|sp| {
             !sp.text.is_ascii()
                 && sp.text.chars().count() >= 2
                 && self
@@ -980,13 +907,12 @@ impl ImeCoreEngine {
     fn trigram_score_of(
         &self,
         tri: &crate::trigram_decoder::TrigramDecodeResult,
-        text: &str,
         c: &Candidate,
-        from: usize,
+        pinned_words: &PinnedWords,
     ) -> Option<f32> {
-        let listed = tri.score_by_text.get(text).copied();
+        let listed = tri.score_by_text.get(&c.text).copied();
         let is_competitive = listed.is_some_and(|score| tri.is_competitive(score));
-        if !is_competitive && self.uses_word_unknown_to_trigram(c, from) {
+        if !is_competitive && self.uses_word_unknown_to_trigram(c, pinned_words) {
             return None;
         }
         Some(listed.unwrap_or(tri.unlisted_score))
@@ -995,7 +921,8 @@ impl ImeCoreEngine {
     /// 接入零拷贝三元语言模型：
     /// 1. 为全部完整覆盖输入的精确中文候选标注 `trigram_score`（见 [`Self::trigram_score_of`]）；
     /// 2. 首帧保留规则首选为默认，仅在三元首选领先规则首选 `>= 2.0`（且规则首选非用户主动教会词）时才替换首帧首选；
-    /// 3. 把规则没想到、三元分又离第一名不远的整句以 `[三元备选]` 补充进候选列表，供端侧大模型打分与前五可见备选使用。
+    /// 3. 把规则没想到、三元分又离第一名不远的整句以 `[三元备选]` 补充进候选列表，供端侧大模型打分与前五可见备选使用；
+    /// 4. 只差「他」「她」「它」的整句重新定先后（见 [`Self::settle_third_person`]）。
     ///
     /// 首选是纠错结果时也照做（只要另有完整的精确候选），但不改首帧首选：用户多半没打错，大模型要有精确的整句可选。
     fn apply_trigram_postprocess(
@@ -1004,6 +931,7 @@ impl ImeCoreEngine {
         surrounding_context: &str,
         is_t9: bool,
         locked_syllables: &HashMap<usize, (usize, String)>,
+        pinned_words: &PinnedWords,
         candidates: &mut Vec<Candidate>,
     ) {
         let Some(lm) = self.trigram_lm.as_ref() else {
@@ -1052,6 +980,7 @@ impl ImeCoreEngine {
             surrounding_context,
             is_t9,
             locked_syllables,
+            pinned_words,
             crate::trigram_decoder::TRIGRAM_TOP_PATHS,
         );
         if tri.candidates.is_empty() {
@@ -1065,7 +994,7 @@ impl ImeCoreEngine {
                 && !c.text.is_ascii()
                 && !is_fuzzy_or_misread(c)
             {
-                c.trigram_score = self.trigram_score_of(&tri, &c.text, c, 0);
+                c.trigram_score = self.trigram_score_of(&tri, c, pinned_words);
             }
         }
 
@@ -1075,11 +1004,11 @@ impl ImeCoreEngine {
             let clean_input: String = input.bytes().filter(|&b| b != b'\'').map(|b| b as char).collect();
             let whole_exp = self.user_dict.explicit_choice_count(&clean_input, &r0.text) > 0
                 || self.user_dict.explicit_choice_count(&input, &r0.text) > 0;
-            whole_exp || self.uses_explicit_user_choice(&input, r0, 0)
+            whole_exp || self.uses_explicit_user_choice(&input, r0, pinned_words)
         };
 
         // 规则首选用了三元模型看不到的词时，首帧不应盲目覆盖
-        let rule0_uses_supplement_word = self.uses_word_unknown_to_trigram(&candidates[0], 0);
+        let rule0_uses_supplement_word = self.uses_word_unknown_to_trigram(&candidates[0], pinned_words);
 
         let rule0_l1_cost = candidates[0].l1_cost;
         let tri_top = &tri.candidates[0];
@@ -1145,6 +1074,7 @@ impl ImeCoreEngine {
             })
             .collect();
         candidates.extend(supplements);
+        self.settle_third_person(&input, surrounding_context, pinned_words, candidates);
     }
 
     /// 查询长句中指定起始字节位置 `start_pos` 的所有可选替换词（支持用户点击任意分词块局部改词/改英文）
@@ -1747,7 +1677,7 @@ impl ImeCoreEngine {
         let user_recs = if is_t9 {
             Vec::new()
         } else if let Some(slice) = input.slice(start_pos, end_clamped) {
-            let mut recs = slice.user_records(&self.user_dict);
+            let mut recs = slice.user_records(&self.user_dict, &self.lexicon);
             for jrec in slice
                 .user_records_by_initials(&self.user_dict)
                 .into_iter()
@@ -1790,6 +1720,7 @@ impl ImeCoreEngine {
                     l1_inferred_colloc_bonus: 0.0,
                     l1_grammar_evidence: 0.0,
                     l1_reading_penalty: 0.0,
+                    l1_change_cost: 0.0,
                     trigram_score: None,
                 });
             }
@@ -1837,6 +1768,7 @@ impl ImeCoreEngine {
                 l1_inferred_colloc_bonus: 0.0,
                 l1_grammar_evidence: 0.0,
                 l1_reading_penalty: 0.0,
+                l1_change_cost: 0.0,
                 trigram_score: None,
             });
             if out.len() >= 400 {
@@ -1874,6 +1806,7 @@ impl ImeCoreEngine {
                         l1_inferred_colloc_bonus: 0.0,
                         l1_grammar_evidence: 0.0,
                         l1_reading_penalty: 0.0,
+                        l1_change_cost: 0.0,
                         trigram_score: None,
                     });
                 }
@@ -1968,6 +1901,86 @@ mod tests {
             .to_path_buf();
         let lexicon = CompiledLexicon::load_or_build_default(root).expect("load seed lexicon");
         ImeCoreEngine::new(lexicon)
+    }
+
+    /// 看着显示的整句，在 `start..end` 上选定 `text`（数字串按九宫格算）
+    fn pick_on_shown(engine: &ImeCoreEngine, input: &str, start: usize, end: usize, text: &str) -> DecodeOutput {
+        let words = HashMap::from([(start, (end, text.to_string()))]);
+        let (none, no_hint) = (HashMap::new(), HashMap::new());
+        let decode = |picks: UserPicks<'_>| match crate::t9::is_t9_input(input) {
+            true => engine.decode_t9_with_pins_anchors_and_touches(input, AppScene::General, "", picks, &none, &none, &no_hint),
+            false => engine.decode_with_pins(input, AppScene::General, "", picks),
+        };
+        let shown = decode(UserPicks::default()).candidates.swap_remove(0).syllable_spans;
+        decode(UserPicks { shown: shown.into(), ..UserPicks::from(&words) })
+    }
+
+    /// 选定的是字，不是词的边界：接受「项目」的「目」，还是「项目」；选定「誓」，带出「誓言」
+    #[test]
+    fn a_picked_character_can_be_part_of_a_word() {
+        let engine = build_test_engine();
+        for (pinyin, (start, end), picked, sentence, word) in [
+            ("xiangmu", (5, 7), "目", "项目", "项目"),
+            ("xiangmu", (0, 5), "项", "项目", "项目"),
+            ("shiyan", (0, 3), "誓", "誓言", "誓言"),
+            ("zaijia", (3, 6), "加", "再加", "再加"),
+            ("womenquchifan", (7, 10), "吃", "我们去吃饭", "去吃饭"),
+        ] {
+            for input in [pinyin.to_string(), t9::t9_code_of_pinyin(pinyin)] {
+                let top = pick_on_shown(&engine, &input, start, end, picked).candidates.swap_remove(0);
+                assert_eq!(top.text, sentence, "{input} 选定「{picked}」");
+                assert!(top.segments.iter().any(|s| s == word), "{input}：{:?}", top.segments);
+            }
+        }
+    }
+
+    /// 没选的字多半是对的：只有明显更通顺才跟着变，音节的切法更不变
+    #[test]
+    fn characters_that_were_not_picked_stay() {
+        let engine = build_test_engine();
+        for (pinyin, (start, end), picked, sentence) in [
+            ("tadeshiyan", (0, 2), "她", "她的实验"),
+            ("womenquchifan", (5, 7), "取", "我们取吃饭"),
+        ] {
+            for input in [pinyin.to_string(), t9::t9_code_of_pinyin(pinyin)] {
+                let out = pick_on_shown(&engine, &input, start, end, picked);
+                assert_eq!(out.candidates[0].text, sentence, "{input} 选定「{picked}」");
+                // 换掉没动过的字，大模型裁决时同样要扣分
+                for c in out.candidates.iter().filter(|c| c.consumed_len == input.len()) {
+                    let changed = c.text.chars().zip(sentence.chars()).filter(|(a, b)| a != b).count();
+                    let is_resplit = c.syllable_spans.len() != sentence.chars().count();
+                    assert!(is_resplit || c.l1_change_cost == 2.0 * changed as f32, "{input}：{} {}", c.text, c.l1_change_cost);
+                }
+            }
+        }
+    }
+
+    /// 选定的是英文词、词库这个音下没有的字，句中有隔音符：选的照用，别处不动
+    #[test]
+    fn picks_of_every_kind_leave_the_rest_alone() {
+        let engine = build_test_engine();
+        for (input, start, end, picked, sentence) in [
+            ("woyongexcelzuobiao", 6, 11, "Excel", "我用 Excel 坐标"),
+            ("woyongexcelzuobiao", 0, 2, "我", "我用 Excel 坐标"),
+            ("ta'de'shi'yan", 0, 2, "她", "她的实验"),
+            ("ta'de'shi'yan", 10, 13, "验", "他的实验"),
+            ("zaijiagongzuo", 0, 3, "宅", "宅家工作"),
+        ] {
+            let top = pick_on_shown(&engine, input, start, end, picked).candidates.swap_remove(0);
+            assert_eq!(top.text, sentence, "{input} 选定「{picked}」");
+            assert_eq!(top.consumed_len, input.len());
+        }
+    }
+
+    /// 选定的词是按错了键的猜测，也是用户自己选的：整句不再当纠错结果
+    #[test]
+    fn a_picked_correction_is_no_longer_a_guess() {
+        let engine = build_test_engine();
+        let guess = engine.decode("zaijia", AppScene::General, "").candidates.into_iter().find(|c| c.text == "宅家").unwrap();
+        assert!(is_fuzzy_or_misread(&guess), "{}", guess.tag);
+        let top = pick_on_shown(&engine, "zaijiagongzuo", 0, 6, "宅家").candidates.swap_remove(0);
+        assert_eq!(top.text, "宅家工作");
+        assert!(!is_fuzzy_or_misread(&top), "{}", top.tag);
     }
 
     /// 个人词库持久化测试用的临时目录，结束时删掉
@@ -2474,6 +2487,46 @@ mod tests {
         TrigramLm::from_bytes(TrigramLm::build_from_arpa(&path, None).unwrap()).unwrap()
     }
 
+    /// 选定几个字以后，三元模型照样给每一句打分：选定的词它不认得也不要紧，换掉没动过的字扣同样多
+    #[test]
+    fn sentences_are_scored_after_a_pick() {
+        let mut engine = build_test_engine();
+        let words = [("他", -2.0), ("她", -3.0), ("的", -1.5), ("实验", -3.5), ("试验", -3.6), ("工作", -3.0)];
+        engine.set_trigram_lm(Some(small_trigram_lm("picks", &words)));
+        let sentences = |input: &str, picks: UserPicks<'_>| {
+            let mut list = engine.decode_with_pins(input, AppScene::General, "", picks).candidates;
+            list.retain(|c| c.consumed_len == input.len());
+            list
+        };
+
+        let words = HashMap::from([(0, (6, "宅家".to_string()))]);
+        for c in sentences("zaijiagongzuo", UserPicks::from(&words)) {
+            assert!(c.text.starts_with("宅家") && c.trigram_score.is_some(), "{} {:?}", c.text, c.trigram_score);
+        }
+        // 「公户」是补充词。选定以后每一句里都有，不能因为它就都没有分数
+        let words = HashMap::from([(0, (6, "公户".to_string()))]);
+        let list = sentences("gonghudezhanghao", UserPicks::from(&words));
+        assert!(list.len() > 1 && list.iter().all(|c| c.text.starts_with("公户") && c.trigram_score.is_some()), "{list:?}");
+
+        let shown = |text: &str| -> Vec<SegmentSpan> {
+            let spans = [(0, 2), (2, 4), (4, 7), (7, 10)].into_iter().zip(text.chars());
+            spans.map(|((start, end), ch)| SegmentSpan { start, end, text: ch.into(), code_key: String::new() }).collect()
+        };
+        let words = HashMap::from([(0, (2, "她".to_string()))]);
+        let score_of = |list: &[Candidate], text: &str| list.iter().find(|c| c.text == text).unwrap().trigram_score.unwrap();
+        let free = sentences("tadeshiyan", UserPicks::from(&words));
+        let kept = sentences("tadeshiyan", UserPicks { shown: shown("他的实验").into(), ..UserPicks::from(&words) });
+        assert_eq!(score_of(&kept, "她的实验"), score_of(&free, "她的实验"));
+        let lower = score_of(&free, "她的试验") - score_of(&kept, "她的试验");
+        assert!((lower - 2.0 / std::f32::consts::LN_10).abs() < 1e-3, "{lower}");
+
+        // 显示着的「她」是大模型定的：改了别处，三元模型再偏向「他」，也不换回去
+        let words = HashMap::from([(7, (10, "验".to_string()))]);
+        let kept = sentences("tadeshiyan", UserPicks { shown: shown("她的实验").into(), ..UserPicks::from(&words) });
+        assert_eq!(kept[0].text, "她的实验");
+        assert_eq!(sentences("tadeshiyan", UserPicks::from(&words))[0].text, "他的实验");
+    }
+
     /// 首选是纠错猜出来的：首帧不动它，但原样敲出来的整句照样有三元分、照样补充，大模型才有得比
     #[test]
     fn exact_sentences_are_scored_when_a_correction_comes_first() {
@@ -2503,6 +2556,98 @@ mod tests {
         let known = full[0];
         assert_eq!((known.text.as_str(), known.trigram_score), ("接娃回家", None));
         assert!(full.iter().any(|c| !c.text.contains("接娃") && c.trigram_score.is_some()), "{full:?}");
+    }
+
+    /// 「他」「她」「它」比别的字常见，「她」「它」少一些；`extra` 是另外要认识的词
+    fn third_person_engine(tag: &str, extra: &[(&str, f32)]) -> ImeCoreEngine {
+        let mut words = vec![("他", -2.0), ("她", -2.2), ("它", -2.5), ("没", -2.5), ("现在", -3.0), ("今天", -3.0)];
+        words.extend([("吃饭", -3.5), ("来", -2.5), ("没来", -4.0), ("开会", -3.5), ("在", -2.0)]);
+        words.extend(extra);
+        let mut engine = build_test_engine();
+        engine.set_trigram_lm(Some(small_trigram_lm(tag, &words)));
+        engine
+    }
+
+    /// 词库收了「她现在」「她今天」、没收「它今天」，都说明不了敲的 ta 指谁
+    #[test]
+    fn third_person_does_not_depend_on_which_words_the_lexicon_has() {
+        let engine = third_person_engine("person", &[]);
+        for (input, him) in [
+            ("tajintianmeichifan", "他今天没吃饭"),
+            ("ta'jintianmeichifan", "他今天没吃饭"),
+            ("taxianzaimeilai", "他现在没来"),
+            ("taxianzaizaikaihui", "他现在在开会"),
+            ("taxianzai", "他现在"),
+            // 一句里有两个的，逐个算
+            ("taxianzaimeilaita", "他现在没来他"),
+        ] {
+            let list = engine.decode(input, AppScene::General, "").candidates;
+            assert_eq!(list[0].text, him, "{input}");
+            let same: Vec<&Candidate> = list
+                .iter()
+                .filter(|c| c.consumed_len == input.len() && c.text.replace(['她', '它'], "他") == him)
+                .collect();
+            assert!(same.len() > 1, "{input}: {same:?}");
+            let evidence = |c: &Candidate| (c.l1_colloc_bonus, c.l1_inferred_colloc_bonus, c.l1_grammar_evidence);
+            for c in &same[1..] {
+                assert_eq!(evidence(c), evidence(same[0]), "{input}: {}", c.text);
+                assert!(c.l1_cost > same[0].l1_cost, "{input}: {}", c.text);
+            }
+        }
+    }
+
+    #[test]
+    fn third_person_does_not_depend_on_which_words_the_lexicon_has_on_nine_keys() {
+        let engine = third_person_engine("person-t9", &[]);
+        let none = HashMap::new();
+        let out = engine.decode_t9_with_pins("825468426634244326", AppScene::General, "", &none, &none);
+        let full: Vec<&Candidate> = out.candidates.iter().filter(|c| c.text.ends_with("今天没吃饭")).collect();
+        assert_eq!(full[0].text, "他今天没吃饭", "{full:?}");
+        assert_eq!(out.candidates[0].text, full[0].text);
+        assert_eq!(out.candidates[0].tag, "[整句]", "标签跟着位置走");
+        assert!(full.iter().all(|c| c.l1_inferred_colloc_bonus <= full[0].l1_inferred_colloc_bonus), "{full:?}");
+    }
+
+    /// 三元分差得多时听它的
+    #[test]
+    fn a_clear_trigram_lead_decides_the_third_person() {
+        let input = "tajiageileyigelaowai";
+        let words = [("嫁给", -4.5), ("了", -2.0), ("一个", -2.5), ("老外", -4.0)];
+        let with = |lead: f32| {
+            let mut words = words.to_vec();
+            words.push(("她嫁给", -6.5 + lead));
+            let engine = third_person_engine(&format!("person-lead-{lead}"), &words);
+            engine.decode(input, AppScene::General, "").candidates[0].text.clone()
+        };
+        assert_eq!(with(2.0), "她嫁给了一个老外");
+        assert_eq!(with(0.5), "她嫁给了一个老外");
+        assert_eq!(with(0.1), "他嫁给了一个老外");
+    }
+
+    /// 用户主动选过带人称的词，或者这样用过，就照用户的
+    #[test]
+    fn the_users_own_third_person_is_kept() {
+        let input = "taxianzaimeilai";
+        let mut chosen = third_person_engine("person-chosen", &[]);
+        chosen.commit_candidate_ex("taxianzai", "她现在", None, true);
+        assert_eq!(chosen.decode(input, AppScene::General, "").candidates[0].text, "她现在没来");
+        let mut used = third_person_engine("person-used", &[]);
+        used.learn_bigram("她现在", "没来");
+        assert_eq!(used.decode(input, AppScene::General, "").candidates[0].text, "她现在没来");
+        let mut after = third_person_engine("person-after", &[]);
+        after.learn_bigram("晓梅", "她现在");
+        assert_eq!(after.decode(input, AppScene::General, "晓梅").candidates[0].text, "她现在没来");
+        assert_eq!(after.decode(input, AppScene::General, "").candidates[0].text, "他现在没来");
+        // 单敲 ta 时选过「她」，和句子里指谁无关
+        let mut single = third_person_engine("person-single", &[]);
+        single.commit_candidate_ex("ta", "她", None, true);
+        assert_eq!(single.decode(input, AppScene::General, "").candidates[0].text, "他现在没来");
+        // 已经选定的「她」不动
+        let plain = third_person_engine("person-pinned", &[]);
+        let pins = HashMap::from([(0usize, (2usize, "她".to_string()))]);
+        let pinned = plain.decode_with_pins(input, AppScene::General, "", &pins);
+        assert_eq!(pinned.candidates[0].text, "她现在没来");
+        assert!(pinned.candidates.iter().filter(|c| c.consumed_len == input.len()).all(|c| c.text.starts_with('她')));
     }
 
     #[test]
@@ -2954,9 +3099,7 @@ mod tests {
         assert_eq!(engine.decode("fangan", AppScene::General, "").candidates[0].text, "方案");
 
         // 4) 前缀锁定场景（如 `sijie` 选「司」、`dongyue` 选「东」）：余下 `jie`/`yue` 必须保持完整单音节
-        let mut si_pins = HashMap::new();
-        si_pins.insert(0usize, (2usize, "司".to_string()));
-        let sijie_pinned = engine.decode_with_pins("sijie", AppScene::General, "", &si_pins);
+        let sijie_pinned = pick_on_shown(&engine, "sijie", 0, 2, "司");
         let sijie_syls: Vec<&str> = sijie_pinned.candidates[0]
             .syllable_spans
             .iter()
@@ -2978,9 +3121,7 @@ mod tests {
             );
         }
 
-        let mut dong_pins = HashMap::new();
-        dong_pins.insert(0usize, (4usize, "东".to_string()));
-        let dongyue_pinned = engine.decode_with_pins("dongyue", AppScene::General, "", &dong_pins);
+        let dongyue_pinned = pick_on_shown(&engine, "dongyue", 0, 4, "东");
         let dongyue_syls: Vec<&str> = dongyue_pinned.candidates[0]
             .syllable_spans
             .iter()
@@ -4352,6 +4493,47 @@ mod tests {
                 full_pool.contains(&target),
                 "T9 {digits} 前 8 评分池应包含 {target}，实际: {full_pool:?}",
             );
+        }
+    }
+
+    #[test]
+    fn test_letters_in_front_of_a_pinned_word_always_decode() {
+        let engine = build_test_engine();
+        let none = HashMap::new();
+        let all = |out: DecodeOutput| out.candidates.into_iter().map(|c| (c.text, c.final_score)).collect::<Vec<_>>();
+        // d、w、zh 和锁定段开头正好拼成一个音节（dai、wo、zhao）
+        for (input, digits, start, end, text) in [
+            ("daini", "32464", 1, 3, "爱"),
+            ("woni", "9664", 1, 2, "哦"),
+            ("zhaoni", "942664", 2, 4, "奥"),
+        ] {
+            let pins = HashMap::from([(start, (end, text.to_string()))]);
+            for t9 in [false, true] {
+                let decode = |pins: &HashMap<usize, (usize, String)>| match t9 {
+                    true => engine.decode_t9_with_pins(digits, AppScene::General, "", pins, &none),
+                    false => engine.decode_with_pins(input, AppScene::General, "", pins),
+                };
+                let unpinned = all(decode(&none));
+                let top = decode(&pins).candidates.into_iter().next().unwrap_or_else(|| panic!("{input} 锁定「{text}」后没有候选"));
+                assert_eq!(top.consumed_len, input.len(), "{input}：{}", top.text);
+                assert!(top.syllable_spans.iter().any(|s| s.start == start && s.text == text), "{input}：{:?}", top.syllable_spans);
+                // 晶格图按输入缓存，补的边不能留在缓存里
+                assert_eq!(all(decode(&none)), unpinned, "{input}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_pins_that_can_be_reached_leave_the_lattice_alone() {
+        let engine = build_test_engine();
+        let lattice = engine.get_or_build_lattice("womenquchifan".into());
+        for pins in [
+            HashMap::new(),
+            HashMap::from([(5, (7, "去".to_string()))]),
+            HashMap::from([(2, (5, "们".to_string())), (7, (13, "吃饭".to_string()))]),
+        ] {
+            let same = ImeCoreEngine::lattice_with_pins(lattice.clone(), &pins, |start, end| panic!("不该重建 {start}..{end}"));
+            assert!(Arc::ptr_eq(&lattice, &same));
         }
     }
 }

@@ -574,6 +574,7 @@ impl DualModeAiOrchestrator {
                     }
                 }
                 if is_chooser {
+                    Self::drop_extra_changes(&mut pool);
                     if !has_lexical_context && !top_is_fuzzy_l1 {
                         if let Some(best_cost) = pool.first().map(|c| c.l1_cost) {
                             let mut idx = 0usize;
@@ -615,7 +616,8 @@ impl DualModeAiOrchestrator {
                 }
             }
         } else if llm_wanted {
-            let plausible = OpenAiCompatibleClient::filter_plausible_candidates(&report.candidates);
+            let mut plausible = OpenAiCompatibleClient::filter_plausible_candidates(&report.candidates);
+            Self::drop_extra_changes(&mut plausible);
             if plausible.len() >= 2 {
                 let cache_key = format!(
                     "{}:{}:{}\t{}",
@@ -670,6 +672,13 @@ impl DualModeAiOrchestrator {
         Self::place_runner_ups(&mut report.candidates, &pinned, &runner_ups);
 
         report
+    }
+
+    /// 用户选定几个字之后，没动过的字要通顺得多才换（见 [`total_scores`]）。宿主选词器和云端模型只答选哪一句，
+    /// 不说有多大把握，所以只让它们在换字不比首选多的里面选
+    fn drop_extra_changes(pool: &mut Vec<Candidate>) {
+        let top = pool.first().map_or(0.0, |c| c.l1_change_cost);
+        pool.retain(|c| c.l1_change_cost <= top);
     }
 
     /// 没有模型的分数时的第二、三名：同一个候选池、同一个总分公式（[`total_scores`]），只是缺了模型那几项。
@@ -848,6 +857,7 @@ impl DualModeAiOrchestrator {
                                 l1_inferred_colloc_bonus: 0.0,
                                 l1_grammar_evidence: 0.0,
                                 l1_reading_penalty: 0.0,
+                                l1_change_cost: 0.0,
                                 trigram_score: None,
                             },
                         );
@@ -979,6 +989,76 @@ mod tests {
         assert_eq!(l2_typhoon.candidates[0].text, "登陆");
     }
 
+    #[test]
+    fn test_context_rules_never_put_half_a_sentence_first() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap().to_path_buf();
+        let core = ImeCoreEngine::new(CompiledLexicon::load_or_build_default(root).unwrap());
+        for (context, input) in [
+            ("关于这个工程", "shijiandeanpai"),
+            ("这个项目很重大", "shijianbugoule"),
+            ("配合", "quanlitaixiaole"),
+            ("前端已经", "dengluguoleyixia"),
+            ("怀疑是网络代理", "peizhiyouwenti"),
+        ] {
+            for t9 in [false, true] {
+                // 每敲一个键都检查：半句排在前面多半发生在句子还没敲完的时候
+                for end in 1..=input.len() {
+                    let digits = ime_core::t9::t9_code_of_pinyin(&input[..end]);
+                    let keys = if t9 { digits.as_str() } else { &input[..end] };
+                    let l1 = if t9 {
+                        core.decode_t9_with_pins(keys, AppScene::General, context, &HashMap::new(), &HashMap::new())
+                    } else {
+                        core.decode(keys, AppScene::General, context)
+                    };
+                    let before = l1.candidates[0].clone();
+                    let after = DualModeAiOrchestrator::default().rerank(keys, context, AppScene::General, l1.candidates);
+                    let top = &after.candidates[0];
+                    assert!(
+                        before.consumed_len < keys.len() || top.consumed_len == keys.len(),
+                        "上文「{context}」敲 {keys}：首选从「{}」变成只盖 {} 个键的「{}」",
+                        before.text,
+                        top.consumed_len,
+                        top.text
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_context_rules_still_order_sentences_and_prefix_words() {
+        let candidate = |text: &str, len: usize, score: f32, tag: &str| Candidate {
+            consumed_len: len,
+            tag: tag.to_string(),
+            ..synthetic_cand(text, score, &[text])
+        };
+        let list = || {
+            vec![
+                candidate("时间的安排", 14, 80.0, "[整句]"),
+                candidate("时间的", 9, 79.0, "[前缀选词]"),
+                candidate("时间", 7, 78.99, "[前缀选词]"),
+                candidate("实践", 7, 78.98, "[前缀选词]"),
+            ]
+        };
+        let texts = |context: &str, list: Vec<Candidate>| -> Vec<String> {
+            let mut engine = OnDeviceAiEngine::new();
+            let report = engine.rerank_candidates(context, AppScene::General, list);
+            report.candidates.into_iter().map(|c| c.text).collect()
+        };
+        // 前缀词之间照样按规则排，只是不越过整句
+        assert_eq!(texts("关于这个工程", list()), ["时间的安排", "实践", "时间的", "时间"]);
+        assert_eq!(texts("", list()), ["时间的安排", "时间的", "时间", "实践"]);
+        // 整句之间：规则认得的整句照样可以换到第一
+        let mut with_rival = list();
+        with_rival.push(candidate("实践的安排", 14, 78.0, "[整句备选]"));
+        assert_eq!(texts("关于这个工程", with_rival)[0], "实践的安排");
+        // 首选本来就只盖一部分时，不强求
+        let mut half_first = list();
+        half_first.swap(0, 1);
+        half_first[0].final_score = 95.0;
+        assert_eq!(texts("", half_first)[0], "时间的");
+    }
+
     fn synthetic_cand(text: &str, score: f32, segments: &[&str]) -> Candidate {
         Candidate {
             text: text.to_string(),
@@ -996,6 +1076,7 @@ mod tests {
             l1_inferred_colloc_bonus: 0.0,
             l1_grammar_evidence: 0.0,
             l1_reading_penalty: 0.0,
+            l1_change_cost: 0.0,
             trigram_score: None,
         }
     }
@@ -1384,6 +1465,7 @@ mod tests {
                 l1_inferred_colloc_bonus: 0.0,
                 l1_grammar_evidence: 0.0,
                 l1_reading_penalty: 0.0,
+                l1_change_cost: 0.0,
                 trigram_score: None,
             },
             Candidate {
@@ -1402,6 +1484,7 @@ mod tests {
                 l1_inferred_colloc_bonus: 0.0,
                 l1_grammar_evidence: 0.0,
                 l1_reading_penalty: 0.0,
+                l1_change_cost: 0.0,
                 trigram_score: None,
             },
         ];
@@ -1531,6 +1614,7 @@ mod tests {
             l1_inferred_colloc_bonus: 0.0,
             l1_grammar_evidence: 0.0,
             l1_reading_penalty: 0.0,
+            l1_change_cost: 0.0,
             trigram_score: None,
         };
         // 生僻单段词（l1_cost = 14.3 >= 13.55）不应拦截精确 2 段组合进入大模型候选池
@@ -1688,6 +1772,43 @@ mod tests {
             !seen.lock().unwrap().is_empty(),
             "fuzzy typo input without context should still allow HostChooser disambiguation"
         );
+    }
+
+    /// 宿主选词器不说有多大把握：选定一个字之后，换掉了别的字的候选不给它看；后来打的字照常由它选
+    #[test]
+    fn the_host_chooser_only_chooses_between_sentences_that_keep_what_was_shown() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().to_path_buf();
+        let core = ImeCoreEngine::new(CompiledLexicon::load_or_build_default(root).unwrap());
+        let mut ai = DualModeAiOrchestrator::default();
+        ai.cloud_client.config.enabled = true;
+        let (tx, requests) = std::sync::mpsc::channel();
+        ai.set_host_chooser(Some(HostChooser::new(
+            "keeps-shown",
+            "端侧AI",
+            Arc::new(move |event| {
+                if let ChooserEvent::Request(request) = event {
+                    let _ = tx.send(request.candidates);
+                }
+            }),
+        )));
+        let mut ask = |input: &str, picks: ime_core::UserPicks<'_>| {
+            let l1 = core.decode_with_pins(input, AppScene::General, "老师说", picks);
+            let _ = ai.rerank(input, "老师说", AppScene::General, l1.candidates.clone());
+            (l1.candidates, requests.recv_timeout(std::time::Duration::from_millis(300)).unwrap_or_default())
+        };
+
+        let (shown, asked) = ask("tadeshiyan", Default::default());
+        assert_eq!(shown[0].text, "他的实验");
+        assert!(asked.iter().any(|c| !c.ends_with("实验")), "{asked:?}");
+
+        let words = HashMap::from([(0, (2, "她".to_string()))]);
+        let picks = || ime_core::UserPicks { shown: shown[0].syllable_spans.as_slice().into(), ..(&words).into() };
+        let (list, asked) = ask("tadeshiyan", picks());
+        assert!(list.iter().any(|c| c.text == "她的试验"), "候选栏里还能选");
+        assert!(asked.is_empty(), "{asked:?}");
+
+        let (_, asked) = ask("tadeshiyanshibaile", picks());
+        assert!(asked.len() >= 2 && asked.iter().all(|c| c.starts_with("她的实验")), "{asked:?}");
     }
 
     #[test]

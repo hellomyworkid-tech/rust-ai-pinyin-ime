@@ -12,7 +12,7 @@
 
 use crate::decoder::{
     active_line_before_cursor, reading_emission_penalty, split_edge_into_syllables, Candidate,
-    SegmentSpan,
+    PinnedWords, SegmentSpan,
 };
 use crate::lattice::{EdgeKind, LatticeEdge};
 use crate::pinyin::{FuzzyPinyinConfig, SpanOrigin, SyllableSpan};
@@ -27,7 +27,7 @@ pub(crate) const TRIGRAM_BEAM_WIDTH: usize = 40;
 /// 每个跨度保留的最高一元分候选词上限（附录 B：`per = 20`）
 pub(crate) const TRIGRAM_PER_SPAN_LIMIT: usize = 20;
 /// 词典中存在但未登录三元词表的词条基础 OOV 对数概率（`log10`）
-const TRIGRAM_OOV_SCORE: f32 = -8.0;
+pub(crate) const TRIGRAM_OOV_SCORE: f32 = -8.0;
 /// 首帧规则首选被三元首选替换所需的最小领先分差（`log10` 刻度，附录 B）
 pub(crate) const TRIGRAM_FIRST_FRAME_MARGIN: f32 = 2.0;
 /// 规则没想到、由三元模型补进大模型候选池的整句：至多这么多条
@@ -154,6 +154,23 @@ impl TrigramDecodeResult {
     }
 }
 
+impl TrigramSegment {
+    fn edge(&self, base_cost: f32) -> LatticeEdge {
+        LatticeEdge {
+            start: self.start,
+            end: self.end,
+            text: self.text.clone(),
+            code_key: self.code_key.clone(),
+            kind: if self.is_char { EdgeKind::ChineseChar } else { EdgeKind::ChineseWord },
+            base_cost,
+            domain: DomainTag::General,
+            syllable_count: self.code_key.split('\'').filter(|s| !s.is_empty()).count().max(1),
+            is_fuzzy: false,
+            pronunciation_hint: None,
+        }
+    }
+}
+
 impl TrigramPath {
     /// 将三元解码路径转为与 `BilingualDecoder` 字段完全兼容的 [`Candidate`]
     pub(crate) fn into_candidate(
@@ -179,23 +196,7 @@ impl TrigramPath {
                 text: seg.text.clone(),
                 code_key: seg.code_key.clone(),
             });
-            let tmp_edge = LatticeEdge {
-                start: seg.start,
-                end: seg.end,
-                text: seg.text.clone(),
-                code_key: seg.code_key.clone(),
-                kind: if seg.is_char {
-                    EdgeKind::ChineseChar
-                } else {
-                    EdgeKind::ChineseWord
-                },
-                base_cost: l1_cost,
-                domain: DomainTag::General,
-                syllable_count: seg.code_key.split('\'').filter(|s| !s.is_empty()).count().max(1),
-                is_fuzzy: false,
-                pronunciation_hint: None,
-            };
-            syl_spans.extend(split_edge_into_syllables(input, &tmp_edge));
+            syl_spans.extend(split_edge_into_syllables(input, &seg.edge(l1_cost)));
         }
 
         Candidate {
@@ -214,6 +215,7 @@ impl TrigramPath {
             l1_inferred_colloc_bonus: 0.0,
             l1_grammar_evidence: 0.0,
             l1_reading_penalty: reading_penalty,
+            l1_change_cost: 0.0,
             trigram_score: Some(self.score),
         }
     }
@@ -257,7 +259,8 @@ pub(crate) fn context_tail_ids(lm: &TrigramLm, surrounding_context: &str) -> (u3
     (best[n].1, best[n].2)
 }
 
-/// 在给定零拷贝三元模型与主词库上执行精确拼音/九宫格三元束搜索解码
+/// 在给定零拷贝三元模型与主词库上执行精确拼音/九宫格三元束搜索解码。用户选定的字（`pinned_words`）不变
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn decode_trigram(
     lm: &TrigramLm,
     lexicon: &CompiledLexicon,
@@ -265,6 +268,7 @@ pub(crate) fn decode_trigram(
     surrounding_context: &str,
     is_t9: bool,
     locked_syllables: &HashMap<usize, (usize, String)>,
+    pinned_words: &PinnedWords,
     topn: usize,
 ) -> TrigramDecodeResult {
     let n = input.len();
@@ -299,7 +303,8 @@ pub(crate) fn decode_trigram(
     let mut frontier: Vec<(usize, u32)> = Vec::with_capacity(256);
     let mut next_frontier: Vec<(usize, u32)> = Vec::with_capacity(256);
     for start_pos in 0..n {
-        if bytes[start_pos] == b'\'' || syls_at[start_pos].is_empty() {
+        let picked = || pinned_words.edges().iter().filter(|e| e.start == start_pos);
+        if bytes[start_pos] == b'\'' || (syls_at[start_pos].is_empty() && picked().next().is_none()) {
             continue;
         }
         let mut per_end: HashMap<usize, Vec<SpanWord<'_>>> = HashMap::new();
@@ -350,7 +355,7 @@ pub(crate) fn decode_trigram(
                                 continue;
                             }
                             let text = entry.text();
-                            if text.is_empty() {
+                            if text.is_empty() || pinned_words.rules_out(start_pos, sp.end, text) {
                                 continue;
                             }
                             let syl_key = entry.syllable_key();
@@ -387,8 +392,41 @@ pub(crate) fn decode_trigram(
             std::mem::swap(&mut frontier, &mut next_frontier);
         }
 
+        for edge in picked() {
+            let words = per_end.entry(edge.end).or_default();
+            if !words.iter().any(|w| w.text == edge.text) {
+                let (lm_id, pen) = lm.word_id(&edge.text).map_or((unk_id, TRIGRAM_OOV_SCORE - unk_uni), |id| (id, 0.0));
+                words.push(SpanWord {
+                    text: &edge.text,
+                    code_key: &edge.code_key,
+                    lm_id,
+                    pen,
+                    uni: lm.unigram(lm_id).0 + pen,
+                    is_char: edge.kind == EdgeKind::ChineseChar,
+                });
+            }
+        }
+
         let mut end_entries: Vec<(usize, Vec<SpanWord<'_>>)> = Vec::with_capacity(per_end.len());
         for (end_pos, mut words) in per_end {
+            if !pinned_words.edges().is_empty() {
+                words.retain_mut(|w| {
+                    let word = TrigramSegment {
+                        start: start_pos,
+                        end: end_pos,
+                        text: w.text.to_string(),
+                        code_key: w.code_key.to_string(),
+                        is_char: w.is_char,
+                    };
+                    let Some(edge) = pinned_words.fit(input, word.edge(0.0)) else {
+                        return false;
+                    };
+                    let change = pinned_words.edge_change_cost(input, &edge) / std::f32::consts::LN_10;
+                    w.pen -= change;
+                    w.uni -= change;
+                    true
+                });
+            }
             words.sort_by(|x, y| y.uni.total_cmp(&x.uni).then_with(|| x.text.cmp(y.text)));
             // 同一跨度同一表面文本只保留最高分读音（九宫格与多音字去重）
             let mut deduped: Vec<SpanWord<'_>> = Vec::with_capacity(words.len().min(TRIGRAM_PER_SPAN_LIMIT));

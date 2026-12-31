@@ -1111,7 +1111,7 @@ pub(crate) fn skip_adverbial_bigram_bonus(
 
 
 /// 从光标前当前活跃行上文中提取末尾若干个关键词，用于跨句 Bigram 衔接（末尾换行自动断行清空）
-pub(super) fn extract_context_tail_words(context: &str) -> Vec<String> {
+pub(crate) fn extract_context_tail_words(context: &str) -> Vec<String> {
     let active_line = active_line_before_cursor(context);
     let trimmed = active_line.trim_end_matches(|c: char| c.is_whitespace() || "，。！？、：；,.!?:;\"'“”（）()".contains(c));
     if trimmed.is_empty() {

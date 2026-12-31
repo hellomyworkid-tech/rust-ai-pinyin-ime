@@ -390,6 +390,7 @@ impl OnDeviceAiEngine {
         let top_is_fuzzy = candidates[0].tag.starts_with("[纠错");
         let ctx_state = self.prefill_or_get_context(context, scene);
         let max_len = candidates.iter().map(|c| c.consumed_len).max().unwrap_or(0);
+        let top_covers_input = candidates[0].consumed_len == max_len;
         let mut rule_boosted_texts: std::collections::HashSet<String> =
             std::collections::HashSet::new();
 
@@ -549,6 +550,15 @@ impl OnDeviceAiEngine {
                     .unwrap_or(std::cmp::Ordering::Equal)
             })
         });
+
+        // 首选原来盖住整串，重排后也要盖住：规则只认得候选里有哪个词，看不出后面的字母有没有着落，
+        // 长句的得分又多半不到 90、不在上面的竞争池里，加了分的半句（「实践的」）会越过整句。
+        // 规则的加分照样用来在整句之间、在前缀词之间排先后
+        if top_covers_input {
+            if let Some(best) = candidates.iter().position(|c| c.consumed_len == max_len) {
+                candidates[..=best].rotate_right(1);
+            }
+        }
 
         let top_changed = candidates[0].text != original_top;
         // 保留个人记忆标签（`[记忆·X次]`），不覆盖其提示；

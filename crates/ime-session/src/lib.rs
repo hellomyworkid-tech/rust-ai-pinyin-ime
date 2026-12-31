@@ -172,7 +172,7 @@ pub struct CandidateWindowViewModel {
 }
 
 /// 未完成组合的轻量快照（用于宿主切换应用、截图或键盘收起后回到同一输入框时恢复选字状态）
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompositionSnapshot {
     pub input_buffer: String,
     pub cursor_pos: usize,
@@ -186,8 +186,18 @@ pub struct CompositionSnapshot {
     pub pinned_segments: Vec<(usize, usize, String)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub t9_locked_syllables: Vec<(usize, usize, String)>,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub sentence_before_pins: String,
+    /// 见 `KeySession::t9_soft_anchors`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub t9_soft_anchors: Vec<(usize, usize, String)>,
+    /// 见 `KeySession::t9_touch_hints`：`(位置, 邻键, 罚分)`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub t9_touch_hints: Vec<(usize, u8, f32)>,
+    /// 见 `KeySession::t9_sidebar_hint_pos`
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub t9_sidebar_hint_pos: Option<usize>,
+    /// 见 `KeySession::shown_at_pick`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shown_at_pick: Vec<SegmentSpan>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_context: Option<String>,
     /// 拍快照时所处的输入模式（`Some(true)` = 九宫格 T9，`Some(false)` = 26 键全拼，`None` = 旧版快照按内容推断）
@@ -199,6 +209,9 @@ pub struct CompositionSnapshot {
     /// 见 `KeySession::key_breaks`
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub key_breaks: Vec<usize>,
+    /// 见 `KeySession::english_keys`
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub english_keys: Vec<(usize, usize)>,
 }
 
 /// TSF 按键处理后的动作响应（对应 `ITfKeyEventSink` 的 `*pfEaten` 与 `ITfComposition` 提交）
@@ -272,6 +285,9 @@ pub fn detect_scene_from_process(exe_name: &str) -> AppScene {
 
 /// 上屏历史 / 宿主上文保留的最大字符数
 const HISTORY_MAX_CHARS: usize = 64;
+
+/// 兜底候选（[`KeySession::raw_candidate`]）的标签
+const UNDECODED_TAG: &str = "[原样]";
 
 /// 交给 AI 调度器的某个候选文本的个人记忆：记忆强度，以及这个词有没有主动改选过
 /// （调度器据此给主动改选过的词乘 [`ime_ai::EXPLICIT_CHOICE_PRIOR_FACTOR`]，为什么区分见
@@ -357,10 +373,10 @@ pub struct KeySession {
     pub last_ai_hint: String,
     /// 用户在句中选词锁定的片段：`start_byte -> (end_byte, replacement_text)`
     pub pinned_segments: HashMap<usize, (usize, String)>,
-    /// 本轮输入第一次锁定词块时用户看到的首选整句，用来判断含锁定词块的上屏算不算主动改选
-    /// （与它相同说明用户只是逐段接受了显示的结果）。没有锁定词块时为空；锁定之后又改了拼音也清空
-    /// （这句话对应的是改之前的拼音），此后含锁定词块的上屏照旧按主动改选算
-    pub sentence_before_pins: String,
+    /// 选词时显示着的整句，每个字一段；锁定了词块的地方，是选之前显示的字。只在有锁定的词块时有用：
+    /// - 没有选的字多半是对的，重新算的时候尽量不动（[`ime_core::UserPicks`]）；
+    /// - 选的和原来显示的一样，说明只是逐段接受，上屏不算主动改选（[`Self::picks_changed_text`]）
+    shown_at_pick: Vec<SegmentSpan>,
     /// 当前首选整句合成文本
     pub last_full_sentence: String,
     /// 当前首选整句的词级片段列表
@@ -402,8 +418,14 @@ pub struct KeySession {
     pub last_t9_syllables: Vec<T9SyllableOption>,
     /// 全键盘的双拼方案，`None` 是全拼。见 [`Self::set_pinyin_scheme`]
     shuangpin: Option<&'static ShuangpinScheme>,
-    /// 双拼：在句子中间改过按键以后，这些按键位置一定是音节的开头
+    /// 双拼：在句子中间改过按键、选过字以后，这些按键位置一定是音节的开头
     key_breaks: Vec<usize>,
+    /// 双拼：同上，这几段按键（起止位置）一定是英文
+    english_keys: Vec<(usize, usize)>,
+    /// 双拼：改了按键、还没重读时，按键没有动过的音节
+    unchanged_units: Vec<ime_core::shuangpin::Unit>,
+    /// 双拼：刚插在句中两个音节之间的那个键的位置，还没重读
+    inserted_key: Option<usize>,
     /// 双拼：`input_buffer` 换成的全拼，每次重算时更新；全拼和九宫格是 `None`
     reading: Option<Reading>,
 }
@@ -431,7 +453,7 @@ impl KeySession {
             active_scene: AppScene::General,
             last_ai_hint: String::new(),
             pinned_segments: HashMap::new(),
-            sentence_before_pins: String::new(),
+            shown_at_pick: Vec::new(),
             last_full_sentence: String::new(),
             last_full_segments: Vec::new(),
             last_syllable_spans: Vec::new(),
@@ -449,6 +471,9 @@ impl KeySession {
             last_t9_syllables: Vec::new(),
             shuangpin: None,
             key_breaks: Vec::new(),
+            english_keys: Vec::new(),
+            unchanged_units: Vec::new(),
+            inserted_key: None,
             reading: None,
         }
     }
@@ -483,18 +508,14 @@ impl KeySession {
         if self.input_buffer.is_empty() {
             return None;
         }
-        let mut pinned_segments: Vec<(usize, usize, String)> = self
-            .pinned_segments
-            .iter()
-            .map(|(&s, (e, text))| (s, *e, text.clone()))
-            .collect();
-        pinned_segments.sort_by_key(|&(s, _, _)| s);
-        let mut t9_locked_syllables: Vec<(usize, usize, String)> = self
-            .t9_locked_syllables
-            .iter()
-            .map(|(&s, (e, syl))| (s, *e, syl.clone()))
-            .collect();
-        t9_locked_syllables.sort_by_key(|&(s, _, _)| s);
+        let sorted = |ranges: &HashMap<usize, (usize, String)>| {
+            let mut list: Vec<_> = ranges.iter().map(|(&s, (e, text))| (s, *e, text.clone())).collect();
+            list.sort_by_key(|&(s, _, _)| s);
+            list
+        };
+        let mut t9_touch_hints: Vec<_> =
+            self.t9_touch_hints.iter().map(|(&pos, &(digit, penalty))| (pos, digit, penalty)).collect();
+        t9_touch_hints.sort_by_key(|&(pos, _, _)| pos);
         Some(CompositionSnapshot {
             input_buffer: self.input_buffer.clone(),
             cursor_pos: self.cursor_pos.min(self.input_buffer.len()),
@@ -503,14 +524,18 @@ impl KeySession {
             last_op_was_pinyin_edit: self.last_op_was_pinyin_edit,
             had_auto_prefix_lock: self.had_auto_prefix_lock,
             touch_edit_range: self.touch_edit_range,
-            pinned_segments,
-            t9_locked_syllables,
-            sentence_before_pins: self.sentence_before_pins.clone(),
+            pinned_segments: sorted(&self.pinned_segments),
+            t9_locked_syllables: sorted(&self.t9_locked_syllables),
+            t9_soft_anchors: sorted(&self.t9_soft_anchors),
+            t9_touch_hints,
+            t9_sidebar_hint_pos: self.t9_sidebar_hint_pos,
+            shown_at_pick: self.shown_at_pick.clone(),
             // 快照会落盘，不带输入框里光标前的文字（隐私）；恢复时由宿主先按当前输入框设置上文
             host_context: None,
             t9_mode: Some(self.t9_mode),
             shuangpin: self.shuangpin_scheme().map(|scheme| scheme.id.to_string()),
             key_breaks: self.key_breaks.clone(),
+            english_keys: self.english_keys.clone(),
         })
     }
 
@@ -574,26 +599,29 @@ impl KeySession {
             .touch_edit_range
             .map(|(s, e)| (s.min(n), e.min(n)))
             .filter(|&(s, e)| s <= e);
-        for (s, e, text) in snapshot.pinned_segments {
-            let overlaps = self
-                .pinned_segments
-                .iter()
-                .any(|(&ps, &(pe, _))| s < pe && ps < e);
-            if s < e && e <= n && !text.is_empty() && !overlaps {
-                self.pinned_segments.insert(s, (e, text));
+        for (saved, ranges) in [
+            (snapshot.pinned_segments, &mut self.pinned_segments),
+            (snapshot.t9_locked_syllables, &mut self.t9_locked_syllables),
+            (snapshot.t9_soft_anchors, &mut self.t9_soft_anchors),
+        ] {
+            for (s, e, text) in saved {
+                let overlaps = ranges.iter().any(|(&ps, &(pe, _))| s < pe && ps < e);
+                if s < e && e <= n && !text.is_empty() && !overlaps {
+                    ranges.insert(s, (e, text));
+                }
             }
         }
-        for (s, e, syl) in snapshot.t9_locked_syllables {
-            let overlaps = self
-                .t9_locked_syllables
-                .iter()
-                .any(|(&ps, &(pe, _))| s < pe && ps < e);
-            if s < e && e <= n && !syl.is_empty() && !overlaps {
-                self.t9_locked_syllables.insert(s, (e, syl));
-            }
-        }
-        self.sentence_before_pins = snapshot.sentence_before_pins;
+        self.t9_touch_hints = snapshot
+            .t9_touch_hints
+            .into_iter()
+            .filter(|&(pos, digit, penalty)| pos < n && ime_core::t9::is_t9_digit(digit) && penalty >= 0.0)
+            .map(|(pos, digit, penalty)| (pos, (digit, penalty)))
+            .collect();
+        self.t9_sidebar_hint_pos = snapshot.t9_sidebar_hint_pos.filter(|&pos| pos <= n);
+        self.shown_at_pick = snapshot.shown_at_pick;
         self.key_breaks = snapshot.key_breaks;
+        self.english_keys = snapshot.english_keys;
+        self.english_keys.retain(|&(s, e)| s < e && e <= n);
         if let Some(ctx) = snapshot.host_context {
             self.set_context_before_cursor(&ctx);
         }
@@ -636,7 +664,8 @@ impl KeySession {
     /// 判断当前九宫格待提交结果是否混入了内部兜底原始数字（例如空音节无匹配时的 `"6 8 6"` 或 `"你 6 8 6"`）。
     /// 九宫格只有显式上划数字或数字页点按才会输出数字，组合态的空格/回车/选词绝不能把内部数字编码静默提交。
     fn is_t9_raw_digit_fallback(&self, text: &str, spans: &[SegmentSpan]) -> bool {
-        if !self.is_t9_composing() {
+        // 一条候选也解不出来时，兜底候选是锁定的字唯一的出路，要能上屏
+        if !self.is_t9_composing() || self.shows_raw_candidate() {
             return false;
         }
         let trimmed = text.trim();
@@ -733,9 +762,6 @@ impl KeySession {
             self.t9_locked_syllables.insert(start, (end, canon));
             self.pinned_segments
                 .retain(|&s, &mut (e, _)| e <= start || s >= end);
-            if self.pinned_segments.is_empty() {
-                self.sentence_before_pins.clear();
-            }
             if is_initial_lock {
                 self.t9_sidebar_hint_pos = Some(start);
             } else {
@@ -983,23 +1009,18 @@ impl KeySession {
         self.recompute_candidates();
     }
 
-    /// 返回从 `from_pos` 起第一个未被 `pinned_segments` 覆盖的字节位置（若直至句尾均已锁定则返回 `self.input_buffer.len()`）
+    /// 返回从 `from_pos` 起第一个还没选定的字母位置（若直至句尾均已锁定则返回 `self.input_buffer.len()`）。
+    /// 锁定段和分词符可以交替出现（`xi'an` 两个字都锁定），要一直跳到真正没选的字母
     pub fn next_unpinned_offset_from(&self, from_pos: usize) -> usize {
         let n = self.input_buffer.len();
         let mut pos = from_pos.min(n);
-        while let Some((&_s, &(e, _))) = self
-            .pinned_segments
-            .iter()
-            .find(|(&s, &(e, _))| s <= pos && pos < e)
-        {
-            if e > pos {
-                pos = e.min(n);
-            } else {
-                break;
-            }
-        }
-        while pos < n && self.input_buffer.as_bytes()[pos] == b'\'' {
-            pos += 1;
+        while pos < n {
+            let pinned = self.pinned_segments.iter().find(|(&s, &(e, _))| s <= pos && pos < e);
+            pos = match pinned {
+                Some((_, &(end, _))) => end.min(n),
+                None if self.input_buffer.as_bytes()[pos] == b'\'' => pos + 1,
+                None => break,
+            };
         }
         pos
     }
@@ -1014,6 +1035,23 @@ impl KeySession {
         if self.pinned_segments.is_empty() {
             return self.input_buffer.clone();
         }
+        self.raw_segments_with_pins().iter().map(|s| s.text.as_str()).collect()
+    }
+
+    /// 锁定的词块和没选的字母照原样上屏，不学习
+    fn commit_raw_with_pins(&mut self) -> KeyAction {
+        let raw = self.format_raw_with_pins();
+        self.reset_input_state();
+        self.append_history(&raw);
+        KeyAction::EatAndCommit {
+            committed_text: raw,
+            ghost_text: None,
+        }
+    }
+
+    /// 锁定的词块和它们之间没选的字母，按顺序。
+    /// 挨着锁定词块的分词符只是把它和旁边隔开，不是要打的字，去掉；字母之间的照原样
+    fn raw_segments_with_pins(&self) -> Vec<SegmentSpan> {
         let n = self.input_buffer.len();
         let mut pins: Vec<(usize, usize, &str)> = self
             .pinned_segments
@@ -1025,28 +1063,79 @@ impl KeySession {
             })
             .collect();
         pins.sort_by_key(|&(s, _, _)| s);
-        let mut out = String::new();
+        let mut out: Vec<SegmentSpan> = Vec::new();
+        let push_letters = |out: &mut Vec<SegmentSpan>, start: usize, end: usize| {
+            let raw = &self.input_buffer[start..end];
+            let letters = raw.trim_matches('\'');
+            if !letters.is_empty() {
+                let start = start + (raw.len() - raw.trim_start_matches('\'').len());
+                out.push(SegmentSpan {
+                    start,
+                    end: start + letters.len(),
+                    text: letters.to_string(),
+                    code_key: letters.to_string(),
+                });
+            }
+        };
         let mut pos = 0usize;
         for (s, e, txt) in pins {
-            if s > pos {
-                out.push_str(&self.input_buffer[pos..s]);
+            if s < pos {
+                continue;
             }
-            if s >= pos {
-                out.push_str(txt);
-                pos = e;
-            }
+            push_letters(&mut out, pos, s);
+            out.push(SegmentSpan {
+                start: s,
+                end: e,
+                text: txt.to_string(),
+                code_key: self.input_buffer[s..e].to_string(),
+            });
+            pos = e;
         }
-        if pos < n {
-            out.push_str(&self.input_buffer[pos..n]);
-        }
+        push_letters(&mut out, pos, n);
         out
+    }
+
+    /// 解码一条候选也没有时的兜底：锁定的字加照敲的字母。还有字母没上屏，候选栏就不能是空的。
+    /// 选它和按回车一样
+    fn raw_candidate(&self) -> Candidate {
+        let spans = self.raw_segments_with_pins();
+        Candidate {
+            text: self.format_raw_with_pins(),
+            preedit: spans.iter().map(|s| s.code_key.as_str()).collect::<Vec<_>>().join(" "),
+            consumed_len: self.input_buffer.len(),
+            l1_cost: 100.0,
+            final_score: 0.0,
+            ai_boosted: false,
+            tag: UNDECODED_TAG.to_string(),
+            pronunciation_hint: None,
+            segments: spans.iter().map(|s| s.text.clone()).collect(),
+            segment_spans: spans.clone(),
+            syllable_spans: spans,
+            l1_colloc_bonus: 0.0,
+            l1_inferred_colloc_bonus: 0.0,
+            l1_grammar_evidence: 0.0,
+            l1_reading_penalty: 0.0,
+            l1_change_cost: 0.0,
+            trigram_score: None,
+        }
+    }
+
+    /// 候选栏里是不是只有兜底候选
+    fn shows_raw_candidate(&self) -> bool {
+        self.current_candidates.first().is_some_and(|c| c.tag == UNDECODED_TAG)
     }
 
     /// 当在位置 `pos` 插入 `delta` 字节时，平移 `pos` 之后的已锁定分词块，并清除被插入点切开的锁定块
     fn shift_pins_on_insert(&mut self, pos: usize, delta: usize) {
         self.shift_breaks_on_insert(pos, delta);
-        // 拼音改了：锁定之前记下的整句对应的是改之前的拼音，不能再拿来比较
-        self.sentence_before_pins.clear();
+        // 新字母可能接在前一个音节后面（`xia` + `n`），那个字不算；选定了的不会变
+        let pins = &self.pinned_segments;
+        let is_picked = |s: &SegmentSpan| pins.iter().any(|(&start, (end, _))| start <= s.start && *end == pos);
+        self.shown_at_pick.retain(|s| s.end < pos || pos <= s.start || (s.end == pos && is_picked(s)));
+        for s in self.shown_at_pick.iter_mut().filter(|s| pos <= s.start) {
+            s.start += delta;
+            s.end += delta;
+        }
         let mut next = HashMap::new();
         for (&s, &(e, ref txt)) in &self.pinned_segments {
             if e <= pos {
@@ -1090,8 +1179,11 @@ impl KeySession {
     /// 当删除位置 `del_idx` 处的 1 个字节时，平移其后的已锁定分词块，并解除包含被删字母的锁定块
     fn shift_pins_on_delete(&mut self, del_idx: usize) {
         self.shift_breaks_on_delete(del_idx);
-        // 同 `shift_pins_on_insert`：拼音改了，锁定之前记下的整句作废
-        self.sentence_before_pins.clear();
+        self.shown_at_pick.retain(|s| s.end <= del_idx || del_idx < s.start);
+        for s in self.shown_at_pick.iter_mut().filter(|s| del_idx < s.start) {
+            s.start -= 1;
+            s.end -= 1;
+        }
         let mut next = HashMap::new();
         for (&s, &(e, ref txt)) in &self.pinned_segments {
             if e <= del_idx {
@@ -1151,8 +1243,11 @@ impl KeySession {
         self.t9_touch_hints.clear();
         self.pending_t9_touch_hint = None;
         self.last_t9_syllables.clear();
-        self.sentence_before_pins.clear();
+        self.shown_at_pick.clear();
         self.key_breaks.clear();
+        self.english_keys.clear();
+        self.unchanged_units.clear();
+        self.inserted_key = None;
         self.reading = None;
         self.last_full_sentence.clear();
         self.last_full_segments.clear();
@@ -1204,23 +1299,19 @@ impl KeySession {
                 self.pending_ghost_text = None;
                 self.full_sentence_selected = false;
                 // 触屏模式下点选某个错误音节（如把 mei 输成 nei 后点选 nei）再按字母键时，
-                // 直接删除被选中的音节，在原处改写新输入的拼音内容，并记录改写区间供界面持续高亮
-                let mut started_touch_overwrite = false;
+                // 直接删除被选中的音节，在原处改写新输入的拼音内容，并记录改写区间供界面持续高亮。
+                // 新字母先插在这个音节后面，再删掉它：两边原来有没有分界（见 `key_breaks`）才各是各的，不会并成一处
+                let mut overwritten = None;
                 if ch != '\'' && self.on_tapped_syllable() {
                     if let Some(syl_span) = self
                         .active_syllable_index()
                         .and_then(|i| self.last_syllable_spans.get(i).cloned())
                     {
                         let start = syl_span.start.min(self.input_buffer.len());
-                        let end = syl_span.end.min(self.input_buffer.len());
-                        if start < end {
-                            self.input_buffer.drain(start..end);
-                            for del_idx in (start..end).rev() {
-                                self.shift_pins_on_delete(del_idx);
-                            }
-                        }
-                        self.cursor_pos = start;
-                        started_touch_overwrite = true;
+                        let end = syl_span.end.min(self.input_buffer.len()).max(start);
+                        self.cursor_pos = end;
+                        self.begin_touch_edit(start, end);
+                        overwritten = Some(start..end);
                     }
                 }
                 // 若光标是因选定前缀词（如在 `wolaiceshi` 中选定「我来」）而自动推进到下一个未锁定音节 `|ce`，
@@ -1240,13 +1331,21 @@ impl KeySession {
                     self.recompute_candidates();
                     return KeyAction::EatAndUpdateUi(self.build_view_model());
                 }
-                let pos = self.cursor_pos.min(self.input_buffer.len());
+                let mut pos = self.cursor_pos.min(self.input_buffer.len());
                 let delta = ch.len_utf8();
                 let was_in_middle = pos < self.input_buffer.len();
                 self.input_buffer.insert(pos, ch);
                 self.shift_pins_on_insert(pos, delta);
                 if let Some(hint) = self.pending_t9_touch_hint.take() {
                     self.t9_touch_hints.insert(pos, hint);
+                }
+                let started_touch_overwrite = overwritten.is_some();
+                if let Some(old) = overwritten {
+                    pos = old.start;
+                    self.input_buffer.drain(old.clone());
+                    for del_idx in old.rev() {
+                        self.shift_pins_on_delete(del_idx);
+                    }
                 }
                 self.cursor_pos = pos + delta;
                 if self.touch_syllable_editing {
@@ -1295,9 +1394,6 @@ impl KeySession {
                     });
                     if let Some((pin_start, syllable_start)) = covering {
                         self.pinned_segments.remove(&pin_start);
-                        if self.pinned_segments.is_empty() {
-                            self.sentence_before_pins.clear();
-                        }
                         self.touch_edit_range = None;
                         self.cursor_pos = syllable_start;
                         self.current_page = 0;
@@ -1311,6 +1407,7 @@ impl KeySession {
                         if start < end {
                             let was_in_middle = end < self.input_buffer.len();
                             let del_idx = end - 1;
+                            self.begin_touch_edit(start, end);
                             self.input_buffer.remove(del_idx);
                             self.shift_pins_on_delete(del_idx);
                             self.cursor_pos = del_idx;
@@ -1351,8 +1448,6 @@ impl KeySession {
                     let pin_start = pin_start;
                     self.pinned_segments.remove(&pin_start);
                     if self.pinned_segments.is_empty() {
-                        // 锁定全部撤销：下次锁定时重新记下那时看到的整句
-                        self.sentence_before_pins.clear();
                         if pos == 0 && pin_start > 0 {
                             self.cursor_pos = pin_start;
                             self.cursor_syllable_mode = true;
@@ -1656,13 +1751,7 @@ impl KeySession {
                     return self.commit_full_sentence();
                 }
                 // 回车键直接将当前已锁定的前缀词与剩余原始英文字母串一并上屏
-                let raw = self.format_raw_with_pins();
-                self.reset_input_state();
-                self.append_history(&raw);
-                KeyAction::EatAndCommit {
-                    committed_text: raw,
-                    ghost_text: None,
-                }
+                self.commit_raw_with_pins()
             }
             VirtualKey::Tab => {
                 // 如果当前无输入缓冲但存在 AI 预测的 Ghost Text，按 Tab 键一键上屏补全！
@@ -1870,7 +1959,7 @@ impl KeySession {
         typed: TypedPinyin<'_>,
         context: &str,
     ) -> Option<Candidate> {
-        if !self.t9_locked_syllables.is_empty() || !typed.fits_sentence(choice) {
+        if !self.t9_locked_syllables.is_empty() || !typed.fits_sentence(choice, &self.core.lexicon) {
             return None;
         }
         let pins = choice.pins()?;
@@ -1907,7 +1996,7 @@ impl KeySession {
                 &self.input_buffer,
                 self.active_scene,
                 context,
-                &self.pinned_segments,
+                self.picks_in_letters(None),
                 &self.t9_locked_syllables,
                 &self.t9_soft_anchors,
                 &self.t9_touch_hints,
@@ -1917,7 +2006,7 @@ impl KeySession {
                 typed,
                 self.active_scene,
                 context,
-                &self.pins_in_letters(reading.as_ref()),
+                self.picks_in_letters(reading.as_ref()),
             )
         };
         let user_dict = &self.core.user_dict;
@@ -2024,7 +2113,7 @@ impl KeySession {
             };
             let recalled = jianpin.get_or_init(|| {
                 let typed = if is_t9 { code.into() } else { typed };
-                typed.recalled_records(user_dict)
+                typed.recalled_records(user_dict, &self.core.lexicon)
             });
             let word = user_memory(user_dict, eff_code, text, recalled);
             let sentence = match corrected {
@@ -2047,6 +2136,9 @@ impl KeySession {
         if let Some(reading) = &reading {
             shuangpin::to_key_positions(&mut ranked, reading, 0);
             self.place_typed_english(reading, &mut ranked);
+        }
+        if ranked.is_empty() && !self.input_buffer.is_empty() {
+            ranked.push(self.raw_candidate());
         }
         if let Some(first) = ranked.first() {
             self.last_full_sentence = first.text.clone();
@@ -2158,14 +2250,12 @@ impl KeySession {
                             .any(|(&ps, _)| ps > syl_span.start && ps < c_end)
                     });
                 }
+                self.follow_person_shown(syl_span.start, &mut local_cands);
                 let n = self.input_buffer.len();
-                // 当用户已选定至少一个词块（`!self.pinned_segments.is_empty()`）、当前音节之前已无未选音节（`first_unpinned >= syl_span.start`）
-                // 且当前音节之后仍有音节时，将从当前音节直到句尾的合成句（如选定「我来」后的「测试一下」，或先选定后方音节跳回句首后的完整合成句）排在第 1 位，
-                // 其后依次为当前音节起始的多字词组与单字。
-                if syl_span.end < n
-                    && !self.pinned_segments.is_empty()
-                    && self.first_unpinned_offset() >= syl_span.start
-                {
+                // 当用户已选定至少一个词块（`!self.pinned_segments.is_empty()`）、当前音节之前已无未选音节（`first_unpinned >= syl_span.start`）时，
+                // 将从当前音节直到句尾的合成句（如选定「我来」后的「测试一下」，或先选定后方音节跳回句首后的完整合成句）排在第 1 位，
+                // 其后依次为当前音节起始的多字词组与单字。只剩一个音节也一样：显示着「先回答」，选定「先回」再按空格，上屏的不能是「先回大」
+                if !self.pinned_segments.is_empty() && self.first_unpinned_offset() >= syl_span.start {
                     let suffix_syls: Vec<SegmentSpan> = self
                         .last_syllable_spans
                         .iter()
@@ -2236,6 +2326,7 @@ impl KeySession {
                                     l1_inferred_colloc_bonus: 0.0,
                                     l1_grammar_evidence: 0.0,
                                     l1_reading_penalty: 0.0,
+                                    l1_change_cost: 0.0,
                                     trigram_score: None,
                                 },
                             );
@@ -2280,6 +2371,7 @@ impl KeySession {
                                         l1_inferred_colloc_bonus: 0.0,
                                         l1_grammar_evidence: 0.0,
                                         l1_reading_penalty: 0.0,
+                                        l1_change_cost: 0.0,
                                         trigram_score: None,
                                     },
                                 );
@@ -2308,18 +2400,62 @@ impl KeySession {
         }
     }
 
-    /// 当前首选整句在拼音 `[start, end)` 上是否正好由几个完整的词块组成，拼起来（忽略显示用空格）就是 `text`。
-    /// 句中选定这样的词，只是接受了整句里原来的字
-    fn shown_sentence_spells(&self, start: usize, end: usize, text: &str) -> bool {
-        let shown: Vec<&SegmentSpan> = self
-            .last_full_segments
-            .iter()
-            .filter(|s| s.start >= start && s.end <= end)
-            .collect();
-        shown.first().is_some_and(|s| s.start == start)
-            && shown.last().is_some_and(|s| s.end == end)
-            && strip_whitespace(&shown.iter().map(|s| s.text.as_str()).collect::<String>())
-                == strip_whitespace(text)
+    /// 点开一个音节以后，只差「他」「她」「它」的几个候选，先放和上面整句一样的那个。
+    ///
+    /// 三个字同音，这段拼音分不出指谁，整句已经定过了（上文、个人记忆、大模型都看过）；这里的先后却只是词库碰巧收了哪个：
+    /// 有「它能」没有「他能」，显示着「他能」按空格就上屏「它能」。词库没收的那个照整句补上
+    fn follow_person_shown(&self, start: usize, candidates: &mut Vec<Candidate>) {
+        let mut at = 0;
+        while at < candidates.len() {
+            let end = candidates[at].segment_spans.last().map_or(start, |s| s.end);
+            let within = |spans: &[SegmentSpan]| -> Vec<SegmentSpan> {
+                spans.iter().filter(|s| s.start >= start && s.end <= end).cloned().collect()
+            };
+            let syllables = within(&self.last_syllable_spans);
+            let shown: String = syllables.iter().map(|s| s.text.as_str()).collect();
+            let text = &candidates[at].text;
+            if *text != shown && ignoring_person(text) == ignoring_person(&shown) {
+                let known = candidates.iter().position(|c| c.text == shown && c.segment_spans.last().is_some_and(|s| s.end == end));
+                match known {
+                    Some(known) if known < at => {}
+                    Some(known) => candidates[at..=known].rotate_right(1),
+                    None => {
+                        let words = within(&self.last_full_segments);
+                        let is_whole = words.iter().map(|s| s.text.as_str()).collect::<String>() == shown;
+                        let segment_spans = if is_whole { words } else { syllables.clone() };
+                        let added = Candidate {
+                            text: shown,
+                            segments: segment_spans.iter().map(|s| s.text.clone()).collect(),
+                            segment_spans,
+                            syllable_spans: syllables,
+                            ..candidates[at].clone()
+                        };
+                        candidates.insert(at, added);
+                    }
+                }
+            }
+            at += 1;
+        }
+    }
+
+    /// 马上要锁定一个词块：记下显示着的整句（`shown_at_pick`）。已经锁定的地方留着选之前的字
+    fn remember_shown(&mut self) {
+        let pins = &self.pinned_segments;
+        let is_pinned = |s: &SegmentSpan| pins.iter().any(|(&start, (end, _))| start < s.end && s.start < *end);
+        self.shown_at_pick.retain(is_pinned);
+        self.shown_at_pick.extend(self.last_syllable_spans.iter().filter(|s| !is_pinned(s)).cloned());
+    }
+
+    /// 锁定的词块里有没有和选之前显示的不同的
+    fn picks_changed_text(&self) -> bool {
+        self.pinned_segments.iter().any(|(&start, (end, text))| !Self::spells(&self.shown_at_pick, start, *end, text))
+    }
+
+    /// `shown` 在拼音 `[start, end)` 上的字拼起来（忽略显示用空格）是不是 `text`。
+    /// 选定这样的词，只是接受了整句里原来的字
+    fn spells(shown: &[SegmentSpan], start: usize, end: usize, text: &str) -> bool {
+        let shown = shown.iter().filter(|s| start <= s.start && s.end <= end).map(|s| s.text.as_str());
+        strip_whitespace(&shown.collect::<String>()) == strip_whitespace(text)
     }
 
     fn format_segment_spans(spans: &[SegmentSpan]) -> String {
@@ -2378,6 +2514,9 @@ impl KeySession {
         {
             return KeyAction::EatAndUpdateUi(self.build_view_model());
         }
+        if self.shows_raw_candidate() {
+            return self.commit_raw_with_pins();
+        }
         let full_text = self.last_full_sentence.clone();
         let typed_english = self.typed_english_code(&full_text, 0, self.input_buffer.len());
         let full_code = typed_english
@@ -2387,10 +2526,8 @@ impl KeySession {
             self.learning_syllable_code_for_span(0, self.input_buffer.len(), None, None)
         });
         let has_pins = !self.pinned_segments.is_empty();
-        // 主动改选：上屏的整句与第一次锁定之前显示的整句不同。只是逐段接受了显示的结果（选了前缀「我来」再按空格），
-        // 与空格上屏没有区别
-        let changed_by_user =
-            has_pins && strip_whitespace(&full_text) != strip_whitespace(&self.sentence_before_pins);
+        // 主动改选：选定的词里有和原来显示的不同的。只是逐段接受了显示的结果（选了前缀「我来」再按空格），与空格上屏没有区别
+        let changed_by_user = self.picks_changed_text();
         self.ai.invalidate_cache_for_pinyin(&full_code);
         self.ai.invalidate_cache_for_pinyin(self.pinyin());
         let full_segments = self.last_full_segments.clone();
@@ -2466,6 +2603,9 @@ impl KeySession {
         if self.is_t9_raw_digit_fallback(&chosen.text, &chosen.segment_spans) {
             return KeyAction::EatAndUpdateUi(self.build_view_model());
         }
+        if chosen.tag == UNDECODED_TAG {
+            return self.commit_raw_with_pins();
+        }
         if chosen.tag == emoji::EMOJI_TAG {
             // 表情只上屏，不记进个人词库，也不学搭配
             self.reset_input_state();
@@ -2509,23 +2649,23 @@ impl KeySession {
             .map(|s| s.end)
             .unwrap_or(chosen.consumed_len)
             .min(n);
+        // 开头和末尾的分词符不是没选的字母：候选盖住它们之间的全部字母，就是整句
+        let first_letter = n - self.input_buffer.trim_start_matches('\'').len();
+        let last_letter = self.input_buffer.trim_end_matches('\'').len();
 
         // 统一渐进分词锁定逻辑（无论在句尾选中「[前缀选词]」还是将光标置于某音节选词）：
-        // 若选中的是局部词块（`span_start > 0 || span_end < n`），则将该词块锁定在 `pinned_segments` 中：
+        // 若选中的是局部词块（前面或后面还有字母），则将该词块锁定在 `pinned_segments` 中：
         // - 若全部音节均已选定（`first_unpinned >= n`），立即合成完整句子一并上屏！
         // - 若所选词块前方仍有未选音节（`first_unpinned < span_start`），立即跳回前方首个未选音节供用户选字；
         // - 否则向后推进到下一个未选音节（如选定「我来」后从 `ce shi yi xia` 开始）！
-        if self.active_syllable_index().is_some() || span_start > 0 || span_end < n {
+        if self.active_syllable_index().is_some() || span_start > first_letter || span_end < last_letter {
             let picked_on_tapped_syllable = self.on_tapped_syllable();
             let mut auto_preserved_t9_siblings = false;
             if !chosen.segment_spans.is_empty() {
                 // 选的就是整句里这一段原来的字（如选前缀「我来」、改了前面的字之后按空格接受后面的「失败」）：
                 // 只是接受了显示的结果，按空格上屏记，不算主动改选
-                let accepts_shown = self.shown_sentence_spells(span_start, span_end, &chosen.text);
-                if self.pinned_segments.is_empty() {
-                    // 第一次锁定：记下锁定之前用户看到的整句，整句上屏时据此判断有没有改过
-                    self.sentence_before_pins = self.last_full_sentence.clone();
-                }
+                let accepts_shown = Self::spells(&self.last_syllable_spans, span_start, span_end, &chosen.text);
+                self.remember_shown();
                 if span_start > 0 && self.first_unpinned_offset() < span_start {
                     self.had_auto_prefix_lock = true;
                 }
@@ -2653,15 +2793,14 @@ impl KeySession {
             return KeyAction::EatAndUpdateUi(self.build_view_model());
         }
 
-        let consumed = chosen.consumed_len.min(n);
-        let typed_english = self.typed_english_code(&chosen.text, 0, consumed);
+        let typed_english = self.typed_english_code(&chosen.text, 0, n);
         let consumed_code = typed_english
             .clone()
-            .unwrap_or_else(|| self.learning_code_for_span(0, consumed, Some(&chosen.preedit)));
+            .unwrap_or_else(|| self.learning_code_for_span(0, n, Some(&chosen.preedit)));
         let consumed_syl_code = typed_english.unwrap_or_else(|| {
             self.learning_syllable_code_for_span(
                 0,
-                consumed,
+                n,
                 Some(&chosen.preedit),
                 Some(&chosen.syllable_spans),
             )
@@ -2669,13 +2808,11 @@ impl KeySession {
         // 按选词来学（只有一段或不超过 6 个字的整句也记下，多段时再学相邻词块的搭配和其中的词；
         // 不然只记 4 个字以内的单段词）：没要首选；或者有锁定词块（回到整句后选整句）
         let learn_as_choice = global_idx > 0 || !self.pinned_segments.is_empty();
-        // 记录里算不算主动改选：没要首选；或者有锁定词块，而选中的整句与第一次锁定之前显示的不同。
-        // 与原来显示的相同，说明只是逐段接受了显示的结果：照样按选词来学，只是不算主动改选
-        let is_explicit = global_idx > 0
-            || (!self.pinned_segments.is_empty()
-                && strip_whitespace(&chosen.text) != strip_whitespace(&self.sentence_before_pins));
+        // 记录里算不算主动改选：没要首选；或者锁定的词块里有和原来显示的不同的。
+        // 都相同，说明只是逐段接受了显示的结果：照样按选词来学，只是不算主动改选
+        let is_explicit = global_idx > 0 || self.picks_changed_text();
 
-        if is_explicit && consumed == n {
+        if is_explicit {
             self.learn_correction(&consumed_code, &chosen.text, &chosen.segment_spans);
         }
 
@@ -2778,14 +2915,15 @@ impl KeySession {
         };
 
         let mut full_sentence_parts: Vec<(String, bool)> = Vec::new();
-        if self.last_full_segments.is_empty() || self.pinned_segments.is_empty() {
+        if self.last_syllable_spans.is_empty() || self.pinned_segments.is_empty() {
             if !self.last_full_sentence.is_empty() {
                 full_sentence_parts.push((self.last_full_sentence.clone(), false));
             }
         } else {
             let full = self.last_full_sentence.as_str();
             let mut byte_cursor = 0usize;
-            for seg in &self.last_full_segments {
+            // 选定的是字，不一定是整个词：按字分
+            for seg in &self.last_syllable_spans {
                 if seg.text.is_empty() {
                     continue;
                 }
@@ -3210,14 +3348,14 @@ mod tests {
             .position(|c| c.text == "加")
             .expect("Expected '加' in jia candidates");
         session.process_key(VirtualKey::Digit((jia_idx + 1) as u8));
-        // 选定后方 `jia -> 加` 后，前方 `zai` 尚未选择，光标必须立即跳回 0 (`|zai`) 供用户选择前面的字！
+        // 选定后方 `jia -> 加` 后，前方 `zai` 尚未选择，光标必须立即跳回 0 (`|zai`) 供用户选择前面的字！「加」带出「再加」
         let vm_zj_after_jia = session.build_view_model();
         assert_eq!(vm_zj_after_jia.active_syllable_index, Some(0));
         assert_eq!(
             vm_zj_after_jia.full_sentence_parts,
-            vec![("在".to_string(), false), ("加".to_string(), true)]
+            vec![("再".to_string(), false), ("加".to_string(), true)]
         );
-        assert_eq!(vm_zj_after_jia.visible_candidates[0].text, "在加");
+        assert_eq!(vm_zj_after_jia.visible_candidates[0].text, "再加");
         let zai_idx = vm_zj_after_jia
             .visible_candidates
             .iter()
@@ -3460,6 +3598,16 @@ mod tests {
         }
     }
 
+    /// 在点的音节上换一个字，返回换成了什么
+    fn pick_another_char(session: &mut KeySession, syllable: usize) -> String {
+        let shown = session.last_syllable_spans[syllable].text.clone();
+        session.click_pinyin_syllable(syllable, None);
+        let is_other = |c: &&Candidate| c.text.chars().count() == 1 && c.text != shown;
+        let other = session.current_candidates.iter().find(is_other).unwrap().text.clone();
+        pick_on_syllable(session, syllable, &other);
+        other
+    }
+
     /// 在点的音节上选第一个叫 `text` 的候选
     fn pick_on_syllable(session: &mut KeySession, syllable: usize, text: &str) -> KeyAction {
         session.click_pinyin_syllable(syllable, None);
@@ -3470,6 +3618,219 @@ mod tests {
             .position(|c| c.text == text)
             .unwrap_or_else(|| panic!("音节 {syllable} 的候选里没有「{text}」"));
         session.select_candidate(idx)
+    }
+
+    /// 点第 `syllable` 个音节，重敲 `keys`，每敲一个键都检查：候选栏不空，首选盖住整串、含有全部锁定的字
+    fn retype_and_check(session: &mut KeySession, syllable: usize, keys: &str) {
+        session.click_pinyin_syllable(syllable, None);
+        for ch in keys.chars() {
+            session.process_key(VirtualKey::Char(ch));
+            let state = format!("{} 锁定 {:?}", session.input_buffer, session.pinned_segments);
+            let top = session.current_candidates.first().unwrap_or_else(|| panic!("候选栏空了：{state}"));
+            assert_eq!(top.consumed_len, session.input_buffer.len(), "首选「{}」没盖住整串：{state}", top.text);
+            assert_eq!(top.text, session.last_full_sentence);
+            for (_, text) in session.pinned_segments.values() {
+                assert!(top.text.contains(text.as_str()), "首选「{}」丢了锁定的「{text}」：{state}", top.text);
+            }
+            assert!(!session.is_t9_composing() || !top.text.bytes().any(|b| b.is_ascii_digit()), "{}：{state}", top.text);
+        }
+    }
+
+    #[test]
+    fn test_retyping_in_front_of_a_locked_word_keeps_candidates() {
+        // 新敲的字母和锁定段开头正好拼成一个音节（d + ai、z + hao、zh + ao、w + o……），也照样有整句
+        for (typed, locked, text, new) in [
+            ("woaini", 1, "爱", "da"),
+            ("woaini", 1, "爱", "bei"),
+            ("woaini", 1, "爱", "zhen"),
+            ("nihaoma", 1, "好", "zuo"),
+            ("tamenhen", 1, "们", "wo"),
+            ("jintiantian", 1, "天", "s"),
+        ] {
+            let mut session = new_test_session();
+            session.touch_syllable_editing = true;
+            type_str(&mut session, typed);
+            pick_on_syllable(&mut session, locked, text);
+            retype_and_check(&mut session, 0, new);
+        }
+        // 九宫格
+        for new in ["32", "2", "94264", "7", "6", "4", "5", "8"] {
+            let mut session = new_test_session();
+            session.touch_syllable_editing = true;
+            session.set_t9_mode(true);
+            type_str(&mut session, "962464");
+            pick_on_syllable(&mut session, 1, "爱");
+            retype_and_check(&mut session, 0, new);
+        }
+    }
+
+    #[test]
+    fn test_one_letter_between_two_locked_words_keeps_candidates() {
+        for (t9, typed, new) in [(false, "woaini", "dbmzh"), (false, "nihaoai", "dbzhtx"), (true, "962464", "923456789")] {
+            for ch in new.chars() {
+                let mut session = new_test_session();
+                session.touch_syllable_editing = true;
+                session.set_t9_mode(t9);
+                type_str(&mut session, typed);
+                for syllable in [0, 2] {
+                    session.click_pinyin_syllable(syllable, None);
+                    let span = session.last_syllable_spans[syllable].clone();
+                    let pick = session.current_candidates.iter().position(|c| {
+                        c.text.chars().count() == 1 && c.segment_spans.last().is_some_and(|s| s.end == span.end)
+                    });
+                    session.select_candidate(pick.unwrap());
+                }
+                assert_eq!(session.pinned_segments.len(), 2);
+                retype_and_check(&mut session, 1, &ch.to_string());
+            }
+        }
+    }
+
+    #[test]
+    fn test_typing_in_front_of_a_locked_word_after_home_keeps_candidates() {
+        // Mac：选了前面的词，按 Home，在最前面敲字母
+        for letters in ["x", "b", "zh", "d"] {
+            let mut session = new_test_session();
+            type_str(&mut session, "anquanma");
+            let pick = session.current_candidates.iter().position(|c| c.text == "安全").unwrap();
+            session.select_candidate(pick);
+            session.process_key(VirtualKey::Home);
+            for ch in letters.chars() {
+                session.process_key(VirtualKey::Char(ch));
+                assert!(!session.current_candidates.is_empty(), "{}", session.input_buffer);
+                assert!(session.last_full_sentence.contains("安全"), "{}", session.last_full_sentence);
+            }
+        }
+    }
+
+    #[test]
+    fn test_letters_waiting_always_show_a_candidate() {
+        // 锁定段互相交叠，解码走不通（界面上做不出来）：还是有一条照原样的，选它和按回车一样
+        for (t9, typed, raw) in [(false, "woaini", "我ini"), (true, "962464", "我464")] {
+            let stuck = || {
+                let mut session = new_test_session();
+                session.set_t9_mode(t9);
+                type_str(&mut session, typed);
+                session.pinned_segments = HashMap::from([(0, (3, "我".to_string())), (2, (6, "爱你".to_string()))]);
+                session.recompute_candidates();
+                assert_eq!(session.current_candidates.len(), 1);
+                assert_eq!(session.current_candidates[0].text, raw);
+                session
+            };
+            let records = stuck().core.user_dict.records.len();
+            for key in [VirtualKey::Space, VirtualKey::Enter, VirtualKey::Shift] {
+                let mut session = stuck();
+                let action = session.process_key(key);
+                assert!(matches!(&action, KeyAction::EatAndCommit { committed_text, .. } if committed_text == raw), "{action:?}");
+                assert_eq!(session.core.user_dict.records.len(), records, "照原样上屏的不学习");
+            }
+            let action = stuck().commit_full_sentence();
+            assert!(matches!(&action, KeyAction::EatAndCommit { committed_text, .. } if committed_text == raw), "{action:?}");
+        }
+    }
+
+    /// 选第一个只盖 `[start, end)` 的单字，返回选的字和结果
+    fn pick_char(session: &mut KeySession, start: usize, end: usize) -> (String, KeyAction) {
+        let is_it = |c: &Candidate| {
+            c.text.chars().count() == 1
+                && !c.text.is_ascii()
+                && c.segment_spans.first().is_some_and(|s| s.start == start)
+                && c.segment_spans.last().is_some_and(|s| s.end == end)
+        };
+        let idx = session.current_candidates.iter().position(is_it).expect("单字候选");
+        let text = session.current_candidates[idx].text.clone();
+        (text, session.select_candidate(idx))
+    }
+
+    #[test]
+    fn test_choosing_word_by_word_across_separators_commits() {
+        for (t9, touch, typed, words) in [
+            (false, false, "xi'an", vec![(0, 2), (3, 5)]),
+            (false, true, "xi'an", vec![(0, 2), (3, 5)]),
+            (false, false, "xi''an", vec![(0, 2), (4, 6)]),
+            (false, false, "'xi'an'", vec![(1, 3), (4, 6)]),
+            (false, false, "xi'an'ren", vec![(0, 2), (3, 5), (6, 9)]),
+            (true, true, "94'26", vec![(0, 2), (3, 5)]),
+        ] {
+            let mut session = new_test_session();
+            session.touch_syllable_editing = touch;
+            session.set_t9_mode(t9);
+            type_str(&mut session, typed);
+            let mut picked = String::new();
+            for (i, &(start, end)) in words.iter().enumerate() {
+                let (text, action) = pick_char(&mut session, start, end);
+                picked += &text;
+                match action {
+                    KeyAction::EatAndCommit { committed_text, .. } => {
+                        assert_eq!(i + 1, words.len(), "{typed} 选到第 {} 个就上屏了", i + 1);
+                        assert_eq!(committed_text, picked, "{typed}");
+                    }
+                    other => {
+                        assert!(i + 1 < words.len(), "{typed} 全选完了没有上屏：{other:?}");
+                        // 下一步的候选从下一个没选的字母开始
+                        assert_eq!(session.first_unpinned_offset(), words[i + 1].0, "{typed}");
+                    }
+                }
+            }
+            assert!(!session.is_composing(), "{typed}");
+        }
+    }
+
+    #[test]
+    fn test_a_leading_separator_does_not_block_the_commit() {
+        for (t9, typed) in [(false, "nihao"), (true, "64426")] {
+            let mut session = new_test_session();
+            session.touch_syllable_editing = true;
+            session.set_t9_mode(t9);
+            type_str(&mut session, typed);
+            session.click_pinyin_syllable(0, None);
+            session.process_key(VirtualKey::Char('\''));
+            assert_eq!(session.input_buffer, format!("'{typed}"));
+            assert_eq!(session.current_candidates[0].text, "你好");
+            let action = session.process_key(VirtualKey::Space);
+            assert!(matches!(&action, KeyAction::EatAndCommit { committed_text, .. } if committed_text == "你好"), "{action:?}");
+        }
+    }
+
+    #[test]
+    fn test_a_sentence_with_separators_at_the_ends_is_learned_once() {
+        let learned = |t9: bool, typed: &str| {
+            let mut session = new_test_session();
+            session.set_t9_mode(t9);
+            type_str(&mut session, typed);
+            session.process_key(VirtualKey::Space);
+            assert!(!session.is_composing(), "{typed}");
+            let records = session.core.user_dict.records.values();
+            records.map(|r| (r.text.clone(), r.code_key.clone(), r.commit_count, r.explicit_count)).collect::<Vec<_>>()
+        };
+        for (t9, letters) in [(false, "nihao"), (true, "64426")] {
+            let plain = learned(t9, letters);
+            assert_eq!(plain, [("你好".to_string(), "nihao".to_string(), 1, 0)]);
+            for typed in [format!("'{letters}"), format!("{letters}'")] {
+                assert_eq!(learned(t9, &typed), plain, "{typed}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_enter_drops_separators_next_to_locked_words() {
+        let enter = |typed: &str, words: &[(usize, usize)]| {
+            let mut session = new_test_session();
+            type_str(&mut session, typed);
+            let picked: Vec<String> = words.iter().map(|&(s, e)| pick_char(&mut session, s, e).0).collect();
+            match session.process_key(VirtualKey::Enter) {
+                KeyAction::EatAndCommit { committed_text, .. } => (committed_text, picked),
+                other => panic!("{other:?}"),
+            }
+        };
+        let (text, picked) = enter("xi'an", &[(0, 2)]);
+        assert_eq!(text, format!("{}an", picked[0]));
+        let (text, picked) = enter("xi'an'ren", &[(0, 2), (3, 5)]);
+        assert_eq!(text, format!("{}{}ren", picked[0], picked[1]));
+        // 字母之间的照原样
+        let (text, picked) = enter("xi'an'ren", &[(0, 2)]);
+        assert_eq!(text, format!("{}an'ren", picked[0]));
+        assert_eq!(enter("xi'an", &[]).0, "xi'an");
     }
 
     #[test]
@@ -4342,7 +4703,7 @@ mod tests {
         };
         s.click_pinyin_syllable(0, None);
         assert!(matches!(pick(&mut s, alt_prefix, 6), KeyAction::EatAndUpdateUi(_)));
-        assert_eq!(s.sentence_before_pins, orig_full, "第一次锁定时记下原来的整句");
+        assert_eq!(shown_at_pick(&s), orig_full, "锁定时记下原来的整句");
         assert_eq!(s.current_candidates[0].text, "失败");
         match s.process_key(VirtualKey::Space) {
             KeyAction::EatAndCommit { committed_text, .. } => assert_eq!(committed_text, alt_full),
@@ -4351,7 +4712,7 @@ mod tests {
         assert_eq!(record_of(&s, "shiyan", alt_prefix), Some((6.5, 1)));
         assert_eq!(record_of(&s, "shibai", "失败"), Some((2.8, 0)), "失败 只是被接受，与空格上屏相同");
         assert_eq!(record_of(&s, "shiyanshibai", alt_full), Some((6.5, 1)), "整句与原来的不同");
-        assert!(s.sentence_before_pins.is_empty(), "输入结束后清空");
+        assert!(s.shown_at_pick.is_empty(), "输入结束后清空");
         assert!(!user_memory(&s.core.user_dict, "shibai", "失败", &[]).explicit);
 
         // 2. 选了与首选整句相同的前缀「我来」再按空格：上屏的整句就是原来的首选，什么都不算主动改选
@@ -4468,6 +4829,11 @@ mod tests {
         s.ai.cloud_client.config.enabled = true;
         s.set_context_before_cursor("我们今天下午在会议上讨论了");
         type_str(s, pinyin);
+        wait_for_ai(s);
+    }
+
+    /// 等打分结束，再按结果重排
+    fn wait_for_ai(s: &mut KeySession) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while s.ai.inprocess_result_pending() {
             assert!(std::time::Instant::now() < deadline, "打分一直没有结束");
@@ -4574,42 +4940,88 @@ mod tests {
         assert_eq!(habit.current_candidates[0].text, wzj_pool[1]);
     }
 
+    /// 显示着「我不知道」，逐字接受到只剩最后一个，再按空格：上屏的还是「我不知道」，不是「我不知到」
     #[test]
-    fn test_sentence_before_pins_never_outlives_its_input() {
-        // 锁定之后改拼音：记下的整句作废，含锁定词块的上屏照旧按主动改选算
+    fn space_accepts_the_last_character_as_shown() {
+        for keys in ["wobuzhidao", "9628944326"] {
+            let mut s = new_test_session();
+            s.set_t9_mode(keys.starts_with('9'));
+            s.touch_syllable_editing = true;
+            type_str(&mut s, keys);
+            assert_eq!(s.last_full_sentence, "我不知道");
+            for (word, end) in [("我", 2), ("不", 4), ("知", 7)] {
+                pick(&mut s, word, end);
+            }
+            assert_eq!(s.current_candidates[0].text, "道");
+            let committed = s.process_key(VirtualKey::Space);
+            assert_eq!(committed, KeyAction::EatAndCommit { committed_text: "我不知道".into(), ghost_text: None });
+        }
+    }
+
+    /// 选词时记下的整句（`KeySession::shown_at_pick`）
+    fn shown_at_pick(s: &KeySession) -> String {
+        s.shown_at_pick.iter().map(|sp| sp.text.as_str()).collect()
+    }
+
+    #[test]
+    fn what_was_shown_at_a_pick_follows_the_letters() {
+        // 接受「我来」以后接着打字：挨着新字母的「试」不算了，前面的照旧；再接受「测试」，补上后来打的
         let mut s = new_test_session();
         type_str(&mut s, "wolaiceshi");
         pick(&mut s, "我来", 5);
-        assert_eq!(s.sentence_before_pins, "我来测试");
+        assert_eq!(shown_at_pick(&s), "我来测试");
         type_str(&mut s, "yixia");
         assert!(!s.pinned_segments.is_empty(), "接着输入的拼音追加在后面，「我来」仍然锁定");
-        assert!(s.sentence_before_pins.is_empty());
-        // 再锁定一段也不会补记（不知道改拼音之前用户看到的是什么）
+        assert_eq!(shown_at_pick(&s), "我来测");
         pick(&mut s, "测试", 10);
-        assert!(s.sentence_before_pins.is_empty());
+        assert_eq!(shown_at_pick(&s), "我来测试一下");
+        assert!(!s.picks_changed_text(), "两次都只是接受");
         s.cancel_composition();
 
-        // 退格把锁定全部撤销：清空，下次锁定时重新记
-        type_str(&mut s, "wolaiceshi");
-        pick(&mut s, "我来", 5);
-        assert_eq!(s.sentence_before_pins, "我来测试");
+        // 选定的字紧挨着新字母，还是只算接受
+        type_str(&mut s, "wolai");
+        s.click_pinyin_syllable(1, None);
+        pick(&mut s, "来", 5);
+        type_str(&mut s, "ceshi");
+        assert_eq!(s.last_full_sentence, "我来测试");
+        assert!(!s.picks_changed_text(), "{:?}", s.shown_at_pick);
+        s.cancel_composition();
+
+        // 点中间的音节重打，后面的字不变
+        s.touch_syllable_editing = true;
+        type_str(&mut s, "tadeshiyan");
+        pick_on_syllable(&mut s, 3, "验");
+        s.click_pinyin_syllable(1, None);
+        type_str(&mut s, "de");
+        assert_eq!((s.input_buffer.as_str(), s.last_full_sentence.as_str()), ("tadeshiyan", "他的实验"));
+        assert_eq!(shown_at_pick(&s), "他实验");
+        assert!(!s.picks_changed_text());
+        s.cancel_composition();
+        s.touch_syllable_editing = false;
+
+        // 退格先撤销锁定，不删字母；改选过又改回来，也不算改过
+        type_str(&mut s, "tadeshiyan");
+        for (word, changed) in [("她", true), ("他", false)] {
+            s.click_pinyin_syllable(0, None);
+            pick(&mut s, word, 2);
+            assert_eq!(shown_at_pick(&s), "他的实验", "锁定的地方记的是选之前的字");
+            assert_eq!(s.picks_changed_text(), changed, "{word}");
+        }
         s.process_key(VirtualKey::Backspace);
         assert!(s.pinned_segments.is_empty());
-        assert!(s.sentence_before_pins.is_empty());
-        assert_eq!(s.input_buffer, "wolaiceshi", "退格先撤销锁定，不删字母");
+        assert_eq!(s.input_buffer, "tadeshiyan");
+        assert!(!s.picks_changed_text());
 
-        // 在句中删一个字母：同样清空
+        // 在句中删一个字母：被删的那个音节不算了，后面的跟着挪
+        s.cancel_composition();
+        assert!(s.shown_at_pick.is_empty());
+        type_str(&mut s, "wolaiceshi");
         pick(&mut s, "我来", 5);
-        assert_eq!(s.sentence_before_pins, "我来测试");
         s.process_key(VirtualKey::Right);
         s.process_key(VirtualKey::Delete);
-        assert!(s.sentence_before_pins.is_empty());
-
-        // 取消输入：清空
-        s.cancel_composition();
-        assert!(s.sentence_before_pins.is_empty());
-        type_str(&mut s, "wolaiceshi");
-        assert!(s.sentence_before_pins.is_empty(), "新的输入从空开始");
+        assert_eq!(s.input_buffer, "wolaicshi");
+        assert_eq!(shown_at_pick(&s), "我来试");
+        assert_eq!(s.shown_at_pick[2].start, 6);
     }
 
     #[test]
@@ -4930,5 +5342,255 @@ mod tests {
             "锁定 6..8 后侧栏应自动推进到下一未锁音节: {:?}",
             vm_after.t9_syllables
         );
+    }
+
+    /// 撤销清空、把删掉的滑回来、换个输入框再回来，都是从快照恢复：显示的字、候选、音节栏要和原来一样
+    #[test]
+    fn test_t9_snapshot_restores_the_same_sentence() {
+        fn state(s: &KeySession) -> (String, Vec<String>, Vec<String>) {
+            let vm = s.build_view_model();
+            (
+                vm.composed_full_sentence,
+                s.current_candidates.iter().map(|c| c.text.clone()).collect(),
+                vm.t9_syllables.iter().map(|o| format!("{}@{}", o.syllable, o.start)).collect(),
+            )
+        }
+        fn assert_restores(s: &mut KeySession, what: &str) {
+            let before = state(s);
+            let saved = serde_json::to_string(&s.composition_snapshot().unwrap()).unwrap();
+            s.cancel_composition();
+            s.restore_composition_snapshot(serde_json::from_str(&saved).unwrap()).unwrap();
+            assert_eq!(state(s), before, "{what}");
+        }
+        let mut s = new_test_session();
+        s.set_t9_mode(true);
+        for pinyin in ["fanghuiziji", "women"] {
+            let digits = ime_core::t9::t9_code_of_pinyin(pinyin);
+            // 改一个音节的读音：前面几个字的读音跟着固定下来
+            type_str(&mut s, &digits);
+            for syllable in 1..s.last_syllable_spans.len() {
+                s.click_pinyin_syllable(syllable, None);
+                for option in s.last_t9_syllables.clone().into_iter().take(3) {
+                    s.cancel_composition();
+                    type_str(&mut s, &digits);
+                    s.click_pinyin_syllable(syllable, None);
+                    s.select_t9_syllable(&option.syllable, option.start, option.end);
+                    assert_restores(&mut s, &format!("{pinyin} 第 {syllable} 个音节改成 {}", option.syllable));
+                }
+            }
+            s.cancel_composition();
+            // 一个键按在边上：带着邻键
+            for (at, key) in digits.char_indices() {
+                let neighbour = if key == '9' { '8' } else { char::from(key as u8 + 1) };
+                for (index, digit) in digits.chars().enumerate() {
+                    if index == at {
+                        s.process_t9_char_with_touch(neighbour, Some(key as u8), 1.3);
+                    } else {
+                        s.process_key(VirtualKey::Char(digit));
+                    }
+                }
+                assert_restores(&mut s, &format!("{pinyin} 第 {at} 个键按成 {neighbour}"));
+                s.cancel_composition();
+            }
+        }
+    }
+
+    /// 带一个小三元模型的会话：「他」最常用，只有「她的丈夫」明显领先
+    fn session_that_knows_persons(name: &str) -> KeySession {
+        let arpa = std::env::temp_dir().join(format!("person-{name}-{}.arpa", std::process::id()));
+        let words = "-2.0\t他\t0.0\n-2.2\t她\t0.0\n-2.5\t它\t0.0\n-2.5\t能\t0.0\n-3.0\t现在\t0.0\n-2.0\t的\t0.0\n-2.6\t她的\t0.0\n-3.5\t丈夫\t0.0\n";
+        let arpa_text = format!(
+            "\\data\\\nngram 1=10\nngram 2=1\n\n\\1-grams:\n-7.0\t<unk>\n-2.0\t<s>\t0.0\n{words}\n\\2-grams:\n-0.3\t她的\t丈夫\n\n\\end\\\n"
+        );
+        std::fs::write(&arpa, arpa_text).unwrap();
+        let built = ime_lexicon::TrigramLm::build_from_arpa(&arpa, None).unwrap();
+        let _ = std::fs::remove_file(&arpa);
+        let mut s = new_test_session();
+        s.core.set_trigram_lm(Some(ime_lexicon::TrigramLm::from_bytes(built).unwrap()));
+        s.touch_syllable_editing = true;
+        s
+    }
+
+    /// 改后面的字，前面没碰过的「他」不能悄悄变成「她」，只因为词库里有「她现在」没有「他现在」
+    #[test]
+    fn picking_a_later_word_keeps_the_person_in_front() {
+        let mut s = session_that_knows_persons("kept");
+        // 全拼、九宫格、小鹤双拼
+        for (keys, le) in [("taxianzailai", "le"), ("829426924524", "53"), ("taxmzdld", "le")] {
+            s.set_t9_mode(le == "53");
+            s.set_pinyin_scheme(if keys == "taxmzdld" { "xiaohe" } else { "" });
+            s.set_context_before_cursor("");
+            type_str(&mut s, keys);
+            assert_eq!(s.last_full_sentence, "他现在来");
+            let picked = pick_another_char(&mut s, 3);
+            assert_eq!(s.last_full_sentence, format!("他现在{picked}"));
+            assert_eq!(s.current_candidates.iter().filter(|c| c.text == s.last_full_sentence).count(), 1);
+            // 接着打字，前面的还是不变
+            type_str(&mut s, le);
+            assert!(s.last_full_sentence.starts_with(&format!("他现在{picked}")), "{}", s.last_full_sentence);
+            s.process_key(VirtualKey::Escape);
+        }
+    }
+
+    /// 假打分器：带「现在」和这个人称的候选高多少 nat
+    struct PreferPerson(std::sync::Mutex<(char, f64)>);
+
+    impl ime_ai::CandidateScorer for PreferPerson {
+        fn model_id(&self) -> String {
+            "prefer-person".to_string()
+        }
+
+        fn score(&self, _context: &str, candidates: &[String]) -> Result<Vec<f64>, ime_ai::ScoreError> {
+            let (person, lead) = *self.0.lock().unwrap();
+            let is_liked = |c: &String| c.contains("现在") && c.contains(person);
+            Ok(candidates.iter().map(|c| if is_liked(c) { lead - 9.0 } else { -9.0 }).collect())
+        }
+
+        fn cancel(&self) {}
+    }
+
+    /// 改了后面的字，大模型对前面没动过的字改了主意：差一点点的不算，差得多才变；都不算用户改的
+    #[test]
+    fn the_model_needs_a_clear_lead_to_change_what_was_shown() {
+        let scorer = std::sync::Arc::new(PreferPerson(std::sync::Mutex::new(('她', 5.0))));
+        let mut s = session_that_knows_persons("model");
+        s.ai.set_candidate_scorer(Some(scorer.clone()));
+        s.ai.cloud_client.config.enabled = true;
+        s.context_memory_enabled = true;
+        for keys in ["taxianzailai", "829426924524"] {
+            s.set_t9_mode(keys == "829426924524");
+            for (context, lead, person) in [("我妈妈说", 1.5, '她'), ("我妈妈又说", 5.0, '他')] {
+                s.set_context_before_cursor(context);
+                *scorer.0.lock().unwrap() = ('她', 5.0);
+                type_str(&mut s, keys);
+                wait_for_ai(&mut s);
+                assert_eq!(s.last_full_sentence, "她现在来");
+                *scorer.0.lock().unwrap() = ('他', lead);
+                let picked = pick_another_char(&mut s, 3);
+                wait_for_ai(&mut s);
+                let shown = format!("{person}现在{picked}");
+                assert_eq!(s.last_full_sentence, shown, "领先 {lead}");
+                assert_eq!(s.current_candidates.iter().filter(|c| c.text == shown).count(), 1);
+                // 键盘被系统收走，再恢复
+                let snapshot = s.composition_snapshot().unwrap();
+                s.restore_composition_snapshot(snapshot).unwrap();
+                wait_for_ai(&mut s);
+                assert_eq!(s.last_full_sentence, shown);
+                s.process_key(VirtualKey::Escape);
+                s.core.user_dict = Default::default();
+            }
+
+            // 选「来」的时候大模型还没看完（拿着锁，打分结束不了），只是接受：后来换了人称，不能当成用户改的记下来
+            s.set_context_before_cursor("我姐姐说");
+            let mut liked = scorer.0.lock().unwrap();
+            type_str(&mut s, keys);
+            assert_eq!(s.last_full_sentence, "他现在来");
+            pick_on_syllable(&mut s, 3, "来");
+            assert_eq!(s.last_full_sentence, "他现在来");
+            *liked = ('她', 5.0);
+            drop(liked);
+            wait_for_ai(&mut s);
+            let committed = s.process_key(VirtualKey::Space);
+            assert_eq!(committed, KeyAction::EatAndCommit { committed_text: "她现在来".into(), ghost_text: None });
+            s.set_context_before_cursor("我姐姐说");
+            type_str(&mut s, keys);
+            assert!(!s.current_candidates[0].tag.starts_with("[记忆·上文"), "{}", s.current_candidates[0].tag);
+            s.process_key(VirtualKey::Escape);
+            s.core.user_dict = Default::default();
+        }
+    }
+
+    /// 显示的是「他能」，点一下「他」再按空格，上屏的不能变成词库里碰巧有的「它能」
+    #[test]
+    fn a_tapped_syllable_keeps_the_person_shown() {
+        let mut s = session_that_knows_persons("shown");
+        for (pinyin, digits) in [("taneng", "826364"), ("taxianzai", "829426924")] {
+            for keys in [pinyin, digits] {
+                s.set_t9_mode(keys == digits);
+                for person in ["他", "她"] {
+                    s.set_context_before_cursor("");
+                    type_str(&mut s, keys);
+                    if person == "她" {
+                        // 改成「她」：先点开，选这个字，再按到句末
+                        s.click_pinyin_syllable(0, None);
+                        let her = s.current_candidates.iter().position(|c| c.text == "她").unwrap();
+                        s.select_candidate(her);
+                    }
+                    let shown = s.last_full_sentence.clone();
+                    assert!(shown.starts_with(person), "{keys}: {shown}");
+                    s.click_pinyin_syllable(0, None);
+                    assert_eq!(s.current_candidates[0].text, shown, "{keys}");
+                    let texts: Vec<&str> = s.current_candidates.iter().map(|c| c.text.as_str()).collect();
+                    assert_eq!(texts.iter().filter(|t| **t == shown).count(), 1, "{texts:?}");
+                    let single = |c: &str| texts.iter().position(|t| *t == c).unwrap();
+                    assert!(["他", "她", "它"].iter().all(|p| single(person) <= single(p)), "{texts:?}");
+                    assert_eq!(s.process_key(VirtualKey::Space), KeyAction::EatAndCommit { committed_text: shown, ghost_text: None });
+                    s.core.user_dict = Default::default();
+                }
+            }
+        }
+
+        // 词库里有「他肯定」没有「她肯定」：显示着「她」时补上，排在前面，选了照样接着打
+        for keys in ["takendinglai", "825363464524"] {
+            s.set_t9_mode(keys == "825363464524");
+            type_str(&mut s, keys);
+            for (word, other) in [("她", None), ("她肯定", Some("他肯定"))] {
+                s.click_pinyin_syllable(0, None);
+                let at = |text: &str| s.current_candidates.iter().position(|c| c.text == text);
+                let picked = at(word).unwrap_or_else(|| panic!("{keys} 没有「{word}」"));
+                assert!(other.is_none_or(|other| picked < at(other).unwrap()), "{keys}");
+                s.select_candidate(picked);
+                assert_eq!(s.last_full_sentence, "她肯定来", "{keys}");
+            }
+            s.process_key(VirtualKey::Escape);
+        }
+    }
+
+    /// 按错一个键、换成邻键才对上的词，音节照样按原来的长度切：「替我」按成 8486，是 84 和 86，不是 8 和 486。
+    /// 切错的话，锁定了 ti 再给后面的字选字，会剩一个数字卡在句子里，怎么按都上不了屏
+    #[test]
+    fn test_t9_corrected_word_keeps_its_syllable_lengths() {
+        for (typed, syls, cut) in [
+            ("8486", ["ti", "wo"], [(0, 2), (2, 4)]),
+            ("84'86", ["ti", "wo"], [(0, 2), (3, 5)]),
+            ("94'326", ["zhi", "dao"], [(0, 2), (3, 6)]),
+            // 长度不同的模糊音照旧。多敲的：zhi 当 zi、qing 当 qin
+            ("944326", ["zi", "dao"], [(0, 3), (3, 6)]),
+            ("7464946", ["qin", "xin"], [(0, 4), (4, 7)]),
+            // 一个多敲、一个少敲，总长一样，但不是按错一个键：zi zhi 打成 zhi zi
+            ("94494", ["zi", "zhi"], [(0, 3), (3, 5)]),
+            // 少敲的：知道、吃饭、世界、明天
+            ("94326", ["zhi", "dao"], [(0, 2), (2, 5)]),
+            ("24326", ["chi", "fan"], [(0, 2), (2, 5)]),
+            ("74543", ["shi", "jie"], [(0, 2), (2, 5)]),
+            ("6468426", ["ming", "tian"], [(0, 3), (3, 7)]),
+            // 又少敲、又按错：zhi dao 打成 zi dao，按错一个键
+            ("94226", ["zhi", "dao"], [(0, 2), (2, 5)]),
+            // 按错了一个键，最后一个音节还没打完
+            ("8592", ["ti", "yan"], [(0, 2), (2, 4)]),
+        ] {
+            assert_eq!(ime_core::t9::align_t9_edge_syllables(typed, &syls), Some(cut.to_vec()), "{typed}");
+        }
+        // 三个音节：bàn gōng shì 打成 ban gong si，还按错了一个；没按错、两个音节都少敲
+        for typed in ["256466474", "226466474"] {
+            let cut = ime_core::t9::align_t9_edge_syllables(typed, &["ban", "gong", "shi"]);
+            assert_eq!(cut, Some(vec![(0, 3), (3, 7), (7, 9)]), "{typed}");
+        }
+        let cut = ime_core::t9::align_t9_edge_syllables("486547424264", &["guo", "ji", "shi", "chang"]);
+        assert_eq!(cut, Some(vec![(0, 3), (3, 5), (5, 7), (7, 12)]));
+
+        let mut s = new_test_session();
+        s.set_t9_mode(true);
+        type_str(&mut s, "4784862");
+        let first = s.current_candidates.iter().position(|c| c.text == "个人").unwrap();
+        s.select_candidate(first);
+        let ti = s.last_t9_syllables.iter().find(|o| o.syllable == "ti").unwrap().clone();
+        s.select_t9_syllable("ti", ti.start, ti.end);
+        type_str(&mut s, "744");
+        s.click_pinyin_syllable(s.last_syllable_spans.len() - 1, None);
+        let single = s.current_candidates.iter().position(|c| c.text.chars().count() == 1).unwrap();
+        s.select_candidate(single);
+        assert!(!s.last_full_sentence.contains(|c: char| c.is_ascii_digit()), "{}", s.last_full_sentence);
+        assert!(matches!(s.process_key(VirtualKey::Space), KeyAction::EatAndCommit { .. }));
     }
 }

@@ -7,10 +7,9 @@
 //! 另外管两件只有双拼才有的事：在句子中间增删按键以后，后面的音节不跟着错位；按键正好也是英文词时，英文排在哪里。
 
 use crate::KeySession;
-use ime_core::shuangpin::{Reading, ShuangpinScheme, TypedPinyin, Unit};
-use ime_core::{is_fuzzy_or_misread, Candidate, SegmentSpan};
+use ime_core::shuangpin::{Reading, ShuangpinScheme, TypedPinyin, Unit, UnitKind};
+use ime_core::{is_fuzzy_or_misread, Candidate, SegmentSpan, UserPicks};
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 /// 只有一个音节时，英文最多排在几个字后面
 const MAX_CHARS_BEFORE_ENGLISH: usize = 5;
@@ -77,30 +76,154 @@ impl KeySession {
         text.eq_ignore_ascii_case(keys).then(|| keys.to_ascii_lowercase())
     }
 
-    /// 把按键换成全拼；全拼和九宫格是 `None`
+    /// 把按键换成全拼；全拼和九宫格是 `None`。
+    ///
+    /// 选字、点音节、移动光标都不改按键，显示着的读法就不变；改了按键，没改到的音节不变（见 [`Self::read_keeping`]）
     pub(crate) fn read_keys(&mut self) -> Option<Reading> {
         let scheme = self.shuangpin_scheme()?;
-        // 正在原处改写的那一段自成一块，不和两边拼在一起
-        self.key_breaks.extend(self.touch_edit_range.into_iter().flat_map(|(start, end)| [start, end]));
+        let mut unchanged = self.take_unchanged_units();
+        let inserted_key = self.inserted_key.take();
         let n = self.input_buffer.len();
         self.key_breaks.retain(|&pos| 0 < pos && pos < n);
         self.key_breaks.sort_unstable();
         self.key_breaks.dedup();
-        let mut breaks = self.key_breaks.clone();
-        breaks.extend(self.pinned_segments.iter().flat_map(|(&start, &(end, _))| [start, end]));
-        Some(scheme.read(&self.input_buffer, &breaks, &self.core.lexicon))
+        let pin_edges: Vec<usize> = self.pinned_segments.iter().flat_map(|(&start, &(end, _))| [start, end]).collect();
+
+        // 正在原处改写的那一段、刚插在两个音节之间的那个键自成一块，不和两边拼在一起
+        let mut edges = pin_edges.clone();
+        if let Some((start, end)) = self.touch_edit_range {
+            unchanged.retain(|u| u.keys.1 <= start || end <= u.keys.0);
+            edges.extend([start, end]);
+        } else {
+            edges.extend(inserted_key.map(|pos| pos + 1));
+        }
+        let mut reading = self.read_keeping(scheme, unchanged, &edges);
+
+        // 除非它正好补好了敲错的那一对
+        let edited_key = match self.touch_edit_range {
+            Some((start, end)) => (end == start + 1).then_some(start),
+            None => inserted_key,
+        };
+        if let Some((start, end)) = edited_key.and_then(|key| self.repaired_pair(scheme, &reading, key, &pin_edges)) {
+            let others = reading.units().iter().filter(|u| u.keys.1 <= start || end <= u.keys.0).copied().collect();
+            // 记下两边的分界：从快照恢复时，数得出来还是这两个键一对
+            self.key_breaks.extend([start, end]);
+            reading = self.read_keeping(scheme, others, &pin_edges);
+        }
+        // 插入的键不会再记着，快照里也没有：靠它分开的，现在就记成分界
+        if self.touch_edit_range.is_none() && inserted_key.is_some() {
+            let units = reading.units().to_vec();
+            reading = self.read_keeping(scheme, units, &pin_edges);
+        }
+        Some(reading)
     }
 
-    /// 在 `pos` 插入了 `delta` 个键：插在句子中间时，后面的音节照旧
+    /// 读一遍，`unchanged` 里的音节要和原来一样。
+    ///
+    /// 多了一处分界（锁定了词块、改了中间的键），分界后面会重新两个两个地配对。前面有拼不成的一对键时，
+    /// 后面就错开了一位（`wmhc` 是 w、m、hao，定下 w 以后成了 mang、c）。读出来和原来不一样的，把原来的分界记下再读。
+    /// 只在不一样时才记：记下的分界两边以后再也拼不到一起
+    fn read_keeping(
+        &mut self,
+        scheme: &'static ShuangpinScheme,
+        mut unchanged: Vec<Unit>,
+        edges: &[usize],
+    ) -> Reading {
+        loop {
+            let breaks = [self.key_breaks.as_slice(), edges].concat();
+            let reading =
+                scheme.read_with_english(&self.input_buffer, &breaks, &self.english_keys, &self.core.lexicon);
+            let units = reading.units();
+            let is_same = |u: &Unit| units.iter().any(|now| now.keys == u.keys && now.kind == u.kind);
+            let Some(different) = unchanged.iter().position(|u| !is_same(u)) else {
+                return reading;
+            };
+            let Unit { keys: (start, end), kind, .. } = unchanged[different];
+            if !units.iter().any(|now| now.keys.0 == start) && !breaks.contains(&start) {
+                self.key_breaks.push(start);
+            } else if let Some(edge) = [end, start].into_iter().find(|edge| !breaks.contains(edge)) {
+                self.key_breaks.push(edge);
+            } else if kind == UnitKind::English && !self.english_keys.contains(&(start, end)) {
+                // 单独拿出来能拼成音节的英文（hat 是 ha、t），光有分界不够
+                self.english_keys.push((start, end));
+            } else {
+                unchanged.remove(different);
+            }
+        }
+    }
+
+    /// 改的是拼不成音节的一对键（`bv` 读成 b、zh）里的一个，`key` 是它现在的位置：和另一个拼得成了，就是一个音节。
+    /// 返回这一对的起止。
+    ///
+    /// 连着几个只敲了声母的，从头两个两个是一对，所以前面有单数个时另一个在前面；不然在后面，后面也得是单数个
+    /// （双数的话它们自己是一对，这个键是新插的）。中间有分界的本来就是两个音节，不算
+    fn repaired_pair(
+        &self,
+        scheme: &'static ShuangpinScheme,
+        reading: &Reading,
+        key: usize,
+        pin_edges: &[usize],
+    ) -> Option<(usize, usize)> {
+        let is_half = |key: usize| reading.unit_at_key(key).is_some_and(Unit::is_open);
+        let is_apart = |pos: usize| self.key_breaks.contains(&pos) || pin_edges.contains(&pos);
+        let keys = self.input_buffer.as_bytes();
+        let before = (0..key).rev().take_while(|&k| is_half(k) && !is_apart(k + 1)).count();
+        let after = (key + 1..keys.len()).take_while(|&k| is_half(k) && !is_apart(k)).count();
+        let first = if before % 2 == 1 {
+            key - 1
+        } else if after % 2 == 1 {
+            key
+        } else {
+            return None;
+        };
+        let joins = is_half(key) && !scheme.syllables(keys[first], keys[first + 1]).is_empty();
+        joins.then_some((first, first + 2))
+    }
+
+    /// 要在原处改写的是 `[start, end)` 这个音节。它是完整的，就和两边都是分开的：重敲的第一个键不和旁边单个的声母拼在一起
+    pub(crate) fn begin_touch_edit(&mut self, start: usize, end: usize) {
+        self.touch_edit_range = Some((start, end));
+        if self.reading.as_ref().and_then(|r| r.unit_at_key(start)).is_some_and(|u| !u.is_open()) {
+            self.key_breaks.extend([start, end]);
+        }
+    }
+
+    /// 上次读完以后按键没有动过的音节，位置是现在的
+    fn take_unchanged_units(&mut self) -> Vec<Unit> {
+        match self.reading.take() {
+            Some(reading) => reading.units().to_vec(),
+            None => std::mem::take(&mut self.unchanged_units),
+        }
+    }
+
+    /// 在 `pos` 插入了 `delta` 个键：后面的音节照旧。前面的只有原处改写时照旧，
+    /// 光标处接着敲和在末尾敲一样，前面的可以跟着重新读（`rus` 加 `t`）
     pub(crate) fn shift_breaks_on_insert(&mut self, pos: usize, delta: usize) {
         if self.shuangpin_scheme().is_none() {
             return;
         }
-        let after = self.reading.take().and_then(|r| r.unit_at_key(pos).filter(|u| u.keys.0 < pos).map(|u| u.keys.1));
+        let edit_start = self.touch_edit_range.map(|(start, _)| start);
+        let is_before_edit = |end: usize| edit_start.is_some_and(|start| end <= start);
+        let shifted = |(start, end): (usize, usize)| if start >= pos { (start + delta, end + delta) } else { (start, end) };
+
+        let mut units = self.take_unchanged_units();
+        let is_between_units = !units.iter().any(|u| u.keys.0 < pos && pos < u.keys.1);
+        self.inserted_key = (is_between_units && pos + delta < self.input_buffer.len()).then_some(pos);
+        units.retain(|u| u.keys.0 >= pos || is_before_edit(u.keys.1));
+        for unit in &mut units {
+            unit.keys = shifted(unit.keys);
+        }
+        self.unchanged_units = units;
+        self.english_keys.retain(|&(start, end)| start >= pos || end < pos || is_before_edit(end));
+        for keys in &mut self.english_keys {
+            *keys = shifted(*keys);
+        }
+        // 正好在插入处的分界跟着后面的走；改写的那一段原来就和前面分开的，还要分开
+        let stays = edit_start == Some(pos) && self.key_breaks.contains(&pos);
         for edge in self.key_breaks.iter_mut().filter(|edge| **edge >= pos) {
             *edge += delta;
         }
-        self.key_breaks.push(after.unwrap_or(pos) + delta);
+        self.key_breaks.extend(stays.then_some(pos));
     }
 
     /// 删掉了 `index` 处的键：同上
@@ -108,27 +231,47 @@ impl KeySession {
         if self.shuangpin_scheme().is_none() {
             return;
         }
-        let after = self.reading.take().and_then(|r| r.unit_at_key(index).map(|u| u.keys.1 - 1));
+        let edit_start = self.touch_edit_range.map(|(start, _)| start);
+        let shifted = |(start, end): (usize, usize)| if start > index { (start - 1, end - 1) } else { (start, end) };
+
+        self.inserted_key = None;
+        let mut units = self.take_unchanged_units();
+        units.retain(|u| u.keys.0 > index || u.keys.1 <= index && edit_start.is_some_and(|start| u.keys.1 <= start));
+        for unit in &mut units {
+            unit.keys = shifted(unit.keys);
+        }
+        self.unchanged_units = units;
+        self.english_keys.retain(|&(start, end)| start > index || end <= index);
+        for keys in &mut self.english_keys {
+            *keys = shifted(*keys);
+        }
+        // 改写的那一段删空了，后面的分界会落到它的开头。它和前面本来没有分界的，不能变成有：
+        // 再敲的键还要和前面那个键拼（敲错的一对改成 bu，退掉 u 又敲 u）。后面这时靠 `touch_edit_range` 分开
+        if edit_start == Some(index) && !self.key_breaks.contains(&index) {
+            self.key_breaks.retain(|&edge| edge != index + 1);
+        }
         for edge in self.key_breaks.iter_mut().filter(|edge| **edge > index) {
             *edge -= 1;
         }
-        self.key_breaks.extend(after);
     }
 
-    /// 锁定的词块，位置换成字母
-    pub(crate) fn pins_in_letters<'a>(&'a self, reading: Option<&Reading>) -> Cow<'a, HashMap<usize, (usize, String)>> {
+    /// 锁定的词块和选词时显示着的整句，位置换成字母
+    pub(crate) fn picks_in_letters<'a>(&'a self, reading: Option<&Reading>) -> UserPicks<'a> {
+        if self.pinned_segments.is_empty() {
+            return UserPicks::default();
+        }
         let Some(reading) = reading else {
-            return Cow::Borrowed(&self.pinned_segments);
+            return UserPicks { words: Cow::Borrowed(&self.pinned_segments), shown: Cow::Borrowed(&self.shown_at_pick) };
         };
-        Cow::Owned(
-            self.pinned_segments
-                .iter()
-                .filter_map(|(&start, (end, text))| {
-                    let (start, end) = reading.letters_of_keys(start, *end)?;
-                    Some((start, (end, text.clone())))
-                })
-                .collect(),
-        )
+        let words = self.pinned_segments.iter().filter_map(|(&start, (end, text))| {
+            let (start, end) = reading.letters_of_keys(start, *end)?;
+            Some((start, (end, text.clone())))
+        });
+        let shown = self.shown_at_pick.iter().filter_map(|s| {
+            let (start, end) = reading.letters_of_keys(s.start, s.end)?;
+            Some(SegmentSpan { start, end, ..s.clone() })
+        });
+        UserPicks { words: Cow::Owned(words.collect()), shown: shown.collect() }
     }
 
     /// 敲的键正好也是英文词。双拼的两个键很容易凑成英文词，所以按中文读不读得通来排（见 [`reads_as_chinese`]）：
@@ -179,7 +322,7 @@ impl KeySession {
         let english_strength = picked.as_ref().map_or(0.0, |r| dict.user_boost(&code, &r.text));
         let chinese_strength = reading
             .typed()
-            .user_records(dict)
+            .user_records(dict, &self.core.lexicon)
             .into_iter()
             .filter(|r| !is_typed(&r.text))
             .map(|r| dict.user_boost(reading.letters(), &r.text))
@@ -307,6 +450,7 @@ fn typed_english(text: &str, keys: &str, tag: &str) -> Candidate {
         l1_inferred_colloc_bonus: 0.0,
         l1_grammar_evidence: 0.0,
         l1_reading_penalty: 0.0,
+        l1_change_cost: 0.0,
         trigram_score: None,
     }
 }
@@ -545,6 +689,296 @@ mod tests {
         assert_eq!(s.input_buffer, "woldcedeuyixx");
     }
 
+    /// 选字的位置按键记，解码按字母走：选定的字、没动过的字都要对得上
+    #[test]
+    fn picks_and_what_was_shown_keep_their_place() {
+        let mut s = session("xiaohe");
+        for (keys, syllable, word, sentence) in [
+            ("xlmu", 1, "目", "项目"),
+            ("uiyj", 0, "誓", "誓言"),
+            ("tadeuiyj", 0, "她", "她的实验"),
+            ("tadeuiyj", 2, "试", "他的试验"),
+            ("tadeuiyjuibdle", 6, "了", "他的试验失败了"),
+            // 「几」不跟着变成「急」
+            ("xmzdjidmle", 3, "店", "现在几店了"),
+        ] {
+            press(&mut s, keys);
+            s.click_pinyin_syllable(syllable, None);
+            assert_eq!(pick(&mut s, word), None);
+            assert_eq!(s.last_full_sentence, sentence, "{keys} 选「{word}」");
+            s.cancel_composition();
+        }
+    }
+
+    /// 选字、点音节不改按键，没动过的音节读法不变，哪怕前面有拼不成的一对键
+    #[test]
+    fn choosing_and_tapping_leave_the_other_syllables_alone() {
+        let mut s = session("xiaohe");
+        for (keys, word, expected) in [
+            ("wmhc", "我", "w m hao"),
+            ("wobvnihc", "我", "wo b zh ni hao"),
+            ("wobvnihc", "我不", "wo b zh ni hao"),
+            ("nihcbvuijp", "你好", "ni hao b zh shi jie"),
+        ] {
+            press(&mut s, keys);
+            assert_eq!(pick(&mut s, word), None);
+            assert_eq!(syllables(&s.build_view_model()), expected, "{keys} 选「{word}」");
+            // 接着敲、撤销选字，读法也不变
+            assert_eq!(syllables(&press(&mut s, "ba")), format!("{expected} ba"), "{keys} 选「{word}」");
+            assert_eq!(syllables(&backspace(&mut s)), format!("{expected} ba"), "{keys} 撤销「{word}」");
+            backspace(&mut s);
+            assert_eq!(syllables(&backspace(&mut s)), expected, "{keys} 选「{word}」");
+            s.cancel_composition();
+
+            for i in 0..press(&mut s, keys).syllable_spans.len() {
+                s.click_pinyin_syllable(i, None);
+                assert_eq!(syllables(&s.build_view_model()), expected, "{keys} 点第 {i} 个音节");
+            }
+            s.cancel_composition();
+        }
+        // 点着音节改它，两边的照旧。hat 单独拿出来能拼成 ha、t，原来读成英文的还是英文
+        assert_eq!(syllables(&press(&mut s, "wohatq")), "wo hat q");
+        s.click_pinyin_syllable(2, None);
+        assert_eq!(syllables(&press(&mut s, "x")), "wo hat x");
+        let saved = serde_json::to_string(&s.composition_snapshot().unwrap()).unwrap();
+        let restored = session("xiaohe").restore_composition_snapshot(serde_json::from_str(&saved).unwrap()).unwrap();
+        assert_eq!(syllables(&restored), "wo hat x");
+        s.cancel_composition();
+        press(&mut s, "wmhc");
+        s.click_pinyin_syllable(0, None);
+        assert_eq!(syllables(&backspace(&mut s)), "m hao");
+        assert_eq!(syllables(&press(&mut s, "wo")), "wo m hao");
+    }
+
+    /// 敲错一对键里的一个，点那个音节只改这一个键，两个键拼回一个音节
+    #[test]
+    fn correcting_one_key_of_a_mistyped_pair_joins_it_again() {
+        let mut s = session("xiaohe");
+        for (keys, tapped, key, expected) in [
+            // 敲错的是后一个键、前一个键
+            ("wobvnihc", 2, "u", "wo bu ni hao"),
+            ("wobvnihc", 1, "d", "wo dui ni hao"),
+            // 连着两对，各改各的
+            ("nihcbvwmhc", 5, "f", "ni hao b zh wen hao"),
+            // 还是拼不成的，和不是一对的（zh、w），不拼
+            ("wobvnihc", 2, "x", "wo b x ni hao"),
+            ("nihcbvwmhc", 4, "u", "ni hao b zh sh m hao"),
+        ] {
+            press(&mut s, keys);
+            s.click_pinyin_syllable(tapped, None);
+            let view = press(&mut s, key);
+            assert_eq!(syllables(&view), expected, "{keys} 点第 {tapped} 个音节敲 {key}");
+            // 恢复快照以后还是一个音节
+            let saved = serde_json::to_string(&s.composition_snapshot().unwrap()).unwrap();
+            let restored = session("xiaohe").restore_composition_snapshot(serde_json::from_str(&saved).unwrap());
+            assert_eq!(syllables(&restored.unwrap()), syllables(&view));
+            s.cancel_composition();
+        }
+
+        // 又敲错了，再点着改一次；中间点过别的音节也一样
+        press(&mut s, "wobvnihc");
+        s.click_pinyin_syllable(2, None);
+        assert_eq!(syllables(&press(&mut s, "x")), "wo b x ni hao");
+        s.click_pinyin_syllable(4, None);
+        s.click_pinyin_syllable(2, None);
+        let view = press(&mut s, "u");
+        assert_eq!((syllables(&view), view.edited_byte_range), ("wo bu ni hao".to_string(), Some((3, 4))));
+        assert_eq!(view.composed_full_sentence, "我不你好");
+        // 退格退掉刚敲的这个键
+        assert_eq!(syllables(&backspace(&mut s)), "wo b ni hao");
+        assert_eq!(syllables(&press(&mut s, "u")), "wo bu ni hao");
+        // 接着敲第二个键，是在重敲点的那个音节（shen），不是 bu
+        assert_eq!(syllables(&press(&mut s, "f")), "wo b shen ni hao");
+        // 都退掉再敲，还能拼
+        backspace(&mut s);
+        assert_eq!(syllables(&backspace(&mut s)), "wo b ni hao");
+        assert_eq!(syllables(&press(&mut s, "u")), "wo bu ni hao");
+        s.cancel_composition();
+
+        // 前面的字已经选定了，是分开的两个音节，不拼
+        press(&mut s, "wmhc");
+        assert_eq!(pick(&mut s, "我"), None);
+        s.click_pinyin_syllable(1, None);
+        assert_eq!(syllables(&press(&mut s, "o")), "w o hao");
+        s.cancel_composition();
+        // 删剩一半的音节也不和旁边的拼
+        press(&mut s, "vsgonw");
+        s.click_pinyin_syllable(0, None);
+        assert_eq!(syllables(&backspace(&mut s)), "zh guo nei");
+        s.click_pinyin_syllable(1, None);
+        assert_eq!(syllables(&press(&mut s, "g")), "zh g nei");
+        assert_eq!(syllables(&press(&mut s, "o")), "zh guo nei");
+        s.cancel_composition();
+        // 重敲完整的音节，第一个键（`tm` 是 tian）也不和后面单个的声母拼
+        press(&mut s, "woniwmhc");
+        s.click_pinyin_syllable(2, None);
+        assert_eq!(syllables(&backspace(&mut s)), "wo ni m hao");
+        s.click_pinyin_syllable(1, None);
+        assert_eq!(syllables(&press(&mut s, "t")), "wo t m hao");
+        assert_eq!(syllables(&press(&mut s, "a")), "wo ta m hao");
+    }
+
+    /// Mac 上用光标改：删掉敲错的键，在原处重敲
+    #[test]
+    fn a_mistyped_pair_can_be_corrected_with_the_cursor() {
+        let mut s = session("xiaohe");
+        s.touch_syllable_editing = false;
+        let home_then = |s: &mut KeySession, rights: usize| {
+            s.process_key(VirtualKey::Home);
+            for _ in 0..rights {
+                s.process_key(VirtualKey::Right);
+            }
+        };
+        // 后一个键：光标在它后面退格，或者在它前面向后删
+        press(&mut s, "wobvnihc");
+        home_then(&mut s, 4);
+        assert_eq!(syllables(&backspace(&mut s)), "wo b ni hao");
+        assert_eq!(syllables(&press(&mut s, "u")), "wo bu ni hao");
+        s.cancel_composition();
+        press(&mut s, "wobvnihc");
+        home_then(&mut s, 3);
+        s.process_key(VirtualKey::Delete);
+        assert_eq!(syllables(&press(&mut s, "u")), "wo bu ni hao");
+        s.cancel_composition();
+        // 前一个键
+        press(&mut s, "wobvnihc");
+        home_then(&mut s, 3);
+        assert_eq!(syllables(&backspace(&mut s)), "wo zh ni hao");
+        assert_eq!(syllables(&press(&mut s, "d")), "wo dui ni hao");
+        // 接着敲的是一个新的音节，后面那个声母还在
+        assert_eq!(syllables(&press(&mut s, "e")), "wo de zh ni hao");
+        s.cancel_composition();
+        // 插在完整的一对前面的键（`nb` 是 nin）不去拆它
+        press(&mut s, "wobvnihc");
+        home_then(&mut s, 2);
+        assert_eq!(syllables(&press(&mut s, "n")), "wo n b zh ni hao");
+        assert_eq!(syllables(&press(&mut s, "i")), "wo ni b zh ni hao");
+        s.cancel_composition();
+        // 选定前面的词，光标自动停在后面；撤销选字以后都照旧
+        press(&mut s, "wmhc");
+        assert_eq!(pick(&mut s, "我"), None);
+        let view = s.build_view_model();
+        assert_eq!((syllables(&view), view.active_syllable_index), ("w m hao".to_string(), Some(1)));
+        assert_eq!(syllables(&backspace(&mut s)), "w m hao");
+    }
+
+    /// 随便敲、选、点、删、重敲：候选不会空，音节栏盖住全部按键，没动过的音节读法不变
+    #[test]
+    fn random_editing_keeps_the_reading_stable() {
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed >> 16) as usize % below
+        };
+        let rounds: usize = std::env::var("SHUANGPIN_RANDOM_ROUNDS").ok().and_then(|n| n.parse().ok()).unwrap_or(60);
+        const CHUNKS: &[&str] =
+            &["wo", "ni", "hc", "bu", "ui", "de", "vs", "go", "aa", "a", "e", "o", "bv", "wm", "b", "v", "rust", "hat", "sql", "API", "'", "q"];
+        let (mut s, mut other) = (session("xiaohe"), session("xiaohe"));
+        for round in 0..rounds {
+            s.cancel_composition();
+            s.touch_syllable_editing = round % 3 != 0;
+            s.set_context_before_cursor("");
+            let mut log = Vec::new();
+            let mut to_type = String::new();
+            for _ in 0..30 {
+                type Units = Vec<((usize, usize), ime_core::shuangpin::UnitKind)>;
+                let units = |s: &KeySession| -> Units {
+                    s.reading.as_ref().map_or_else(Vec::new, |r| r.units().iter().map(|u| (u.keys, u.kind)).collect())
+                };
+                let before = units(&s);
+                let (keys, count) = (s.input_buffer.clone(), s.last_syllable_spans.len());
+                let appends = s.cursor_auto_advanced;
+                let mut same_keys = false;
+                if to_type.is_empty() && random(10) < 4 {
+                    let chunk = CHUNKS[random(CHUNKS.len())];
+                    if s.is_composing() || chunk != "'" {
+                        to_type = chunk.to_string();
+                    }
+                }
+                match random(10) {
+                    // 一次敲一个键，每个键后面都查
+                    _ if !to_type.is_empty() => {
+                        let key = to_type.remove(0);
+                        log.push(format!("敲 {key}"));
+                        press(&mut s, &key.to_string());
+                    }
+                    0..=2 if count > 0 => {
+                        let i = random(count);
+                        log.push(format!("点 {i}"));
+                        s.click_pinyin_syllable(i, None);
+                        same_keys = true;
+                    }
+                    3..=5 if !s.current_candidates.is_empty() => {
+                        let i = random(s.current_candidates.len().min(30));
+                        log.push(format!("选 {}", s.current_candidates[i].text));
+                        same_keys = !matches!(s.select_candidate(i), KeyAction::EatAndCommit { .. });
+                    }
+                    6 | 7 if s.is_composing() => {
+                        log.push("退格".to_string());
+                        backspace(&mut s);
+                    }
+                    _ if s.is_composing() => {
+                        let key = [VirtualKey::Left, VirtualKey::Right, VirtualKey::Home, VirtualKey::End, VirtualKey::Delete][random(5)];
+                        log.push(format!("{key:?}"));
+                        same_keys = key != VirtualKey::Delete;
+                        s.process_key(key);
+                    }
+                    _ => {}
+                }
+                if !s.is_composing() {
+                    continue;
+                }
+                let story = || format!("第 {round} 轮 {} {log:?}", s.input_buffer);
+                let after = units(&s);
+                // 只剩分词符时没有字可选
+                let only_separators = s.input_buffer.bytes().all(|b| b == b'\'');
+                assert!(only_separators || !s.current_candidates.is_empty(), "没有候选：{}", story());
+                // 按键一个不漏，按顺序排：换成的全拼里，和音节栏上。音节栏跟着首选走，首选有时只是前半句（公权力）
+                let covers = |spans: &[(usize, usize)], end: usize| {
+                    let gaps = spans.iter().map(|k| k.0).chain([end]).zip([0].into_iter().chain(spans.iter().map(|k| k.1)));
+                    spans.iter().all(|k| k.0 < k.1)
+                        && gaps.into_iter().all(|(next, end)| end <= next && s.input_buffer[end..next].bytes().all(|b| b == b'\''))
+                };
+                let keys_of_units: Vec<_> = after.iter().map(|u| u.0).collect();
+                assert!(covers(&keys_of_units, s.input_buffer.len()), "漏了按键 {keys_of_units:?}：{}", story());
+                let shown: Vec<_> = s.last_syllable_spans.iter().map(|s| (s.start, s.end)).collect();
+                let shown_end = s.last_full_segments.last().map_or(0, |s| s.end);
+                assert!(only_separators || covers(&shown, shown_end), "音节栏漏了 {shown:?}：{}", story());
+                let view = s.build_view_model();
+                let edges: Vec<usize> = view.syllable_spans.iter().flat_map(|s| [s.start, s.end]).collect();
+                assert!(edges.is_sorted() && edges.first().is_none_or(|&start| start == 0), "界面上的音节 {edges:?}：{}", story());
+                if round % 10 == 0 {
+                    other.touch_syllable_editing = s.touch_syllable_editing;
+                    other.restore_composition_snapshot(s.composition_snapshot().unwrap());
+                    assert_eq!(units(&other), after, "恢复快照以后读法变了：{}", story());
+                }
+                if same_keys {
+                    assert_eq!(s.input_buffer, keys, "{}", story());
+                    assert_eq!(after, before, "读法变了：{}", story());
+                } else if !appends && s.input_buffer != keys {
+                    // 光标后面的、原处改写时前面的也一样；只有紧挨着的单个声母可以和改的那个键拼成一对
+                    let n = s.input_buffer.len();
+                    let kept = |(start, end): (usize, usize), kind, may_join: bool| {
+                        after.contains(&((start, end), kind))
+                            || may_join && end == start + 1 && after.iter().any(|(k, _)| k.0 <= start && end <= k.1 && k.1 == k.0 + 2)
+                    };
+                    let (edit_start, edit_end) = s.touch_edit_range.unwrap_or((0, s.cursor_pos));
+                    for &((start, end), kind) in &before {
+                        if end <= edit_start {
+                            assert!(kept((start, end), kind, end == edit_start), "前面的读法变了 {start}：{}", story());
+                        }
+                        if keys.len() - start <= n - edit_end {
+                            let shifted = (start + n - keys.len(), end + n - keys.len());
+                            assert!(kept(shifted, kind, shifted.0 == edit_end), "后面的读法变了 {start}：{}", story());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// 词和改过的整句按全拼记，换了方案也认得
     #[test]
     fn memories_are_shared_with_full_pinyin() {
@@ -584,6 +1018,55 @@ mod tests {
         assert_eq!(top(&mut s, "xian", 1), ["西安"]);
         press(&mut s, "xm");
         assert!(s.current_candidates.iter().all(|c| c.text != "西安"));
+    }
+
+    /// 单敲一个 `a`、`e`、`o` 选的字：再单敲时排前面；敲全了的 a，和切回全拼敲 a，还是读 a 的字
+    #[test]
+    fn a_choice_made_on_an_unfinished_syllable_stays_there() {
+        for (open, whole, full, text, expected) in
+            [("a", "aa", Some("a"), "安", "啊"), ("o", "oo", Some("o"), "欧", "哦"), ("zva", "zvaa", None, "最爱", "最啊")]
+        {
+            let mut s = session("xiaohe");
+            for _ in 0..3 {
+                press(&mut s, open);
+                assert_eq!(pick(&mut s, text).as_deref(), Some(text));
+            }
+            assert_eq!(top(&mut s, open, 1), [text]);
+            assert_eq!(top(&mut s, whole, 1), [expected], "双拼 {whole}");
+            s.set_pinyin_scheme("");
+            if let Some(full) = full {
+                assert_eq!(top(&mut s, full, 1), [expected], "全拼 {full}");
+            }
+            // 读这个音的，选过照样在前
+            s.set_pinyin_scheme("xiaohe");
+            press(&mut s, "aa");
+            assert_eq!(pick(&mut s, "阿").as_deref(), Some("阿"));
+            assert_eq!(top(&mut s, "aa", 1), ["阿"]);
+            s.set_pinyin_scheme("");
+            assert_eq!(top(&mut s, "a", 1), ["阿"]);
+        }
+        // 全拼的词可以少敲最后几个字母，记忆照旧
+        let mut s = session("");
+        for _ in 0..2 {
+            press(&mut s, "fanga");
+            assert_eq!(pick(&mut s, "方案").as_deref(), Some("方案"));
+        }
+        assert_eq!(top_with_tag(&mut s, "fanga"), ("方案".to_string(), "[记忆·2次]".to_string()));
+        // 双拼敲全了 a 的不是它
+        s.set_pinyin_scheme("xiaohe");
+        assert_eq!(top(&mut s, "fha", 1), ["方案"]);
+        assert_ne!(top(&mut s, "fhaa", 1), ["方案"]);
+
+        // 九宫格按一下 2 选的「爱」也记在 a 下
+        let mut s = session("");
+        s.set_t9_mode(true);
+        for _ in 0..3 {
+            press(&mut s, "2");
+            assert_eq!(pick(&mut s, "爱").as_deref(), Some("爱"));
+        }
+        assert_eq!(top(&mut s, "2", 1), ["爱"]);
+        s.set_t9_mode(false);
+        assert_eq!(top(&mut s, "a", 1), ["啊"]);
     }
 
     #[test]

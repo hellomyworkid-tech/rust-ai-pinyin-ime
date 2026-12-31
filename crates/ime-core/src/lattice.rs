@@ -69,6 +69,32 @@ impl BilingualLattice {
         TypedPinyin::new(&self.input, self.units.as_deref())
     }
 
+    /// 从 `start` 沿着不越过 `end` 的边走不走得到 `end`
+    pub(crate) fn reaches(&self, start: usize, end: usize) -> bool {
+        let mut reached = vec![false; end - start + 1];
+        reached[0] = true;
+        for pos in start..end {
+            if reached[pos - start] {
+                for edge in self.edges_from[pos].iter().filter(|e| e.end <= end) {
+                    reached[edge.end - start] = true;
+                }
+            }
+        }
+        reached[end - start]
+    }
+
+    /// 把 `part` 那一段输入（从 `start` 起）的边换成 `part` 的
+    pub(crate) fn replace_part(&mut self, start: usize, part: BilingualLattice) {
+        let len = part.input.len();
+        for (edges, mut own) in self.edges_from[start..start + len].iter_mut().zip(part.edges_from) {
+            for edge in &mut own {
+                edge.start += start;
+                edge.end += start;
+            }
+            *edges = own;
+        }
+    }
+
     /// 构建中英统一晶格图
     pub fn build(input: TypedPinyin<'_>, lexicon: &CompiledLexicon, fuzzy: &FuzzyPinyinConfig) -> Self {
         if let Some(units) = input.units() {

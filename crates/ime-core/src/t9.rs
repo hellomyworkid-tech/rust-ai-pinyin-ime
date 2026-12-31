@@ -1392,11 +1392,62 @@ pub fn align_t9_edge_syllables(raw_digits: &str, syls: &[&str]) -> Option<Vec<(u
     }
 
     let mut out = Vec::with_capacity(k);
+    if fits_spellings(raw_digits, syls, &mut out) {
+        return Some(out);
+    }
     if dfs(raw_digits, 0, syls, 0, &mut out) && out.len() == k {
         Some(out)
     } else {
         None
     }
+}
+
+/// 这些音节可能敲成的样子里，找一种和 `raw_digits` 对得上的，切法写进 `out`。
+///
+/// 每个音节可以是标准拼音，也可以是模糊音的写法（知道少敲一个 h 是 94326）；最后一个可以没有打完。
+/// 先找一个数字都不差的；都没有，再找全词只差一个的，那是按错了一个键。只差一个要看全词：
+/// 「知」多切一个数字成了 943，和标准的 944 也只差一个
+fn fits_spellings(raw_digits: &str, syls: &[&str], out: &mut Vec<(usize, usize)>) -> bool {
+    fn fits(raw: &[u8], pos: usize, spellings: &[Vec<String>], wrong: usize, out: &mut Vec<(usize, usize)>) -> bool {
+        let pos = pos + raw[pos..].iter().take_while(|&&b| b == b'\'').count();
+        let Some(codes) = spellings.get(out.len()) else {
+            return pos == raw.len();
+        };
+        let is_last = out.len() + 1 == spellings.len();
+        for code in codes {
+            let len = if is_last { code.len().min(raw.len() - pos) } else { code.len() };
+            let Some(typed) = raw.get(pos..pos + len).filter(|typed| !typed.is_empty() && !typed.contains(&b'\'')) else {
+                continue;
+            };
+            let missed = typed.iter().zip(code.bytes()).filter(|(typed, code)| **typed != *code).count();
+            if missed > wrong {
+                continue;
+            }
+            out.push((pos, pos + len));
+            if fits(raw, pos + len, spellings, wrong - missed, out) {
+                return true;
+            }
+            out.pop();
+        }
+        false
+    }
+
+    let raw = raw_digits.as_bytes();
+    let mut spellings: Vec<Vec<String>> = syls.iter().map(|syl| vec![t9_code_of_pinyin(syl)]).collect();
+    // 多半就是标准写法，用不着展开模糊音
+    if fits(raw, 0, &spellings, 0, out) {
+        return true;
+    }
+    let fuzzy = FuzzyPinyinConfig::default();
+    for (syl, codes) in syls.iter().zip(&mut spellings) {
+        for (form, _) in fuzzy.expand_fuzzy(syl) {
+            let code = t9_code_of_pinyin(&form);
+            if !codes.contains(&code) {
+                codes.push(code);
+            }
+        }
+    }
+    fits(raw, 0, &spellings, 0, out) || fits(raw, 0, &spellings, 1, out)
 }
 
 /// 枚举无分隔纯净全拼串 `norm` 切分为恰好 `k` 个合法完整拼音音节的全部方案（上限 `max_results` 条，用于旧词库无 `syllable_code` 记录的消歧）。

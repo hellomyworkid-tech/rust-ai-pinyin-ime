@@ -234,6 +234,7 @@ pub(super) fn collect_full_candidates(
             l1_inferred_colloc_bonus: inferred,
             l1_grammar_evidence: st.grammar_evidence,
             l1_reading_penalty: reading_penalty,
+            l1_change_cost: 0.0,
             trigram_score: None,
         });
     }
@@ -320,6 +321,7 @@ fn whole_english_candidate(
         l1_inferred_colloc_bonus: 0.0,
         l1_grammar_evidence: 0.0,
         l1_reading_penalty: 0.0,
+        l1_change_cost: 0.0,
         trigram_score: None,
     }
 }
@@ -331,20 +333,17 @@ pub(super) fn compute_unpinned_start(ctx: &DecodeContext<'_>) -> usize {
     let n = ctx.n;
     // 分步选词候选（主流输入法逻辑）：计算从句首 0 起连续已手动锁定前缀之后的第一个未锁定位置 `unpinned_start`。
     // 已手动锁定的前缀（`0..unpinned_start`）绝不再重复出现在分步候选中。
+    // 锁定段和分词符可以交替出现（`xi'an` 两个字都锁定），要一直跳到真正没选的字母。
     let mut unpinned_start = 0usize;
-    while let Some((&_s, &(e, _))) = pinned_segments
-        .iter()
-        .find(|(&s, &(e, _))| s <= unpinned_start && unpinned_start < e)
-    {
-        if e > unpinned_start {
-            unpinned_start = e.min(n);
-        } else {
-            break;
-        }
-    }
-
-    while unpinned_start < n && lattice.input.as_bytes()[unpinned_start] == b'\'' {
-        unpinned_start += 1;
+    while unpinned_start < n {
+        let pinned = pinned_segments
+            .iter()
+            .find(|(&s, &(e, _))| s <= unpinned_start && unpinned_start < e);
+        unpinned_start = match pinned {
+            Some((_, &(end, _))) => end.min(n),
+            None if lattice.input.as_bytes()[unpinned_start] == b'\'' => unpinned_start + 1,
+            None => break,
+        };
     }
 
     unpinned_start
@@ -1361,6 +1360,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
                         l1_inferred_colloc_bonus: 0.0,
                         l1_grammar_evidence: 0.0,
                         l1_reading_penalty: 0.0,
+                        l1_change_cost: 0.0,
                         trigram_score: None,
                     });
                     rank += 1;
@@ -1407,6 +1407,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
                                         l1_inferred_colloc_bonus: 0.0,
                                         l1_grammar_evidence: 0.0,
                                         l1_reading_penalty: 0.0,
+                                        l1_change_cost: 0.0,
                                         trigram_score: None,
                                     });
                                     rank += 1;
@@ -1473,6 +1474,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
                                         l1_inferred_colloc_bonus: 0.0,
                                         l1_grammar_evidence: 0.0,
                                         l1_reading_penalty: 0.0,
+                                        l1_change_cost: 0.0,
                                         trigram_score: None,
                                     });
                                     rank += 1;
@@ -1535,6 +1537,7 @@ pub(super) fn append_prefix_and_fallback_candidates(
             } else {
                 0.0
             },
+            l1_change_cost: 0.0,
             trigram_score: None,
         });
         true
@@ -1923,7 +1926,7 @@ pub(super) fn apply_post_ranking_policies(
         }
     } else if pinned_segments.is_empty() {
         let initial_count = typed.initial_count();
-        let mut user_recs = typed.user_records(user_dict);
+        let mut user_recs = typed.user_records(user_dict, lexicon);
         let mut jianpin_set = HashSet::new();
         let mut assoc_jp_recs = Vec::new();
         for jrec in typed.user_records_by_initials(user_dict) {
@@ -1942,7 +1945,7 @@ pub(super) fn apply_post_ranking_policies(
         }
         // 敲的已经是完整的英文词：以前用过的更长的词（敲 `git`，用过 GitHub）不晋升
         let mut longer_words = Vec::new();
-        for prec in typed.user_records_by_beginning(user_dict) {
+        for prec in typed.user_records_by_beginning(user_dict, lexicon) {
             if ctx.typed_english_word && prec.text.is_ascii() {
                 longer_words.push(prec);
                 continue;
@@ -2005,6 +2008,7 @@ pub(super) fn apply_post_ranking_policies(
                             l1_inferred_colloc_bonus: 0.0,
                             l1_grammar_evidence: 0.0,
                             l1_reading_penalty: 0.0,
+                            l1_change_cost: 0.0,
                             trigram_score: None,
                         },
                     );
@@ -2077,6 +2081,7 @@ pub(super) fn apply_post_ranking_policies(
                     l1_inferred_colloc_bonus: 0.0,
                     l1_grammar_evidence: 0.0,
                     l1_reading_penalty: 0.0,
+                    l1_change_cost: 0.0,
                     trigram_score: None,
                 },
             );
@@ -2143,6 +2148,7 @@ pub(super) fn apply_post_ranking_policies(
                         l1_inferred_colloc_bonus: 0.0,
                         l1_grammar_evidence: 0.0,
                         l1_reading_penalty: 0.0,
+                        l1_change_cost: 0.0,
                         trigram_score: None,
                     },
                 );

@@ -482,6 +482,8 @@ pub struct CandidateSignals {
     pub trigram_score: Option<f32>,
     /// 极端不对称的多音词按次要读音敲出来时的罚分（nat）
     pub reading_penalty: f32,
+    /// 用户选定几个字之后，这个候选换掉没动过的字的罚分（nat）
+    pub change_cost: f32,
     /// 解码路径上相邻两个词的语料搭配（「去｜冲绳」）
     pub adjacent_evidence: f32,
     /// 句式规则加上的证据，见 [`Candidate::l1_grammar_evidence`]
@@ -506,6 +508,7 @@ impl CandidateSignals {
         Self {
             trigram_score: c.trigram_score,
             reading_penalty: c.l1_reading_penalty,
+            change_cost: c.l1_change_cost,
             adjacent_evidence: c.l1_colloc_bonus - c.l1_grammar_evidence,
             grammar_evidence: c.l1_grammar_evidence,
             inferred_evidence: c.l1_inferred_colloc_bonus,
@@ -744,6 +747,19 @@ impl UserMemory {
 /// 两个参数在 9～10、3.5～5 之间怎么取，每行和现在最多差 4 句。门槛再低，「爱」「癌」会输给 AI；再高，`lake` 又会变成「拉客」。
 /// 九宫格只知道数字，英文词进不了前几位，这两条规则对它没有影响（848 句首选全部不变）。
 ///
+/// # 选定几个字之后，没动过的字
+///
+/// 用户看着整句只改了一处，别处多半是对的，换掉一个扣 2（[`Candidate::l1_change_cost`]，三元分里另有同样的一份）。
+/// 真人写的 1,302 句（真实引擎，Qwen2.5-0.5B），首选错了就像用户一样逐个改对，每次都看有没有把原来对的字改坏：
+///
+/// | 换掉一个字扣多少 | 全键盘：232 句要改 | 九宫格：387 句要改 |
+/// |---|---|---|
+/// | 以前：选定的字还是词的边界，也不扣 | 选 310 次，改坏 46 个字 | 选 545 次，改坏 111 个字 |
+/// | 0 | 选 292 次，改坏 23 个字 | 选 532 次，改坏 76 个字 |
+/// | 1 | 选 285 次，改坏 3 个字 | 选 524 次，改坏 29 个字 |
+/// | **2（现在的做法）** | **选 287 次，改坏 2 个字** | **选 523 次，改坏 13 个字** |
+/// | 4 | 选 290 次，改坏 0 个字 | 选 537 次，改坏 2 个字 |
+///
 /// `-inf` 的模型分（打不出分的候选）加上什么都还是 `-inf`，永远不会被选中。
 pub fn total_scores(scores: &CandidateScores, signals: &[CandidateSignals], has_context: bool) -> Vec<f64> {
     // 各项只取有限的正数：负数、NaN、无穷大都当作没有（`-inf` 的模型分加上 `+inf` 会变成 NaN）
@@ -790,6 +806,8 @@ pub fn total_scores(scores: &CandidateScores, signals: &[CandidateSignals], has_
                 + TRIGRAM_WEIGHT * trigram(&s).unwrap_or(trigram_missing)
                 // 模型只看汉字，不知道用户敲的是哪个音（`bianyi` 下的「便宜」），照解码器的罚分原样扣
                 - positive(s.reading_penalty)
+                // 也不知道用户看过哪一句、只改了哪里
+                - positive(s.change_cost)
                 + ADJACENT_EVIDENCE_WEIGHT * adjacent.min(top_adjacent).min(ADJACENT_EVIDENCE_CAP)
                 + EXTRA_ADJACENT_EVIDENCE_WEIGHT * (adjacent - top_adjacent).clamp(0.0, EXTRA_ADJACENT_EVIDENCE_CAP)
                 + grammar_weight * positive(s.grammar_evidence)
@@ -1764,6 +1782,7 @@ mod tests {
             l1_inferred_colloc_bonus: 0.0,
             l1_grammar_evidence: 0.0,
             l1_reading_penalty: 0.0,
+            l1_change_cost: 0.0,
             trigram_score: None,
         }
     }
@@ -2104,6 +2123,7 @@ mod tests {
     const PLAIN: CandidateSignals = CandidateSignals {
         trigram_score: None,
         reading_penalty: 0.0,
+        change_cost: 0.0,
         adjacent_evidence: 0.0,
         grammar_evidence: 0.0,
         inferred_evidence: 0.0,
@@ -2133,6 +2153,9 @@ mod tests {
         // 次要读音罚分
         let minor = CandidateSignals { reading_penalty: 5.0, ..PLAIN };
         assert_eq!(gap(PLAIN, minor, true), 5.0);
+        // 换掉了用户没动过的字
+        let changed = CandidateSignals { change_cost: 2.0, ..PLAIN };
+        assert_eq!(gap(PLAIN, changed, true), 2.0);
         // 三元模型补进来的整句：扣固定的分，不看它的合成代价
         let supplement = CandidateSignals { is_supplement: true, l1_cost: 4.0, ..PLAIN };
         assert_eq!(gap(PLAIN, supplement, true), SUPPLEMENT_PENALTY);

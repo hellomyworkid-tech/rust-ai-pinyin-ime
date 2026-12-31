@@ -17,6 +17,7 @@ use std::rc::Rc;
 
 mod coherence;
 mod lex_classes;
+mod pins;
 mod pool;
 mod span;
 mod syntax;
@@ -26,16 +27,20 @@ pub use lex_classes::{
     is_locative_postposition, is_non_nominal_function_or_modal_word,
     is_prepredicate_modifier_adverb, is_ungrammatical_after_classifier, is_zai_locative_target,
 };
-pub(crate) use coherence::{active_line_before_cursor, effective_bigram_bonus, skip_adverbial_bigram_bonus};
+pub(crate) use coherence::{
+    active_line_before_cursor, effective_bigram_bonus, extract_context_tail_words, skip_adverbial_bigram_bonus,
+};
 pub(crate) use lex_classes::{
     head_morpheme_vo_support, is_non_copula_clause_final_modifier, is_separable_vo_verb_char,
     is_vo_duration_pair, is_vo_duration_unit_candidate, is_vo_intervening_mod,
     lookup_separable_vo_bonus, reading_emission_penalty, separable_vo_bonus_from_code,
 };
+pub(crate) use pins::PinnedWords;
+pub use pins::UserPicks;
 pub(crate) use span::{split_edge_into_syllables, split_raw_pinyin_to_char_spans};
 pub(crate) use syntax::{overlapping_subcompound_support, word_pair_collocation_bonus};
 
-use coherence::{effective_bigram_bonus_with_ranges, extract_context_tail_words};
+use coherence::effective_bigram_bonus_with_ranges;
 use lex_classes::{
     context_ends_with_ba_preposition, is_chinese_numeral_word, is_clause_final_modal_particle,
     is_common_sentence_particle, is_generic_modal_or_particle, is_multi_char_unit_word,
@@ -53,6 +58,7 @@ pub(super) struct DecodeContext<'a> {
     pub(super) surrounding_context: &'a str,
     pub(super) config: &'a DecoderConfig,
     pub(super) pinned_segments: &'a std::collections::HashMap<usize, (usize, String)>,
+    pub(super) pinned_words: &'a PinnedWords,
     pub(super) t9_soft_anchors: &'a std::collections::HashMap<usize, (usize, String)>,
     pub(super) active_context: &'a str,
     pub(super) n: usize,
@@ -156,6 +162,10 @@ pub struct Candidate {
     /// L1 路径上因使用极端不对称多音词次要读音（如 `bian'yi` → 「便宜」）产生的贝叶斯发射先验罚分（自然对数刻度，供 L2 重排扣除）
     #[serde(skip)]
     pub l1_reading_penalty: f32,
+    /// 用户选定几个字之后，这个整句候选换掉了没动过的字，一共罚多少（自然对数刻度，见 `PinnedWords::change_cost`）。
+    /// 没有选字时，和只选一部分的候选，都是 0
+    #[serde(skip)]
+    pub l1_change_cost: f32,
     /// 可选的零拷贝三元语言模型对数概率得分（$\log_{10} P(W \mid \text{ctx})$ 含多音词读音先验），供首帧兜底与端侧大模型联合打分
     #[serde(skip)]
     pub trigram_score: Option<f32>,
@@ -219,6 +229,7 @@ impl BilingualDecoder {
         surrounding_context: &str,
         config: &DecoderConfig,
     ) -> Vec<Candidate> {
+        let none = std::collections::HashMap::new();
         Self::decode_with_pins(
             lattice,
             lexicon,
@@ -226,36 +237,16 @@ impl BilingualDecoder {
             scene,
             surrounding_context,
             config,
-            &std::collections::HashMap::new(),
+            &none,
+            &PinnedWords::default(),
+            &none,
         )
     }
 
-    /// 支持用户在长句中手动锁定某几个位置的分词选择 (`pinned_segments: start_pos -> (end_pos, text)`)
-    pub fn decode_with_pins(
-        lattice: &BilingualLattice,
-        lexicon: &CompiledLexicon,
-        user_dict: &UserDict,
-        scene: AppScene,
-        surrounding_context: &str,
-        config: &DecoderConfig,
-        pinned_segments: &std::collections::HashMap<usize, (usize, String)>,
-    ) -> Vec<Candidate> {
-        let empty_anchors = std::collections::HashMap::new();
-        Self::decode_with_pins_and_soft_anchors(
-            lattice,
-            lexicon,
-            user_dict,
-            scene,
-            surrounding_context,
-            config,
-            pinned_segments,
-            &empty_anchors,
-        )
-    }
-
-    /// 支持分词锁定与九宫格前缀软锚定读音偏好 (`t9_soft_anchors: start_pos -> (end_pos, canonical_syllable)`)
+    /// 支持用户在长句中选定某几个位置的词（`pinned_segments: start_pos -> (end_pos, text)`，`pinned_words` 由它得到），
+    /// 与九宫格前缀软锚定读音偏好（`t9_soft_anchors: start_pos -> (end_pos, canonical_syllable)`）
     #[allow(clippy::too_many_arguments)]
-    pub fn decode_with_pins_and_soft_anchors(
+    pub(crate) fn decode_with_pins(
         lattice: &BilingualLattice,
         lexicon: &CompiledLexicon,
         user_dict: &UserDict,
@@ -263,6 +254,7 @@ impl BilingualDecoder {
         surrounding_context: &str,
         config: &DecoderConfig,
         pinned_segments: &std::collections::HashMap<usize, (usize, String)>,
+        pinned_words: &PinnedWords,
         t9_soft_anchors: &std::collections::HashMap<usize, (usize, String)>,
     ) -> Vec<Candidate> {
         let n = lattice.input.len();
@@ -301,6 +293,7 @@ impl BilingualDecoder {
             surrounding_context,
             config,
             pinned_segments,
+            pinned_words,
             t9_soft_anchors,
             active_context,
             n,
@@ -337,7 +330,6 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
     let user_dict = ctx.user_dict;
     let scene = ctx.scene;
     let config = ctx.config;
-    let pinned_segments = ctx.pinned_segments;
     let n = ctx.n;
     let is_t9 = ctx.is_t9;
     let context_tail = &ctx.context_tail;
@@ -527,61 +519,6 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
             beams[i] = kept;
         }
         let current_states = std::mem::take(&mut beams[i]);
-        let pin_at_i = pinned_segments.get(&i);
-        if let Some(&(pin_end, ref pin_text)) = pin_at_i {
-            if pin_end > i && pin_end <= n {
-                // 优先复用晶格图中同起止区间的带音节分隔符 code_key（如 "shi'yong"）；
-                // 单字锁定（如在长句 `dongyue` 中锁定单字「岳」）绝不能借用双音节强拆边 `yu'e` 的 code_key
-                let pin_char_cnt = pin_text.chars().count();
-                let matched_code_key = lattice.edges_from[i]
-                    .iter()
-                    .find(|e| e.end == pin_end && e.text == *pin_text)
-                    .or_else(|| {
-                        (!pin_text.is_ascii() && pin_char_cnt >= 2).then(|| {
-                            lattice.edges_from[i].iter().find(|e| {
-                                e.end == pin_end
-                                    && e.code_key.contains('\'')
-                                    && e.syllable_count == pin_char_cnt
-                            })
-                        })?
-                    })
-                    .map(|e| e.code_key.clone())
-                    .unwrap_or_else(|| lattice.input[i..pin_end].to_string());
-
-                let is_ascii = pin_text.is_ascii();
-                let pinned_edge = Rc::new(LatticeEdge {
-                    start: i,
-                    end: pin_end,
-                    text: pin_text.clone(),
-                    code_key: matched_code_key,
-                    syllable_count: if is_ascii { 1 } else { ((pin_end - i) / 2).max(1) },
-                    kind: if is_ascii {
-                        EdgeKind::EnglishWord
-                    } else {
-                        EdgeKind::ChineseWord
-                    },
-                    domain: DomainTag::General,
-                    base_cost: 0.1,
-                    is_fuzzy: false,
-                    pronunciation_hint: None,
-                });
-                for state in &current_states {
-                    let mut next_edges = state.edges.clone();
-                    next_edges.push(Rc::clone(&pinned_edge));
-                    let new_cost = state.cost + 0.1;
-                    if new_cost < beam_best_cost[pin_end] {
-                        beam_best_cost[pin_end] = new_cost;
-                    }
-                    beams[pin_end].push(BeamState {
-                        edges: next_edges,
-                        cost: new_cost,
-                        colloc_bonus: state.colloc_bonus,
-                        grammar_evidence: state.grammar_evidence,
-                    });
-                }
-                continue;
-            }
-        }
 
         // 合并该位置 i 的静态晶格边与用户记忆自造词边
         let mut edges_at_i = lattice.edges_from[i].clone();
@@ -606,7 +543,7 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                 let Some(typed_slice) = typed.slice(i, end_pos) else {
                     continue;
                 };
-                let mut user_recs = typed_slice.user_records(user_dict);
+                let mut user_recs = typed_slice.user_records(user_dict, lexicon);
                 if is_whole_input {
                     let initial_count = typed.initial_count();
                     for jrec in typed
@@ -619,7 +556,7 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                         // 由 `apply_post_ranking_policies` 放在后面
                         .chain(
                             typed
-                                .user_records_by_beginning(user_dict)
+                                .user_records_by_beginning(user_dict, lexicon)
                                 .into_iter()
                                 .filter(|r| !(ctx.typed_english_word && r.text.is_ascii())),
                         )
@@ -695,6 +632,8 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
                 }
             }
         }
+
+        edges_at_i.extend(ctx.pinned_words.missing_edge(i, &edges_at_i));
 
         // 预计算当前位置 i 各路径末词的 0a2 音节 Trie 前缀节点（≤ 40 项），避免对每条后继边重复从根节点走 2 次 Trie
         let syl_trie = lexicon.syllable_trie();
@@ -792,15 +731,11 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
         let mut edge_0c2_cache: std::collections::HashMap<(&str, &str), Option<f32>> =
             std::collections::HashMap::with_capacity(num_prev);
         for edge_val in edges_at_i {
+            let Some(edge_val) = ctx.pinned_words.fit(typed, edge_val) else {
+                continue;
+            };
             let edge_rc = Rc::new(edge_val);
             let edge: &LatticeEdge = edge_rc.as_ref();
-            // 禁止任何未锁定边跨越或侵入已锁定的区间 [p_start, p_end)
-            let overlaps_pin = pinned_segments
-                .iter()
-                .any(|(&p_start, &(p_end, _))| edge.start < p_end && edge.end > p_start);
-            if overlaps_pin {
-                continue;
-            }
 
             if edge.text.is_empty() {
                 // 分隔符空边
@@ -932,6 +867,7 @@ fn run_beam_search(ctx: &DecodeContext<'_>) -> Vec<BeamState> {
             if is_t9 && !ctx.t9_soft_anchors.is_empty() {
                 edge_step_cost += t9_soft_anchor_penalty(&lattice.input, edge, ctx.t9_soft_anchors);
             }
+            edge_step_cost += ctx.pinned_words.edge_change_cost(typed, edge);
 
             let t9_prune_limit = if is_t9
                 && edge.end < n

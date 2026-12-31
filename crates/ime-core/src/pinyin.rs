@@ -72,37 +72,41 @@ pub fn is_unapostrophed_single_syllable(raw_slice: &str) -> bool {
 ///
 /// 例如 `"zaya"`（`za + ya`）、`"gonghu"`（`gong + hu`）、`"jiewa"`（`jie + wa`）返回 `true`；
 /// `"wzj"`、`"jsj"`、`"xiongh"` 返回 `false`。用于区分真正的多音节全拼输入与纯简拼/未完前缀输入。
+///
+/// 音节至多 [`MAX_CLEAN_SYLLABLES`] 个；音节之间和首尾可以有 `'`。
+/// 从左往右记下切到每个位置最少用几个音节：`xian` 这类两可的音节连着打时，逐种切法去试要试指数多次
 pub fn can_segment_as_clean_full_syllables(s: &str) -> bool {
-    fn dfs(rem: &str, depth: usize) -> bool {
-        if rem.is_empty() {
-            return depth > 0;
+    let bytes = s.as_bytes();
+    // fewest[i]：前 i 个字节切成完整音节，最少几个；切不成是 None
+    let mut fewest: Vec<Option<usize>> = vec![None; bytes.len() + 1];
+    fewest[0] = Some(0);
+    for start in 0..bytes.len() {
+        let Some(count) = fewest[start] else {
+            continue;
+        };
+        let mut reach = |end: usize, count: usize| {
+            fewest[end] = Some(fewest[end].map_or(count, |known| known.min(count)));
+        };
+        if bytes[start] == b'\'' {
+            reach(start + 1, count);
+            continue;
         }
-        if depth >= 16 {
-            return false;
+        if matches!(bytes[start], b'a' | b'e' | b'o') {
+            reach(start + 1, count + 1);
         }
-        let lead = rem.bytes().take_while(|&b| b == b'\'').count();
-        let clean = &rem[lead..];
-        if clean.is_empty() {
-            return depth > 0;
-        }
-        if !clean.as_bytes()[0].is_ascii_lowercase() {
-            return false;
-        }
-        let max_len = clean.len().min(6);
-        for len in (2..=max_len).rev() {
-            if let Some(prefix) = clean.get(..len) {
-                if is_valid_or_alias_syllable(prefix) && dfs(&clean[len..], depth + 1) {
-                    return true;
-                }
+        for end in (start + 2)..=bytes.len().min(start + 6) {
+            if s.get(start..end).is_some_and(is_valid_or_alias_syllable) {
+                reach(end, count + 1);
             }
         }
-        if matches!(clean.as_bytes()[0], b'a' | b'e' | b'o') && dfs(&clean[1..], depth + 1) {
-            return true;
-        }
-        false
     }
-    !s.is_empty() && dfs(s, 0)
+    // 末尾的 `'` 也占一个名额
+    let max = MAX_CLEAN_SYLLABLES - usize::from(s.ends_with('\''));
+    fewest[bytes.len()].is_some_and(|count| (1..=max).contains(&count))
 }
+
+/// 一次输入至多认几个完整音节
+const MAX_CLEAN_SYLLABLES: usize = 16;
 
 /// 模糊音与拼写纠错配置（支持平翘舌、前后鼻音、鼻边音、f/h 模糊及常见按键顺序倒置纠错）
 ///
@@ -996,6 +1000,54 @@ pub fn extract_syllable_spans(input: &str, fuzzy: &FuzzyPinyinConfig) -> Vec<Syl
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 逐种切法去试的写法，作对照
+    fn segments_by_trying(rem: &str, depth: usize) -> bool {
+        if rem.is_empty() {
+            return depth > 0;
+        }
+        if depth >= MAX_CLEAN_SYLLABLES {
+            return false;
+        }
+        let clean = rem.trim_start_matches('\'');
+        if clean.is_empty() {
+            return depth > 0;
+        }
+        (2..=clean.len().min(6)).rev().any(|len| {
+            clean.get(..len).is_some_and(is_valid_or_alias_syllable) && segments_by_trying(&clean[len..], depth + 1)
+        }) || matches!(clean.as_bytes()[0], b'a' | b'e' | b'o') && segments_by_trying(&clean[1..], depth + 1)
+    }
+
+    #[test]
+    fn full_syllable_check_agrees_with_trying_every_cut() {
+        let pieces = ["xian", "an", "a", "e", "o", "tian", "g", "n", "lue", "'", "zh", "shi", "fang", "er", "X", "汉", "ng", "ang"];
+        let mut x = 0x9E37_79B9_7F4A_7C15u64;
+        for round in 0..40_000 {
+            let mut s = String::new();
+            for _ in 0..1 + round % 9 {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                // 大多是音节，否则几乎都切不成
+                s.push_str(pieces[(x % pieces.len() as u64) as usize % if x & 0x300 == 0 { pieces.len() } else { 9 }]);
+            }
+            assert_eq!(can_segment_as_clean_full_syllables(&s), segments_by_trying(&s, 0), "{s}");
+        }
+        for (syllable, count) in [("wo", 15), ("wo", 16), ("wo", 17), ("wo'", 15), ("wo'", 16), ("'wo", 16)] {
+            let s = syllable.repeat(count);
+            assert_eq!(can_segment_as_clean_full_syllables(&s), segments_by_trying(&s, 0), "{s}");
+        }
+        for s in ["", "'", "''", "a", "'a"] {
+            assert_eq!(can_segment_as_clean_full_syllables(s), !s.is_empty() && segments_by_trying(s, 0), "{s}");
+        }
+    }
+
+    #[test]
+    fn full_syllable_check_handles_long_runs_of_ambiguous_syllables() {
+        assert!(can_segment_as_clean_full_syllables(&"xian".repeat(16)));
+        assert!(!can_segment_as_clean_full_syllables(&"xian".repeat(17)));
+        assert!(!can_segment_as_clean_full_syllables(&("xian".repeat(16) + "x")));
+    }
 
     #[test]
     fn test_ambiguous_pinyin_segmentation() {

@@ -402,54 +402,51 @@ fn engine_with_input(letters: &str) -> ImeEngine {
     engine
 }
 
-/// 评审给出的复现：在已选定的多音节片段里再次改选，解码器给不出任何候选
-fn compose_with_zero_candidates(engine: &ImeEngine) {
+/// 在已选定的多音节片段里再次改选：前面剩下的 `s` 和后面锁定的 `hui` 可以拼成一个音节
+fn repick_inside_a_picked_word(engine: &ImeEngine) -> Value {
     let typed = type_letters(engine, "shyuan");
     let prefix = typed["view"]["visible_candidates"].as_array().unwrap().iter().position(|c| c["text"] == "时候");
     assert_eq!(json(&engine.select_candidate(prefix.expect("前缀词「时候」")))["action"], "update");
     type_letters(engine, "hao");
-    assert_eq!(json(&engine.tap_syllable(1))["action"], "update");
-    let stuck = json(&engine.select_candidate(1));
-    assert_eq!(stuck["action"], "update");
-    assert_eq!(stuck["view"]["total_candidates"], 0, "repro no longer reaches the zero-candidate state: {stuck}");
-    assert_eq!(stuck["view"]["composed_full_sentence"], "");
+    let tapped = json(&engine.tap_syllable(1));
+    let picked = tapped["view"]["visible_candidates"][1]["text"].as_str().unwrap().to_string();
+    let out = json(&engine.select_candidate(1));
+    assert_eq!(out["action"], "update");
     assert!(engine.is_composing());
+    assert!(top_text(&out).ends_with(&picked), "首选里要有刚选的「{picked}」：{out}");
+    assert_eq!(out["view"]["composed_full_sentence"], out["view"]["visible_candidates"][0]["text"]);
+    out
 }
 
 #[test]
-fn a_composition_without_candidates_can_still_be_committed() {
-    // 回车一直能上屏：它给出的文本就是另外两条路应当给出的
+fn repicking_inside_a_picked_word_can_be_committed() {
+    // 回车：已选定的词加剩下的字母原样
     let by_enter = engine();
-    compose_with_zero_candidates(&by_enter);
-    let expected = json(&by_enter.key(IME_KEY_ENTER, 0));
-    assert_eq!(expected["action"], "commit");
-    let raw = expected["text"].as_str().unwrap().to_string();
-    assert!(
-        !raw.is_empty() && (raw.contains("yuanhao") || raw.contains("会员号")),
-        "pinned text + the remaining letters, got {raw}"
-    );
+    repick_inside_a_picked_word(&by_enter);
+    let raw = json(&by_enter.key(IME_KEY_ENTER, 0));
+    assert_eq!(raw["action"], "commit");
+    assert!(raw["text"].as_str().unwrap().starts_with('s'), "{raw}");
 
-    // 以前：整句上屏返回 update、什么也没提交，宿主接着插入的标点就跑到了拼音前面
+    // 整句上屏和空格：首选
     let by_commit = engine();
-    compose_with_zero_candidates(&by_commit);
+    let shown = repick_inside_a_picked_word(&by_commit);
     let commit = json(&by_commit.commit_full_sentence());
     assert_eq!(commit["action"], "commit");
-    assert_eq!(commit["text"], raw.as_str());
+    assert_eq!(commit["text"], top_text(&shown));
     assert!(!by_commit.is_composing());
 
-    // 以前：空格什么也不做
     let by_space = engine();
-    compose_with_zero_candidates(&by_space);
+    let shown = repick_inside_a_picked_word(&by_space);
     let commit = json(&by_space.key(IME_KEY_SPACE, 0));
     assert_eq!(commit["action"], "commit");
-    assert_eq!(commit["text"], raw.as_str());
+    assert_eq!(commit["text"], top_text(&shown));
     assert!(!by_space.is_composing());
 }
 
 #[test]
 fn cursor_keys_never_pass_while_composing() {
     let engine = engine();
-    compose_with_zero_candidates(&engine);
+    repick_inside_a_picked_word(&engine);
     // 以前：没有音节可移动时光标右移返回 pass，宿主会去移动输入框里的光标
     for kind in [IME_KEY_CURSOR_RIGHT, IME_KEY_CURSOR_LEFT, IME_KEY_CURSOR_RIGHT] {
         let moved = json(&engine.key(kind, 0));
@@ -563,9 +560,76 @@ fn shuangpin_views_look_like_full_pinyin() {
     }
     // 别的设置不动方案，也不打断输入
     double.configure(r#"{"pinyin_scheme":"xiaohe"}"#).unwrap();
-    type_letters(&double, "womf");
-    double.configure(r#"{"emoji_candidates":false,"pinyin_scheme":"xiaohe"}"#).unwrap();
-    assert_eq!(json(&double.view())["preedit_text"], "wo'men");
+    let has_emoji = |view: &Value| {
+        view["visible_candidates"].as_array().unwrap().iter().any(|c| c["tag"] == "[表情]")
+    };
+    assert!(has_emoji(&type_letters(&double, "mc")["view"]));
+    double.configure(r#"{"emoji":false,"pinyin_scheme":"xiaohe"}"#).unwrap();
+    let view = json(&double.view());
+    assert_eq!(view["preedit_text"], "mao");
+    assert!(!has_emoji(&view), "{view}");
+}
+
+/// 双拼：选字、点音节以后，没动过的音节读法不变；敲错的一对键改对一个就拼回来；收起键盘再打开也一样
+#[test]
+fn shuangpin_keeps_its_reading_while_editing() {
+    let open = || {
+        let engine = engine();
+        engine.configure(r#"{"pinyin_scheme":"xiaohe"}"#).unwrap();
+        engine
+    };
+    let engine = open();
+    let typed = type_letters(&engine, "wmhc");
+    assert_eq!(typed["view"]["preedit_text"], "w'm'hao");
+    let list = json(&engine.candidates(0, 200));
+    let me = list["candidates"].as_array().unwrap().iter().position(|c| c["text"] == "我").unwrap();
+    let picked = json(&engine.select_candidate(me));
+    assert_eq!((&picked["action"], &picked["view"]["preedit_text"]), (&Value::from("update"), &Value::from("w'm'hao")));
+    let restored = json(&open().restore_snapshot(&engine.snapshot().unwrap()));
+    assert_eq!(restored["view"], picked["view"]);
+    // 打开别的设置不动读法
+    engine.configure(r#"{"emoji":false,"fuzzy":{"s_sh":true}}"#).unwrap();
+    assert_eq!(json(&engine.view())["preedit_text"], "w'm'hao");
+    engine.reset();
+
+    type_letters(&engine, "wobvnihc");
+    assert_eq!(json(&engine.tap_syllable(2))["view"]["preedit_text"], "wo'b'zh'ni'hao");
+    let fixed = type_letters(&engine, "u");
+    assert_eq!(fixed["view"]["preedit_text"], "wo'bu'ni'hao");
+    assert_eq!(fixed["view"]["composed_full_sentence"], "我不你好");
+    let restored = json(&open().restore_snapshot(&engine.snapshot().unwrap()));
+    assert_eq!(restored["view"], fixed["view"]);
+}
+
+/// 1.6.0 的个人词库里可能有单敲 `a` 选「安」留下的 `a` → 安：不影响敲全了的 a，也不从文件里删掉
+#[test]
+fn unfinished_syllables_in_an_old_user_dictionary_do_no_harm() {
+    let dir = std::env::temp_dir().join(format!("ime-ffi-unfinished-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("user_dict.json");
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    let record = |code: &str, text: &str| {
+        serde_json::json!({"text": text, "code_key": code, "dynamic_score": 12.0, "last_updated_secs": now,
+            "commit_count": 5, "last_seq": 5, "explicit_count": 5})
+    };
+    let saved = serde_json::json!({
+        "records": {"a\t安": record("a", "安"), "shiyan\t誓言": record("shiyan", "誓言")},
+        "custom_words": {"a": ["安"], "shiyan": ["誓言"]},
+        "user_bigrams": {}, "decay_lambda": 0.0000011, "next_seq": 6
+    });
+    std::fs::write(&path, saved.to_string()).unwrap();
+    let engine = ImeEngine::open(&lexicon_path(), Some(&path)).unwrap();
+    let top = |keys: &str| {
+        let top = top_text(&type_letters(&engine, keys)).to_string();
+        engine.reset();
+        top
+    };
+    assert_eq!((top("a").as_str(), top("shiyan").as_str()), ("啊", "誓言"));
+    engine.configure(r#"{"pinyin_scheme":"xiaohe"}"#).unwrap();
+    assert_eq!((top("aa").as_str(), top("a").as_str(), top("uiyj").as_str()), ("啊", "安", "誓言"));
+    assert_eq!(engine.user_dict_count(), 2);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// 长度上限管的是解码要处理的字母数，双拼也按换成的全拼算
@@ -2092,10 +2156,10 @@ fn c_abi_touch_backspace_on_tapped_syllable_and_snapshot_roundtrip() {
         let tapped_men = json(&take(ime_engine_tap_syllable(engine, 3)));
         assert_eq!(tapped_men["view"]["syllable_spans"][3]["code_key"], "men");
 
-        // 按退格：删的是 men 末尾的 n（剩余字母变成 nihaotamezaizheli，merged 词库里 tame 暂按英文词切分），
+        // 按退格：删的是 men 末尾的 n（剩余字母变成 nihaotamezaizheli，前面的「他」没动过，ta 不和 me 并成英文词 tame），
         // 而不是删掉 ta 的 a（nihaotmenzaizheli），且改写区间 [7, 9) 保持蓝色高亮
         let after_bs = json(&take(ime_engine_key(engine, IME_KEY_BACKSPACE, 0)));
-        assert_eq!(after_bs["view"]["preedit_text"], "ni'hao'tame'zai'zhe'li");
+        assert_eq!(after_bs["view"]["preedit_text"], "ni'hao'ta'me'zai'zhe'li");
         assert_eq!(after_bs["view"]["edited_byte_range"], serde_json::json!([7, 9]));
         let before_snapshot_sentence = after_bs["view"]["composed_full_sentence"].clone();
         let before_snapshot_parts = after_bs["view"]["full_sentence_parts"].clone();
@@ -2112,7 +2176,7 @@ fn c_abi_touch_backspace_on_tapped_syllable_and_snapshot_roundtrip() {
         let restored = json(&take(ime_engine_restore_snapshot(restored_engine, snap_c.as_ptr())));
         assert_eq!(restored["action"], "update");
         assert!(ime_engine_is_composing(restored_engine));
-        assert_eq!(restored["view"]["preedit_text"], "ni'hao'tame'zai'zhe'li");
+        assert_eq!(restored["view"]["preedit_text"], "ni'hao'ta'me'zai'zhe'li");
         assert_eq!(restored["view"]["edited_byte_range"], serde_json::json!([7, 9]));
         assert_eq!(restored["view"]["composed_full_sentence"], before_snapshot_sentence);
         assert_eq!(restored["view"]["full_sentence_parts"], before_snapshot_parts);
