@@ -892,10 +892,11 @@ final class AIWiringTests: XCTestCase {
     func testAIControllerRestoresLocalModelAfterMemoryUnloadCooldown() async throws {
         let queue = DispatchQueue(label: "test.local-model.ai-memory-retry")
         var clock: TimeInterval = 50
-        var memory: UInt64 = 200 * 1024 * 1024
+        let limit: UInt64 = 200 * 1024 * 1024
+        var memory = limit
         let loader = LocalModelLoader(
             queue: queue,
-            availableMemory: { memory },
+            memory: { ProcessMemory(used: limit - memory, available: memory) },
             now: { clock }
         )
         let url = try makeModelFile()
@@ -933,6 +934,33 @@ final class AIWiringTests: XCTestCase {
         await poll(loader, until: .loaded)
         XCTAssertTrue(engine.isLocalModelLoaded)
         XCTAssertEqual(ai.statusText, "AI 选词 · 本地模型")
+    }
+
+    /// 内存上限低的手机：卸掉以后就算全退干净也不够再装一次，不能说「稍后自动恢复」；键盘再次出现时才会再试
+    func testUnloadedModelIsNotPromisedBackWhenTheLimitIsTooLow() async throws {
+        let queue = DispatchQueue(label: "test.local-model.low-limit")
+        // 刚好装得下，但装不下恢复时另外要留的余量
+        let limit = justEnoughMemory
+        var memory = limit
+        let loader = LocalModelLoader(queue: queue, memory: { ProcessMemory(used: limit - memory, available: memory) })
+        let url = try makeModelFile()
+        let ai = AIController(chooser: AppleModelChooser(model: FakeChoiceModel()), localLoader: loader,
+                              localModelURL: { $0.localModelID == "picked" ? url : nil })
+        let engine = RecordingEngine()
+        var settings = IMESettings()
+        settings.aiMode = .local
+        settings.localModelID = "picked"
+        ai.attach(engine)
+        ai.apply(settings)
+        await poll(loader, until: .loaded)
+
+        memory = 10 * 1024 * 1024
+        ai.didReceiveMemoryWarning()
+        await drain(queue)
+        XCTAssertEqual(loader.state, .unloadedForMemory)
+        XCTAssertEqual(ai.statusText, "内存不足，本地模型已暂停")
+        memory = limit
+        XCTAssertFalse(loader.willRetryAfterMemoryUnload(url: url))
     }
 
     /// 语音刚说完，识别用的内存还没退干净：这一刻不够就先不加载，接着打字时够了再加载，不用等键盘重新出现
@@ -1353,6 +1381,37 @@ final class AIWiringTests: XCTestCase {
         await poll(loader, until: .loaded)
         XCTAssertTrue(engine.isLocalModelLoaded)
         XCTAssertEqual(ai.statusText, "AI 选词 · 本地模型")
+    }
+
+    /// 模型还在加载就开始说话：要等它装完、卸掉，再去加载语音模型。以前这时引擎说自己没有模型，就漏掉了，两份模型叠在一起
+    func testYieldingWhileTheModelIsStillLoadingUnloadsItFirst() async throws {
+        for usesCoordinator in [true, false] {
+            let queue = DispatchQueue(label: "test.local-model.yield-loading")
+            let coordinator = usesCoordinator
+                ? LocalModelCoordinator(queue: queue, isModelCached: { _ in false }, availableMemory: { .max }) : nil
+            let loader = LocalModelLoader(coordinator: coordinator, queue: queue, availableMemory: { 200 * 1024 * 1024 })
+            let url = try makeModelFile()
+            let engine = RecordingEngine()
+            // 队列堵着，加载排在后面
+            let gate = DispatchSemaphore(value: 0)
+            queue.async { gate.wait() }
+            loader.load(url, into: engine)
+            XCTAssertEqual(loader.state, .loading)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { gate.signal() }
+            loader.yieldForTemporaryTask(engine: engine)
+            XCTAssertEqual(engine.modelEvents, [.load(url), .unload], "协调器 \(usesCoordinator)")
+            XCTAssertFalse(engine.isLocalModelLoaded)
+            XCTAssertEqual(loader.state, .idle)
+            // 晚到的加载结果不能把状态改回「已加载」
+            await drain(queue)
+            await Task.yield()
+            try await Task.sleep(for: .milliseconds(30))
+            XCTAssertEqual(loader.state, .idle)
+
+            loader.load(url, into: engine)
+            await poll(loader, until: .loaded)
+            XCTAssertTrue(engine.isLocalModelLoaded, "说完以后照样装回来")
+        }
     }
 
     func testAppleUnavailableFallsBackToDownloadedLocalModelEvenWhenLocalModelIDIsNil() async throws {

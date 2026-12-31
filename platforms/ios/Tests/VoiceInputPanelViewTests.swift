@@ -115,6 +115,22 @@ final class VoiceInputPanelViewTests: XCTestCase {
         }
     }
 
+    /// 快到上限时提前告诉还能录多久；暂停以后不走时间，不显示
+    func testCountdownBeforeTheTimeLimit() {
+        let panel = VoiceInputPanelView(frame: CGRect(x: 0, y: 0, width: 390, height: 266))
+        func shows(_ text: String) -> Bool {
+            Self.find(UILabel.self, in: panel) { !$0.isHidden && $0.text == text } != nil
+        }
+        panel.apply(.init(phase: .listening, transcript: "今天", secondsLeft: 16))
+        XCTAssertFalse(shows("还能录 16 秒"))
+        for left in [15, 1, 0] {
+            panel.apply(.init(phase: .listening, transcript: "今天", secondsLeft: left))
+            XCTAssertTrue(shows("还能录 \(left) 秒"))
+        }
+        panel.apply(.init(phase: .paused, transcript: "今天", secondsLeft: 5))
+        XCTAssertFalse(shows("还能录 5 秒"))
+    }
+
     func testLandscapeLayoutSupportsLongStreamingTranscript() {
         let panel = VoiceInputPanelView(frame: CGRect(x: 0, y: 0, width: 852, height: 160))
         panel.horizontalInset = 44

@@ -405,6 +405,13 @@ final class LocalModelLoader {
         return memory().hasRoom(forModelUsing: Self.residentBytes(for: url), spare: Self.memoryRetryMarginBytes)
     }
 
+    /// 因内存紧张卸掉以后，这次显示期间还会不会自动恢复。内存上限低的手机，界面缓存全退掉也不够再装一次
+    func willRetryAfterMemoryUnload(url: URL?) -> Bool {
+        guard state == .unloadedForMemory, let url,
+              memoryRetriesThisAppearance < Self.maxMemoryRetriesPerAppearance else { return false }
+        return memory().allows(Self.residentBytes(for: url) + Self.memoryRetryMarginBytes)
+    }
+
     func retryAfterMemoryUnload(_ url: URL?, into engine: IMEEngine) {
         guard canRetryAfterMemoryUnload(url: url) else { return }
         memoryRetriesThisAppearance += 1
@@ -542,15 +549,18 @@ final class LocalModelLoader {
         if let engine {
             coordinator?.register(loader: self, engine: engine)
         }
-        yieldToPeer()
+        // 正在加载的也要让出来：引擎这时还说没有模型，要按加载器的状态判断，所以不能先把状态清掉。
+        // 卸载排在加载后面，这里会等它装完（冷加载多半 0.1–0.5 秒）
+        let active = state == .loading || state == .loaded
         if let coordinator {
             coordinator.yieldAllForTemporaryTask(including: engine)
-        } else if let engine, engine.isLocalModelLoaded {
+        } else if let engine, active || engine.isLocalModelLoaded {
             queue.sync {
                 engine.unloadLocalModel()
                 RustEngine.releaseMemoryCaches()
             }
         }
+        yieldToPeer()
     }
 
     /// 内存警告：若进程可用余量仍不低于 `keepModelHeadroomBytes`，仅做软裁剪并保留已加载模型；

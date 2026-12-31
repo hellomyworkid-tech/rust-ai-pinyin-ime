@@ -50,6 +50,14 @@ enum VoiceFinishStatus: Int {
     case partialRecognitionFailure = 6
 }
 
+/// 录音不是键盘叫停的：为什么停了
+enum VoiceStopReason: Int {
+    /// 录满了 `maxDuration`
+    case limitReached = 0
+    /// 麦克风被系统收走（来电、别的应用录音）
+    case captureEnded = 1
+}
+
 /// 键盘扩展侧接收 Aux 语音会话状态与实时转写的回调协议
 @objc(AIPinyinAuxVoiceSessionDelegate)
 public protocol AuxVoiceSessionDelegate: AnyObject {
@@ -57,6 +65,8 @@ public protocol AuxVoiceSessionDelegate: AnyObject {
     /// 目前的全文是 `settled` 接 `pending`：前一段已经定稿，不会再变；后一段还可能改
     @MainActor func voiceSessionDidUpdateTranscript(settled: String, pending: String)
     @MainActor func voiceSessionDidUpdateLevel(_ level: Float)
+    /// 录音自己停了，接着收尾识别，然后照常回调 voiceSessionDidFinish
+    @MainActor func voiceSessionDidStopRecording(reason: Int)
     @MainActor func voiceSessionDidFinish(transcript: String, status: Int)
     @MainActor func voiceSessionDidFail(code: Int, message: String)
 }

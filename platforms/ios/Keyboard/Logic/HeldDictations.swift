@@ -6,11 +6,13 @@ import Foundation
 @MainActor
 final class HeldDictations {
     static let shared = HeldDictations()
+    /// 刚留下一段，object 是它的编号（UUID）。识别在后台收完尾才留下的，那时键盘可能已经又出现了，得知道
+    static let didHold = Notification.Name("HeldDictations.didHold")
     /// 和未完成拼音一致
     static let ttl: TimeInterval = 15 * 60
     static let maxEntries = 4
     /// 和未完成拼音一致
-    static let contextTailLimit = 16
+    nonisolated static let contextTailLimit = 16
 
     /// 开始说话时输入框的样子
     struct Anchor: Equatable {
@@ -69,6 +71,8 @@ final class HeldDictations {
         let id = UUID()
         entries.append(Entry(id: id, text: text, anchor: anchor, savedAt: now))
         if entries.count > Self.maxEntries { entries.removeFirst(entries.count - Self.maxEntries) }
+        // 下一拍再说：留下文字常常是在换输入框的半路上
+        DispatchQueue.main.async { NotificationCenter.default.post(name: Self.didHold, object: id) }
         return id
     }
 

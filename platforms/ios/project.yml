@@ -223,6 +223,7 @@ targets:
       - Keyboard/AI
       - Shared
       - Aux/OnDeviceTranscriber.swift
+      - Aux/VoiceCapturePage.swift
       # 宿主 App 里不依赖界面的部分（设置存取、下载状态机、自动下载策略）
       - App/Core
       - App/AppModel.swift

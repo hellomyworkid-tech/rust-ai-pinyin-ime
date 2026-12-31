@@ -563,16 +563,17 @@ struct sense_voice_state *sense_voice_init_state(sense_voice_context *ctx) {
         return nullptr;
     }
 
-    if (!sense_voice_kv_cache_init(state->kv_pad, state->backends[0], ctx->itype,
-                                   ctx->model.hparams.n_encoder_hidden_state,
-                                   1,
-                                   GGML_PAD(ctx->model.hparams.n_audio_ctx, 256))) {
-        SENSE_VOICE_LOG_ERROR("%s: sense_voice_kv_cache_init() failed for self-attention cache\n", __func__);
-        sense_voice_free_state(state);
-        return nullptr;
-    }
+    // 只有 flash attention 的编码图用得到这一块（约 3.7 MB），关着时不分配
+    if (ctx->params.flash_attn) {
+        if (!sense_voice_kv_cache_init(state->kv_pad, state->backends[0], ctx->itype,
+                                       ctx->model.hparams.n_encoder_hidden_state,
+                                       1,
+                                       GGML_PAD(ctx->model.hparams.n_audio_ctx, 256))) {
+            SENSE_VOICE_LOG_ERROR("%s: sense_voice_kv_cache_init() failed for self-attention cache\n", __func__);
+            sense_voice_free_state(state);
+            return nullptr;
+        }
 
-    {
         const size_t memory_size = ggml_nbytes(state->kv_pad.k) + ggml_nbytes(state->kv_pad.v);
         SENSE_VOICE_LOG_INFO("%s: kv pad  size  = %7.2f MB\n", __func__, memory_size / 1e6);
     }

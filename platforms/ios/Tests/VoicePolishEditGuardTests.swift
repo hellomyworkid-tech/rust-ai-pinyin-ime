@@ -207,6 +207,151 @@ final class VoicePolishEditGuardTests: XCTestCase {
         }
     }
 
+    /// 本地模型真的会这样改：「X 不是 Y」是对比，当成改口只留下 Y，人名、金额、楼层就反了
+    func testContrastIsNotACorrection() {
+        let rejected = [
+            ("发给小王不是小李", "发给小李。"),
+            ("在三号楼不是四号楼", "在四号楼"),
+            ("一共十二个人不是二十个人", "一共二十个人。"),
+            ("我明天去不是今天去", "我今天去。"),
+            ("转账五万，不是五千，你看清楚", "转账五千，你看清楚"),
+            ("他今年四十岁，不是十四岁", "他今年十四岁"),
+            ("一共三百二，不是三百五", "一共三百五"),
+            ("发两百不是两千", "发两千"),
+            ("在五楼不是六楼", "在六楼"),
+            ("一共12个人不是20个人", "一共20个人"),
+            ("转账50000，不是5000，你看清楚", "转账5000，你看清楚"),
+            ("车停在B2不是B3", "车停在B3"),
+            ("我要退货而不是要换货", "我要换货"),
+            ("我同意不是我不同意", "我不同意"),
+            // 「啊」「哦」挂在前一句的句尾
+            ("今天轮到你洗碗啊不是我洗碗", "今天轮到我洗碗"),
+            ("定的是三点哦不是四点", "定的是四点"),
+            // 问句、转述、回答，和自己带「是」的后半句
+            ("这是不是这家店的招牌菜", "这家店的招牌菜"),
+            ("妈妈说，不是，妈妈没去过那家店", "妈妈没去过那家店"),
+            ("是三号楼吗，不是，是四号楼", "是四号楼"),
+            ("他不是，他弟弟是", "他弟弟是"),
+            ("三号不是，四号才是交房的日子", "四号才是交房的日子"),
+            ("他不是，他弟弟去", "他弟弟去"),
+            // 同一类：标记词其实是谓语
+            ("这样也不对，那样也不对", "那样也不对"),
+            ("我做了八道题，错了三道", "我做了三道"),
+            ("我背了五句，讲错了一句", "我背了一句"),
+        ]
+        for (source, polished) in rejected {
+            XCTAssertFalse(VoicePolishEditGuard.accept(source: source, polished: polished), source)
+        }
+    }
+
+    /// 单独成一顿的「不是」、带语气词的、说了两遍的、后面又起一个「是」的，还是改口
+    func testBuShiStillCorrectsWhenItStandsAlone() {
+        let accepted = [
+            ("三点，不是，四点出发", "四点出发"),
+            ("我们三点不是，四点出发", "我们四点出发"),
+            ("星期四不是，星期五交材料", "星期五交材料"),
+            ("明天，哦不是，后天去医院", "后天去医院"),
+            ("三点不是是四点", "是四点"),
+            ("把合同寄给陈总呃不是寄给程总", "把合同寄给程总"),
+            ("把合同寄给陈总不是不是寄给程总", "把合同寄给程总"),
+            ("把合同寄给陈总，不是，是程总", "把合同寄给程总"),
+            ("晚上六点半集合。不是，七点半集合。", "晚上七点半集合。"),
+            ("预算是五万啊不是，八万", "预算是八万"),
+            ("一共320，不是，350", "一共350"),
+            ("他是我表哥，不是，是我堂哥", "他是我堂哥"),
+            // 旧说法前面的字正好和标记最后一个字一样
+            ("尾号是5678，不是，5687", "尾号是5687"),
+            ("我买了三箱，错了，五箱", "我买了五箱"),
+            ("三点，说错了四点", "四点"),
+        ]
+        for (source, polished) in accepted {
+            XCTAssertTrue(VoicePolishEditGuard.accept(source: source, polished: polished), source)
+        }
+    }
+
+    /// 同音纠错不能换掉数量，也不能换成意思相反的字
+    func testHomophoneRepairKeepsQuantitiesAndOpposites() {
+        let rejected = [
+            ("一共十个人", "一共四个人"),
+            ("十点开会", "四点开会"),
+            ("他今年四十岁", "他今年十十岁"),
+            ("一共四十四块", "一共是十四块"),
+            ("他就十个苹果", "他九十个苹果"),
+            ("我要买房子", "我要卖房子"),
+            ("把那本书给我", "把哪本书给我"),
+            ("这家店收票", "这家店售票"),
+            ("每人都有", "没人都有"),
+        ]
+        for (source, polished) in rejected {
+            XCTAssertFalse(VoicePolishEditGuard.accept(source: source, polished: polished), source)
+        }
+        let accepted = [
+            ("这个界面的不局有问题", "这个界面的布局有问题"),
+            ("一半来说没问题", "一般来说没问题"),
+            ("明天的会议记得带充电起", "明天的会议记得带充电器"),
+            ("生产层本涨了三成", "生产成本涨了三成"),
+            ("这不是我们的配制文件", "这不是我们的配置文件"),
+        ]
+        for (source, polished) in accepted {
+            XCTAssertTrue(VoicePolishEditGuard.accept(source: source, polished: polished), source)
+        }
+    }
+
+    /// 「不是」两边靠一个同音字区分：换过去或对调，说的就是另一个人了
+    func testHomophonesBeingContrastedAreNotMixedUp() {
+        for polished in ["我找的是程老师，不是陈老师。", "我找的是程老师，不是程老师。", "我找的是陈老师，不是陈老师。"] {
+            XCTAssertFalse(VoicePolishEditGuard.accept(source: "我找的是陈老师不是程老师", polished: polished), polished)
+        }
+        XCTAssertTrue(VoicePolishEditGuard.accept(source: "我找的是陈老师不是程老师", polished: "我找的是陈老师，不是程老师。"))
+    }
+
+    /// 模型自己也可能把「不加班了，不对，还是加班」缩成「不加班」：留下否定、换掉后面的，一律不收
+    func testRepairMayNotKeepTheNegation() {
+        for (source, polished) in [
+            ("今天不加班了，不对，还是加班吧", "今天不加班吧。"),
+            ("你不用来接我了，不对，还是来接我吧", "你不用来接我吧。"),
+            ("你别告诉他这件事，不对，还是告诉他吧", "你别告诉他吧。"),
+            ("今天不是周三，不对，是周四", "今天不是周四。"),
+            ("价格不是三百，不对，是五百", "价格不是五百。"),
+            ("今天取消开会了，不对，还是开会吧", "今天取消开会吧。"),
+            ("我懒得去健身房了，不对，还是去健身房吧", "我懒得去健身房吧。"),
+            ("小王送小李回家，不对，小李送小王回家", "小王送小李送小王回家。"),
+        ] {
+            XCTAssertFalse(VoicePolishEditGuard.accept(source: source, polished: polished), source)
+        }
+        // 连否定一起换掉，说的就是最后的意思
+        XCTAssertTrue(VoicePolishEditGuard.accept(source: "今天不加班，不对，今天要加班", polished: "今天要加班。"))
+        XCTAssertTrue(VoicePolishEditGuard.accept(source: "你能不能发给张三，不对，发给李四", polished: "你能不能发给李四？"))
+    }
+
+    func testHaiShiReplacesTheClauseOnlyWhenItRestates() {
+        let rejected = [
+            ("我觉得他是对的，不对，还是错的", "还是错的"),
+            ("今天是周五，不对，还是周四", "还是周四"),
+        ]
+        for (source, polished) in rejected {
+            XCTAssertFalse(VoicePolishEditGuard.accept(source: source, polished: polished), source)
+        }
+        let accepted = [
+            ("我觉得他是对的，不对，还是错的", "我觉得他是错的"),
+            ("今天是周五，不对，还是周四", "今天是周四"),
+            ("先去北京，不对不对，还是先去上海吧", "还是先去上海吧"),
+            ("还是周五去，不对，还是周四去", "还是周四去"),
+            ("你先联系小赵，不对，还是联系小周吧", "你先联系小周吧"),
+        ]
+        for (source, polished) in accepted {
+            XCTAssertTrue(VoicePolishEditGuard.accept(source: source, polished: polished), source)
+        }
+    }
+
+    /// 「这个月」「那个时候」里的「这个／那个」不是口头禅；「那个，」加上完整的时间词才是
+    func testKeepsDemonstrativesThatTimeNounsNeed() {
+        XCTAssertFalse(VoicePolishEditGuard.accept(source: "把这个月的账单发我", polished: "把月的账单发我"))
+        XCTAssertFalse(VoicePolishEditGuard.accept(source: "那个时候，他还小", polished: "时候，他还小"))
+        XCTAssertTrue(VoicePolishEditGuard.accept(source: "那个月底前给我", polished: "月底前给我"))
+        XCTAssertTrue(VoicePolishEditGuard.accept(source: "呃那个星期三开会", polished: "星期三开会"))
+    }
+
     func testRejectsDeletingPronounSubjectAndWordParts() {
         for (source, polished) in [
             ("那个就是我说的店", "我说的店"),

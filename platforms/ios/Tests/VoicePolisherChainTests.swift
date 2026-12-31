@@ -125,6 +125,30 @@ final class VoicePolisherChainTests: XCTestCase {
         XCTAssertEqual(out, "就是说不清楚的事情，你别着急下结论。")
     }
 
+    /// 模型把对比句改反了：整理作废，上屏的是原话；真的改口照常整理
+    func testReversedContrastFallsBackToTheOriginal() async {
+        for (said, reversed) in [
+            ("发给小王不是小李", "发给小李。"),
+            ("转账五万，不是五千，你看清楚", "转账五千，你看清楚"),
+            ("我觉得他是对的，不对，还是错的", "还是错的"),
+            ("今天取消开会了，不对，还是开会吧", "今天取消开会吧。"),
+            ("这个别告诉他了，不对，还是告诉他吧", "这个别告诉他吧。"),
+        ] {
+            for (apple, local) in [(reversed, nil), (nil, reversed)] as [(String?, String?)] {
+                let chain = FallbackVoicePolisher(
+                    apple: StubModel(available: apple != nil, result: apple), local: StubModel(available: local != nil, result: local)
+                )
+                let out = await chain.polish(said)
+                XCTAssertEqual(out, said)
+            }
+        }
+        let chain = FallbackVoicePolisher(
+            apple: StubModel(available: false), local: StubModel(available: true, result: "我们四点出发。")
+        )
+        let out = await chain.polish("我们三点，不是，四点出发")
+        XCTAssertEqual(out, "我们四点出发。")
+    }
+
     // MARK: - 边说边整理
 
     /// 这两句里的「说的对」只有模型会改成「说得对」，规则不会：结果里是哪个，就知道有没有经过模型

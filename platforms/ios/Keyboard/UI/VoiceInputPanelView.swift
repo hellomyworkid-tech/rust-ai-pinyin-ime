@@ -198,9 +198,17 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
         var landscape = false
         var asrMode: IMESettings.VoiceASRMode = .apple
         var elapsedSeconds: Int = 0
+        /// 这次录音还能录几秒
+        var secondsLeft: Int = VoiceInputController.maxDuration
     }
 
     private static let voiceSettingsURL = URL(string: "aipinyin://voice")!
+
+    /// 录到上限前最后这么多秒，在下面倒数
+    private static let countdown = 15
+    private static func secondsLeft(_ state: State) -> Int? {
+        state.phase == .listening && state.secondsLeft <= countdown ? state.secondsLeft : nil
+    }
 
     let captureContainer: UIView = {
         let view = UIView(frame: CGRect(x: 0, y: 0, width: 2, height: 2))
@@ -531,8 +539,9 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
             userScrolledUp = false
             shouldScrollToBottomOnLayout = false
             lastRenderedTranscript = ""
-        } else if transcriptChanged || newState.phase != state.phase {
-            // 暂停、正在识别时下面多一行说明，文字区变矮：文字没变也要重新对到最后一行
+        } else if transcriptChanged || newState.phase != state.phase
+                    || (Self.secondsLeft(newState) == nil) != (Self.secondsLeft(state) == nil) {
+            // 暂停、正在识别、倒数时下面多一行说明，文字区变矮：文字没变也要重新对到最后一行
             lastRenderedTranscript = newState.transcript
             if !userScrolledUp {
                 shouldScrollToBottomOnLayout = true
@@ -567,9 +576,14 @@ final class VoiceInputPanelView: UIView, UIScrollViewDelegate {
                 hint: "正在准备麦克风…"
             )
         case .listening:
-            let hint = newState.transcript.isEmpty
-                ? (isLocalASR ? "本地模型 · 停顿或点发送出字" : "系统离线 · 实时流式出字")
-                : ""
+            let hint: String
+            if let left = Self.secondsLeft(newState) {
+                hint = "还能录 \(left) 秒"
+            } else if newState.transcript.isEmpty {
+                hint = isLocalASR ? "本地模型 · 停顿或点发送出字" : "系统离线 · 实时流式出字"
+            } else {
+                hint = ""
+            }
             showRecordingUI(
                 pauseSymbol: "pause.fill",
                 pauseEnabled: true,

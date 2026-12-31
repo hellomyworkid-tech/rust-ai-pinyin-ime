@@ -289,7 +289,10 @@ final class AIController {
             case .missing: return "本地模型还没下载，请在 App 里下载"
             case .failed: return "本地模型加载失败"
             case .skippedLowMemory: return "内存不足，本地模型没有加载"
-            case .unloadedForMemory: return "内存紧张，本地模型已暂停，稍后自动恢复"
+            case .unloadedForMemory:
+                return localLoader.willRetryAfterMemoryUnload(url: localModelURL(settings))
+                    ? "内存紧张，本地模型已暂停，稍后自动恢复"
+                    : "内存不足，本地模型已暂停"
             case .idle:
                 return deferredLocalLoadWorkItem != nil ? "正在加载本地模型…" : "本地模型未加载"
             }

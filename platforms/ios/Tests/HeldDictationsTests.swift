@@ -17,6 +17,23 @@ final class HeldDictationsTests: XCTestCase {
         XCTAssertNil(store.match(anchor("别的文字"), now: start))
     }
 
+    /// 识别在后台收完尾才留下的：键盘可能已经又出现了，要知道
+    func testHoldingIsAnnouncedOnTheNextTurn() throws {
+        let store = HeldDictations()
+        var announced: [UUID] = []
+        let observer = NotificationCenter.default.addObserver(forName: HeldDictations.didHold, object: nil, queue: nil) { note in
+            if let id = note.object as? UUID { announced.append(id) }
+        }
+        defer { NotificationCenter.default.removeObserver(observer) }
+        XCTAssertNil(store.hold("", at: anchor("甲"), now: start))
+        let id = try XCTUnwrap(store.hold("明天开会", at: anchor("甲"), now: start))
+        XCTAssertFalse(announced.contains(id), "换输入框的半路上不能叫醒键盘")
+        let nextTurn = expectation(description: "下一拍")
+        DispatchQueue.main.async { nextTurn.fulfill() }
+        wait(for: [nextTurn], timeout: 2)
+        XCTAssertEqual(announced.filter { $0 == id }.count, 1)
+    }
+
     func testMissingIdentifiersDoNotCountAsEqual() {
         let store = HeldDictations()
         store.hold("明天开会", at: anchor("你好，", id: nil), now: start)

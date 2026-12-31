@@ -335,6 +335,12 @@ enum VoiceRulePolisher {
             if (unit == "这个" || unit == "那个"), after.hasPrefix("都") {
                 continue
             }
+            // 「这个、这个和那个」「这个，这个，还有那个」：一样一样在数，不是口吃
+            let next = dropLeadingPauses(String(after))
+            if unit == "这个" || unit == "那个",
+               ["还有", "以及"].contains(where: next.hasPrefix) || out[fullRange].contains("、") && ["和", "跟", "与"].contains(where: next.hasPrefix) {
+                continue
+            }
             if unit == "就是" {
                 let atClauseStart = before.isEmpty || before.last.map({ clauseBreakChars.contains($0) }) == true
                 let followedByBreak = after.isEmpty || after.first.map({ clauseBreakChars.contains($0) }) == true
@@ -475,6 +481,13 @@ enum VoiceRulePolisher {
 
     private static func tryRepair(before: String, after: String) -> String? {
         guard !before.isEmpty, !after.isEmpty else { return nil }
+        let clauseStart = lastClauseStartIndex(in: before)
+        /// 前一小句留到 cut，后面换成新说法。接起来变了意思就不换：「今天不加班了，不对，还是加班吧」换完正好说反
+        func replacing(from cut: String.Index, with rest: String) -> String? {
+            VoicePolishEditGuard.keepsSense(
+                head: Array(before[clauseStart..<cut]), old: Array(before[cut...]),
+                new: Array(rest.prefix { !clauseBreakChars.contains($0) }), changesMind: after.hasPrefix("还是")) ? before[..<cut] + rest : nil
+        }
 
         // 1) 共享锚点前缀（例：「把这个文件发给张三」+「发给李四」；「原本是定在下周二」+「定在下周四上线」）
         let afterChars = Array(after)
@@ -501,7 +514,7 @@ enum VoiceRulePolisher {
                     guard !after.hasPrefix(anchor + replacedSpan) else { continue }
                     let replacedLen = contentCount(replacedSpan)
                     if replacedLen >= 1 && replacedLen <= 10 && !repairAspectParticles.contains(replacedSpan) {
-                        return String(before[..<idx]) + after
+                        return replacing(from: idx, with: after)
                     }
                 }
             }
@@ -519,7 +532,7 @@ enum VoiceRulePolisher {
                 let afterRemainder = String(afterCore[startRange.upperBound...])
                 // 前后槽位值相同（如「三点…三点」「今天…今天」）或后半句槽位做「是」字主语（「今天是周日」）时绝不是改口
                 guard beforeSlot != afterSlot, !afterRemainder.hasPrefix("是") else { continue }
-                return String(before[..<endRange.lowerBound]) + afterCore
+                return replacing(from: endRange.lowerBound, with: afterCore)
             }
         }
 
@@ -535,7 +548,7 @@ enum VoiceRulePolisher {
             let afterRemainder = String(afterCore[startRange.upperBound...])
             // 保护「二十块，不对，二十块是运费」「八十分，错了，八十分是他弟弟」「五次，错了，三次是手滑」
             if beforeSlot != afterSlot && !afterRemainder.hasPrefix("是") {
-                return String(before[..<endRange.lowerBound]) + afterCore
+                return replacing(from: endRange.lowerBound, with: afterCore)
             }
         }
 
@@ -548,13 +561,24 @@ enum VoiceRulePolisher {
             let afterNum = String(afterCore[afterNumRange])
             let afterRemainder = String(afterCore[afterNumRange.upperBound...])
             if beforeNum != afterNum && !afterRemainder.hasPrefix("是") {
-                return String(before[..<numRange.lowerBound]) + afterCore
+                return replacing(from: numRange.lowerBound, with: afterCore)
             }
         }
 
-        // 3) 短前句被「改成 / 换成 / 还是」整体推翻（例：「明天下午，不对不对，改成周五开会」）
-        if after.hasPrefix("改成") || after.hasPrefix("换成") || after.hasPrefix("还是") {
-            let clauseStart = lastClauseStartIndex(in: before)
+        // 3) 「还是」后面常常只说后半句（「我觉得他是对的，不对，还是错的」），前半句的主语还要用：
+        //    从前一小句里同样的词开始换（「先去北京，不对不对，还是先去上海吧」），找不到就原样保留
+        if after.hasPrefix("还是") {
+            let rest = after.dropFirst(2)
+            let anchor = String(rest.prefix(2))
+            guard anchor.count == 2, !anchor.contains(where: { punctuationChars.contains($0) || VoicePolishEditGuard.numerals.contains($0) }),
+                  !blockedRepairAnchorPrefixes.contains(where: anchor.hasPrefix),
+                  let idx = findAnchorInClauseTail(anchor, in: before) else { return nil }
+            // 接在前半句后面时不留「还是」：「你先联系小赵，不对，还是联系小周吧」→「你先联系小周吧」
+            return replacing(from: idx, with: idx == clauseStart ? after : String(rest))
+        }
+
+        // 4) 短前句被「改成 / 换成」整体推翻（例：「明天下午，不对不对，改成周五开会」）
+        if after.hasPrefix("改成") || after.hasPrefix("换成") {
             let abandoned = String(before[clauseStart...])
             let count = contentCount(abandoned)
             if count >= 2 && count <= 10 {

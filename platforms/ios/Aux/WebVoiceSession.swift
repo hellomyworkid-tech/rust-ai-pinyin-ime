@@ -261,6 +261,8 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
         let container = UIView(frame: CGRect(x: 0, y: 0, width: 2, height: 2))
         container.backgroundColor = .clear
         container.isUserInteractionEnabled = false
+        // 只用来录音，读屏扫不到
+        container.accessibilityElementsHidden = true
         self.captureView = container
         super.init()
     }
@@ -588,14 +590,16 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
         trackSettingsSummary = "unknown"
         prepareTask?.cancel()
         prepareTask = nil
-        if notifyJS {
-            webView?.evaluateJavaScript("window.__aipyStop && window.__aipyStop()", completionHandler: nil)
-        }
+        if notifyJS { stopCapture() }
         if let active = transcriber ?? finishingTranscriber {
             transcriber = nil
             finishingTranscriber = nil
             Task { await active.cancel() }
         }
+    }
+
+    private func stopCapture() {
+        webView?.evaluateJavaScript("window.__aipyStop && window.__aipyStop()", completionHandler: nil)
     }
 
     private func failSession(code: VoiceErrorCode, message: String) {
@@ -608,10 +612,16 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
         guard maxDuration > 0 else { return }
         maxDurationTimer = Timer.scheduledTimer(withTimeInterval: maxDuration, repeats: false) { [weak self] _ in
             Task { @MainActor [weak self] in
-                guard let self, self.generation == gen, self.isActive, !self.isFinishing else { return }
-                self.finish()
+                guard let self, self.generation == gen else { return }
+                self.recordingEnded(.limitReached)
             }
         }
+    }
+
+    private func recordingEnded(_ reason: VoiceStopReason) {
+        guard isActive, !isFinishing else { return }
+        delegate?.voiceSessionDidStopRecording(reason: reason.rawValue)
+        finish()
     }
 
     private func stopTimer() {
@@ -638,11 +648,21 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
     // MARK: - WKNavigationDelegate
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        let wasActive = isActive
         teardownWebView()
-        if wasActive {
-            failSession(code: .webContentTerminated, message: "语音采集组件已重启，请重试")
+        guard isActive else { return }
+        guard isFinishing else {
+            if receivedPCMSamples > 0 {
+                // 录到的先识别完，和麦克风被收走一样
+                recordingEnded(.captureEnded)
+            } else {
+                failSession(code: .webContentTerminated, message: "语音采集组件已重启，请重试")
+            }
+            return
         }
+        // 已经说完了，不再需要网页：不等它交最后一点声音，收到的照样识别完
+        guard isDrainingJS else { return }
+        isDrainingJS = false
+        finalizeTranscriberIfReady(generation: generation)
     }
 
     // MARK: - WKScriptMessageHandler
@@ -663,7 +683,10 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
             }
 
         case "started":
-            guard isActive, !isFinishing else { return }
+            guard isActive, !isFinishing else {
+                stopCapture()
+                return
+            }
             if let rate = (body["rate"] as? NSNumber)?.doubleValue, rate > 0 {
                 lastSampleRate = rate
             }
@@ -685,6 +708,7 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
             delegate?.voiceSessionDidBeginListening()
 
         case "pcm":
+            if !isActive { stopCapture() }
             guard isActive, !isPaused, (!isFinishing || isDrainingJS),
                   let b64 = body["d"] as? String,
                   let data = Data(base64Encoded: b64) else {
@@ -724,9 +748,7 @@ final class WebVoiceSession: NSObject, AuxVoiceSession, WKUIDelegate, WKNavigati
             failSession(code: code, message: msg)
 
         case "ended":
-            if isActive && !isFinishing {
-                finish()
-            }
+            recordingEnded(.captureEnded)
 
         default:
             break

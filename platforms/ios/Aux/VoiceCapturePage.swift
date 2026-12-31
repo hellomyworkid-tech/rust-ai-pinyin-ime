@@ -31,6 +31,9 @@ enum VoiceCapturePage {
       let wakeLock = null;
       let active = false;
       let paused = false;
+      // 每次开始、停止都加一。等系统交出麦克风期间又停止或重新开始过的那次启动，序号就对不上了：
+      // 要自己把麦克风关掉，不能接着往下走，不然这条流没有人关
+      let startSeq = 0;
 
       async function acquireWakeLock() {
         if (!active || wakeLock) return;
@@ -86,7 +89,7 @@ enum VoiceCapturePage {
           source = null;
         }
         if (stream) {
-          try { stream.getTracks().forEach((t) => t.stop()); } catch (_) {}
+          stopTracks(stream);
           stream = null;
         }
         if (ctx) {
@@ -96,7 +99,12 @@ enum VoiceCapturePage {
         }
       }
 
+      function stopTracks(s) {
+        try { s.getTracks().forEach((t) => t.stop()); } catch (_) {}
+      }
+
       window.__aipyStop = function() {
+        startSeq += 1;
         cleanup();
         post({ t: 'stopped' });
       };
@@ -112,13 +120,15 @@ enum VoiceCapturePage {
 
       window.__aipyStart = async function() {
         cleanup();
+        startSeq += 1;
+        const seq = startSeq;
         try {
           if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
             throw { name: 'NotSupportedError', message: 'mediaDevices.getUserMedia unavailable' };
           }
           // 关闭通话级 WebRTC DSP（echoCancellation / noiseSuppression / autoGainControl），
           // 避免 iOS WebKit 切入 VoiceProcessingIO 窄带通话模式削弱近场口语清辅音与轻声字头。
-          stream = await navigator.mediaDevices.getUserMedia({
+          const granted = await navigator.mediaDevices.getUserMedia({
             audio: {
               channelCount: 1,
               echoCancellation: false,
@@ -127,9 +137,14 @@ enum VoiceCapturePage {
             },
             video: false
           });
+          if (seq !== startSeq) {
+            stopTracks(granted);
+            return;
+          }
+          stream = granted;
           stream.getAudioTracks().forEach((t) => {
             t.onended = function() {
-              if (active) {
+              if (active && seq === startSeq) {
                 cleanup();
                 post({ t: 'ended' });
               }
@@ -139,6 +154,8 @@ enum VoiceCapturePage {
           ctx = new AudioCtx();
           if (ctx.state !== 'running') {
             await ctx.resume();
+            // 停止或重新开始时已经把这里的麦克风和 ctx 关掉了
+            if (seq !== startSeq) return;
           }
           source = ctx.createMediaStreamSource(stream);
           processor = ctx.createScriptProcessor(2048, 1, 1);
@@ -177,6 +194,7 @@ enum VoiceCapturePage {
           } catch (_) {}
           post({ t: 'started', rate: ctx.sampleRate, trackSettings: trackSettings });
         } catch (err) {
+          if (seq !== startSeq) return;
           cleanup();
           post({
             t: 'error',

@@ -18,8 +18,8 @@ final class KeyboardViewController: UIInputViewController {
     private var ai: AIController {
         if let existing = aiStorage { return existing }
         let created = AIController()
-        created.onStatusChange = { [weak self] status in
-            guard let self else { return }
+        created.onStatusChange = { [weak self, weak created] status in
+            guard let self, let created else { return }
             let loadedNow = created.localLoader.state == .loaded
             let loadedChanged = loadedNow != self.localModelWasLoaded
             self.localModelWasLoaded = loadedNow
@@ -195,14 +195,24 @@ final class KeyboardViewController: UIInputViewController {
         voice.begin(hasFullAccess: effectiveHasFullAccess)
     }
 
-    /// 没上屏的语音文字记在开始说话的那个输入框名下。返回记下的那一条的编号
-    @discardableResult
-    private func holdVoice() -> UUID? {
-        let text = voiceStorage?.endKeepingText()
+    /// 结束语音，没上屏的文字记在开始说话的那个输入框名下。还没识别完的在后台收完再记，下一段语音另建控制器
+    private func holdVoice() {
+        guard let voice = voiceStorage else { return }
         let anchor = voiceAnchor
         voiceAnchor = nil
-        guard let text else { return nil }
-        return HeldDictations.shared.hold(text, at: anchor ?? currentAnchor())
+        guard voice.isActive else {
+            voice.cancel()
+            return
+        }
+        let place = anchor ?? currentAnchor()
+        if voice.handOver({ HeldDictations.shared.hold($0, at: place) }) { voiceStorage = nil }
+    }
+
+    /// 刚留下一段语音：这里认得出就给「恢复语音」，认不出（多半是说着话换了输入框）就告诉用户它还在
+    private func dictationWasHeld(_ id: UUID) {
+        guard isVisible, !appearSetupPending, voiceStorage?.isActive != true else { return }
+        render()
+        if matchingHeldVoice != id { showTemporaryNotice("语音已保留，回到原输入框可恢复") }
     }
 
     /// 打开语音面板，放回留着的文字，不录音
@@ -544,6 +554,10 @@ final class KeyboardViewController: UIInputViewController {
                                         "visible=\(self.isVisible) resigned=\(self.resignedWhileVisible) pending=\(self.appearSetupPending)")
                     self.hostDidBecomeActive()
                 }
+            },
+            center.addObserver(forName: HeldDictations.didHold, object: nil, queue: .main) { [weak self] note in
+                guard let id = note.object as? UUID else { return }
+                MainActor.assumeIsolated { self?.dictationWasHeld(id) }
             }
         ]
 
@@ -881,7 +895,7 @@ final class KeyboardViewController: UIInputViewController {
         pendingVoiceOriginal = nil
         let newID = currentDocumentID
         // 只有确实换了输入框才结束语音；同一个输入框只是属性变了，或之前还不知道标识，接着说
-        let heldVoice: UUID? = documentID != nil && newID != documentID ? holdVoice() : nil
+        if documentID != nil, newID != documentID { holdVoice() }
         if newID != documentID { declinedHeldVoice = [] }
         // 语音面板开着时不恢复拼音，否则面板被盖住而麦克风还开着；留到下一次按字母键
         let policy = voiceStorage?.isActive == true ? RestorePolicy.deferAll : policy
@@ -955,10 +969,6 @@ final class KeyboardViewController: UIInputViewController {
         }
         input.beginField(newTraits, restoring: snapshot)
         documentID = newID
-        // 新输入框里给不出刚留下的这一段（给出的可能是更早留下的另一段）：告诉用户它还在
-        if let heldVoice, isVisible, HeldDictations.shared.match(currentAnchor()) != heldVoice {
-            showTemporaryNotice("语音已保留，回到原输入框可恢复")
-        }
     }
 
     // MARK: - 刷新界面
@@ -1058,7 +1068,8 @@ final class KeyboardViewController: UIInputViewController {
                 transcript: vc.transcript,
                 landscape: landscape,
                 asrMode: vc.activeASRMode,
-                elapsedSeconds: vc.elapsedSeconds
+                elapsedSeconds: vc.elapsedSeconds,
+                secondsLeft: vc.secondsLeft
             ))
             if let cap = vc.captureView, cap.superview !== panel.captureContainer {
                 cap.removeFromSuperview()
@@ -1077,7 +1088,7 @@ final class KeyboardViewController: UIInputViewController {
         let canRestoreVoiceOriginal = canOfferVoicePill && pendingVoiceOriginal != nil
         let canOfferHeldVoice = canOfferVoicePill && !canRestoreVoiceOriginal && matchingHeldVoice != nil
         if canRestoreVoiceOriginal && temporaryNotice == nil {
-            status = "已整理语音"
+            status = settings.voicePolish ? "已整理语音" : "已按个人词库更正"
         } else if canOfferHeldVoice && temporaryNotice == nil {
             status = "有语音未上屏"
         }

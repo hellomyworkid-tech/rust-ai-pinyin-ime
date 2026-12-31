@@ -900,6 +900,7 @@ final class VoiceInputControllerTests: XCTestCase {
         let session = FakeVoiceSession()
         var controller: VoiceInputController!
         var commits: [String] = []
+        var originals: [String?] = []
         var notices: [String] = []
         /// 剩余内存，0 表示没有上限
         var memory = 0
@@ -908,7 +909,9 @@ final class VoiceInputControllerTests: XCTestCase {
         var sessionsMade = 0
     }
 
-    private func makeBench(polisher: FakePolisher? = nil, keepResultLimit: Duration = .seconds(3)) -> Bench {
+    private typealias FinishLimit = VoiceInputController.FinishLimit
+
+    private func makeBench(polisher: FakePolisher? = nil, finishLimit: FinishLimit = FinishLimit()) -> Bench {
         let bench = Bench()
         let controller = VoiceInputController(
             makeSession: { [unowned bench] _ in
@@ -922,17 +925,20 @@ final class VoiceInputControllerTests: XCTestCase {
             polishEnabled: { polisher != nil },
             asrMode: { [unowned bench] in bench.asrMode },
             senseVoiceModelPath: { [unowned bench] in bench.modelPath },
-            keepResultLimit: keepResultLimit
+            finishLimit: finishLimit
         )
-        controller.onCommit = { [unowned bench] text, _ in bench.commits.append(text) }
+        controller.onCommit = { [unowned bench] text, original in
+            bench.commits.append(text)
+            bench.originals.append(original)
+        }
         controller.onNotice = { [unowned bench] in bench.notices.append($0) }
         bench.controller = controller
         return bench
     }
 
     /// 正在录音，面板上已经有 `shown`
-    private func listening(_ shown: String, polisher: FakePolisher? = nil, keepResultLimit: Duration = .seconds(3)) -> Bench {
-        let bench = makeBench(polisher: polisher, keepResultLimit: keepResultLimit)
+    private func listening(_ shown: String, polisher: FakePolisher? = nil, finishLimit: FinishLimit = FinishLimit()) -> Bench {
+        let bench = makeBench(polisher: polisher, finishLimit: finishLimit)
         bench.controller.begin(hasFullAccess: true)
         bench.controller.voiceSessionDidBeginListening()
         bench.controller.voiceSessionDidUpdateTranscript(settled: "", pending: shown)
@@ -985,7 +991,7 @@ final class VoiceInputControllerTests: XCTestCase {
     }
 
     func testShownTextIsKeptWhenTheFinalResultNeverComes() async {
-        let bench = listening("明天下午", keepResultLimit: .milliseconds(50))
+        let bench = listening("明天下午", finishLimit: FinishLimit(tick: .milliseconds(10), ticks: 5))
         bench.controller.hostWillResignActive()
         for _ in 0..<200 where bench.controller.phase == .finalizing { try? await Task.sleep(for: .milliseconds(5)) }
         XCTAssertEqual(bench.session.cancelCount, 1)
@@ -996,8 +1002,8 @@ final class VoiceInputControllerTests: XCTestCase {
     }
 
     /// 收尾及时，等待的定时器就作废，不能打断后面接着录的
-    func testKeepLimitDoesNotFireAfterTheResultArrived() async {
-        let bench = listening("明天下午", keepResultLimit: .milliseconds(50))
+    func testFinishLimitDoesNotFireAfterTheResultArrived() async {
+        let bench = listening("明天下午", finishLimit: FinishLimit(tick: .milliseconds(10), ticks: 5))
         bench.controller.hostWillResignActive()
         bench.controller.voiceSessionDidFinish(transcript: "明天下午")
         bench.controller.togglePause()
@@ -1222,7 +1228,305 @@ final class VoiceInputControllerTests: XCTestCase {
         XCTAssertTrue(bench.commits.isEmpty)
     }
 
-    func testEndKeepingTextHandsOverWhatIsShown() async {
+    // MARK: - 识别收尾时卡住
+
+    private static let shortLimit = FinishLimit(tick: .milliseconds(10), ticks: 5)
+
+    private func waitWhileFinalizing(_ controller: VoiceInputController) async {
+        for _ in 0..<200 where controller.phase == .finalizing { try? await Task.sleep(for: .milliseconds(5)) }
+    }
+
+    func testStalledRecognitionCommitsWhatIsShown() async {
+        let bench = listening("我跟王芳说了", finishLimit: Self.shortLimit)
+        bench.controller.finish()
+        await waitWhileFinalizing(bench.controller)
+        XCTAssertEqual(bench.session.cancelCount, 1)
+        XCTAssertEqual(bench.controller.phase, .idle)
+        XCTAssertEqual(bench.commits, ["我跟王方说了"])
+        XCTAssertEqual(bench.notices, ["部分语音片段未识别"])
+        bench.controller.voiceSessionDidFinish(transcript: "迟到的结果")
+        XCTAssertEqual(bench.commits.count, 1)
+    }
+
+    func testStalledRecognitionWithNothingShownCanBeRetried() async {
+        let bench = listening("", finishLimit: Self.shortLimit)
+        bench.controller.finish()
+        await waitWhileFinalizing(bench.controller)
+        XCTAssertEqual(bench.controller.phase, .failed(.recognitionStalled))
+        XCTAssertTrue(VoiceInputController.VoiceFailure.recognitionStalled.canRetry)
+        XCTAssertTrue(bench.commits.isEmpty)
+
+        // 接着说的那一段卡住：前一段还在，不能悄悄只上屏它
+        let polisher = FakePolisher(available: true)
+        let continued = listening("明天下午", polisher: polisher, finishLimit: Self.shortLimit)
+        continued.controller.hostWillResignActive()
+        continued.controller.voiceSessionDidFinish(transcript: "明天下午")
+        continued.controller.togglePause()
+        continued.controller.voiceSessionDidBeginListening()
+        continued.controller.finish()
+        await waitWhileFinalizing(continued.controller)
+        XCTAssertEqual(continued.controller.phase, .interrupted(.recognitionStalled))
+        XCTAssertEqual(continued.controller.transcript, "明天下午")
+        XCTAssertTrue(continued.commits.isEmpty)
+    }
+
+    /// 长语音收尾时一批一批地出字：只要还在出，就不算卡住
+    func testNewTextRestartsTheFinishLimit() async {
+        let bench = listening("一", finishLimit: FinishLimit(tick: .milliseconds(20), ticks: 8))
+        bench.controller.finish()
+        for i in 0..<8 {
+            try? await Task.sleep(for: .milliseconds(50))
+            bench.controller.voiceSessionDidUpdateTranscript(settled: "", pending: String(repeating: "一", count: i + 2))
+        }
+        XCTAssertEqual(bench.controller.phase, .finalizing)
+        await waitWhileFinalizing(bench.controller)
+        XCTAssertEqual(bench.commits, [String(repeating: "一", count: 9)])
+    }
+
+    /// 主线程停住，和进程被挂起一样：回来时早就过了时刻
+    private func freezeMainThread(_ seconds: TimeInterval) { Thread.sleep(forTimeInterval: seconds) }
+
+    /// 切走应用以后进程被挂起，这段时间不能算在识别头上
+    func testTimeWhileSuspendedDoesNotCount() async {
+        let bench = listening("明天下午", finishLimit: FinishLimit(tick: .milliseconds(50), ticks: 6))
+        bench.controller.hostWillResignActive()
+        await Task.yield()
+        freezeMainThread(0.6)
+        try? await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(bench.controller.phase, .finalizing)
+        bench.controller.voiceSessionDidFinish(transcript: "明天下午三点开会")
+        XCTAssertEqual(bench.controller.transcript, "明天下午三点开会")
+    }
+
+    // MARK: - 录音自己停了
+
+    func testReachingTheLimitStopsTheClockAndTellsTheUser() {
+        let bench = listening("很长的一段")
+        bench.controller.voiceSessionDidStopRecording(reason: VoiceStopReason.limitReached.rawValue)
+        XCTAssertEqual(bench.controller.phase, .finalizing, "不能还显示正在听")
+        XCTAssertEqual(bench.session.finishCount, 0, "会话自己会收尾")
+        bench.controller.voiceSessionDidFinish(transcript: "很长的一段话")
+        XCTAssertEqual(bench.commits, ["很长的一段话"])
+        XCTAssertEqual(bench.notices, ["已录满 3 分钟，已上屏"])
+
+        // 下一段不再提
+        bench.controller.begin(hasFullAccess: true)
+        bench.controller.voiceSessionDidBeginListening()
+        bench.controller.finish()
+        bench.controller.voiceSessionDidFinish(transcript: "好")
+        XCTAssertEqual(bench.notices.count, 1)
+    }
+
+    /// 来电等把麦克风收走：和切走应用一样留在面板上，不替用户上屏
+    func testLosingTheMicrophoneKeepsTheText() {
+        let bench = listening("明天下午")
+        bench.controller.voiceSessionDidStopRecording(reason: VoiceStopReason.captureEnded.rawValue)
+        XCTAssertEqual(bench.controller.phase, .finalizing)
+        bench.controller.voiceSessionDidFinish(transcript: "明天下午三点")
+        XCTAssertEqual(bench.controller.phase, .interrupted(nil))
+        XCTAssertEqual(bench.controller.transcript, "明天下午三点")
+        XCTAssertTrue(bench.commits.isEmpty)
+        bench.controller.finish()
+        XCTAssertEqual(bench.commits, ["明天下午三点"])
+        XCTAssertTrue(bench.notices.isEmpty)
+    }
+
+    /// 一个字都没留下就被收走：要说一声，不能悄悄关掉面板。用户自己切走的不用说
+    func testLosingTheMicrophoneBeforeAnyTextIsReported() {
+        let endings: [(VoiceInputController.VoiceFailure, (Bench) -> Void)] = [
+            (.noAudioCaptured, { $0.controller.voiceSessionDidFinish(transcript: "", status: VoiceFinishStatus.noAudioCaptured.rawValue) }),
+            (.noSpeechDetected, { $0.controller.voiceSessionDidFinish(transcript: "", status: VoiceFinishStatus.noSpeechDetected.rawValue) }),
+            (.other("坏了"), { $0.controller.voiceSessionDidFail(code: VoiceErrorCode.recognitionFailed.rawValue, message: "坏了") }),
+        ]
+        for (failure, end) in endings {
+            let bench = listening("")
+            bench.controller.voiceSessionDidStopRecording(reason: VoiceStopReason.captureEnded.rawValue)
+            end(bench)
+            XCTAssertEqual(bench.controller.phase, .failed(failure))
+
+            let left = listening("")
+            left.controller.voiceSessionDidStopRecording(reason: VoiceStopReason.captureEnded.rawValue)
+            left.controller.hostWillResignActive()
+            end(left)
+            XCTAssertEqual(left.controller.phase, .idle)
+        }
+    }
+
+    /// 接着说的那一段还没出字，麦克风就被收走了：要说出原因，不然会以为后来说的也听到了
+    func testLosingTheMicrophoneInTheSecondPartIsReported() {
+        let endings: [(VoiceInputController.VoiceFailure, (Bench) -> Void)] = [
+            (.noAudioCaptured, { $0.controller.voiceSessionDidFinish(transcript: "", status: VoiceFinishStatus.noAudioCaptured.rawValue) }),
+            (.nativeRecognitionFailed, { $0.controller.voiceSessionDidFinish(transcript: "", status: VoiceFinishStatus.nativeRecognitionFailed.rawValue) }),
+            (.other("坏了"), { $0.controller.voiceSessionDidFail(code: VoiceErrorCode.recognitionFailed.rawValue, message: "坏了") }),
+        ]
+        for (failure, end) in endings {
+            let bench = interrupted("明天下午")
+            bench.controller.togglePause()
+            bench.controller.voiceSessionDidBeginListening()
+            bench.controller.voiceSessionDidStopRecording(reason: VoiceStopReason.captureEnded.rawValue)
+            end(bench)
+            XCTAssertEqual(bench.controller.phase, .interrupted(failure))
+            XCTAssertEqual(bench.controller.transcript, "明天下午")
+            XCTAssertTrue(bench.commits.isEmpty)
+        }
+    }
+
+    /// 麦克风被收走以后识别又一直没有结果：显示过的字留着，也说一声后面的可能没听到
+    func testStalledRecognitionAfterLosingTheMicrophoneIsReported() async {
+        let bench = listening("明天下午", finishLimit: Self.shortLimit)
+        bench.controller.voiceSessionDidStopRecording(reason: VoiceStopReason.captureEnded.rawValue)
+        await waitWhileFinalizing(bench.controller)
+        XCTAssertEqual(bench.controller.phase, .interrupted(.recognitionStalled))
+        XCTAssertEqual(bench.controller.transcript, "明天下午")
+    }
+
+    /// 被打断以后接着说，又可以录满整整一次，倒数不能从前一段接着数
+    func testEveryRecordingGetsTheFullTime() async {
+        let bench = listening("第一段")
+        try? await Task.sleep(for: .milliseconds(1100))
+        bench.controller.hostWillResignActive()
+        bench.controller.voiceSessionDidFinish(transcript: "第一段")
+        XCTAssertEqual(bench.controller.elapsedSeconds, 1)
+        XCTAssertEqual(bench.controller.secondsLeft, VoiceInputController.maxDuration - 1)
+        bench.controller.togglePause()
+        bench.controller.voiceSessionDidBeginListening()
+        XCTAssertEqual(bench.controller.elapsedSeconds, 1, "面板上的时间接着走")
+        XCTAssertEqual(bench.controller.secondsLeft, VoiceInputController.maxDuration)
+        bench.controller.cancel()
+    }
+
+    // MARK: - 还原原文
+
+    /// 按个人词库更正错了，也要能换回识别出来的原文
+    func testOriginalIsWhatWasHeardBeforeAnyCorrection() async {
+        let plain = listening("")
+        plain.controller.finish()
+        plain.controller.voiceSessionDidFinish(transcript: "我跟王芳说了")
+        XCTAssertEqual(plain.commits, ["我跟王方说了"])
+        XCTAssertEqual(plain.originals, ["我跟王芳说了"])
+
+        let polisher = FakePolisher(available: true)
+        polisher.handler = { _ in "我跟王方说了明天开会。" }
+        let polished = listening("", polisher: polisher)
+        polished.controller.finish()
+        polished.controller.voiceSessionDidFinish(transcript: "嗯我跟王芳说了明天开会")
+        await waitUntilIdle(polished.controller)
+        XCTAssertEqual(polished.commits, ["我跟王方说了明天开会。"])
+        XCTAssertEqual(polished.originals, ["嗯我跟王芳说了明天开会"])
+
+        // 整理到一半直接上屏
+        let skipped = listening("", polisher: polisher)
+        skipped.controller.finish()
+        skipped.controller.voiceSessionDidFinish(transcript: "嗯我跟王芳说了明天开会")
+        skipped.controller.finish()
+        XCTAssertEqual(skipped.commits, ["嗯我跟王方说了明天开会"])
+        XCTAssertEqual(skipped.originals, ["嗯我跟王芳说了明天开会"])
+
+        // 太短不整理
+        let short = listening("", polisher: polisher)
+        short.controller.finish()
+        short.controller.voiceSessionDidFinish(transcript: "王芳好")
+        XCTAssertEqual(short.commits, ["王方好"])
+        XCTAssertEqual(short.originals, ["王芳好"])
+
+        let untouched = listening("")
+        untouched.controller.finish()
+        untouched.controller.voiceSessionDidFinish(transcript: "明天见")
+        XCTAssertEqual(untouched.originals, [nil])
+    }
+
+    // MARK: - 键盘收起时交出文字
+
+    /// 识别还没收尾：等它收完再交出，拿到的是全部的话，不只是当时显示的
+    func testHandOverWaitsForTheRestOfTheWords() {
+        let stages: [(name: String, reach: (Bench) -> Void)] = [
+            ("录音", { _ in }),
+            ("暂停", { $0.controller.togglePause() }),
+            ("收尾", { $0.controller.finish() }),
+            ("被打断后收尾", { $0.controller.hostWillResignActive() }),
+        ]
+        for (name, reach) in stages {
+            for shown in ["", "明天下午"] {
+                let polisher = FakePolisher(available: true)
+                let bench = listening(shown, polisher: polisher)
+                reach(bench)
+                let panel = UIView()
+                panel.addSubview(bench.session.captureView)
+                var changes = 0
+                bench.controller.onChange = { changes += 1 }
+                var delivered: [String] = []
+                XCTAssertTrue(bench.controller.handOver { delivered.append($0) }, name)
+                XCTAssertEqual(bench.session.finishCount, 1, name)
+                XCTAssertEqual(bench.session.cancelCount, 0, name)
+                XCTAssertEqual(polisher.endCount, 1, "\(name)：整理用的模型马上放掉")
+                XCTAssertTrue(delivered.isEmpty, name)
+
+                bench.controller.voiceSessionDidUpdateTranscript(settled: "", pending: "明天下午三点")
+                XCTAssertTrue(delivered.isEmpty, name)
+                bench.controller.voiceSessionDidFinish(transcript: "明天下午三点开会。")
+                XCTAssertEqual(delivered, ["明天下午三点开会。"], name)
+                XCTAssertTrue(panel.subviews.isEmpty, "\(name)：录音用的网页不能留在面板里")
+                XCTAssertEqual(changes, 0, "\(name)：键盘已经不管这一段了")
+                XCTAssertEqual(polisher.endCount, 1, "\(name)：整理器这时可能归下一段用")
+                XCTAssertTrue(bench.commits.isEmpty, name)
+
+                bench.controller.voiceSessionDidFinish(transcript: "迟到的")
+                XCTAssertEqual(delivered.count, 1, name)
+            }
+        }
+    }
+
+    func testHandOverFallsBackToTheShownWords() async {
+        let endings: [(name: String, end: (VoiceInputController) async -> Void)] = [
+            ("没有结果", { $0.voiceSessionDidFinish(transcript: "", status: VoiceFinishStatus.noValidText.rawValue) }),
+            ("出错", { $0.voiceSessionDidFail(code: VoiceErrorCode.recognitionFailed.rawValue, message: "") }),
+            ("卡住", { _ in try? await Task.sleep(for: .milliseconds(150)) }),
+        ]
+        for (name, end) in endings {
+            for shown in ["明天下午", ""] {
+                let bench = listening(shown, finishLimit: Self.shortLimit)
+                var delivered: [String] = []
+                XCTAssertTrue(bench.controller.handOver { delivered.append($0) })
+                await end(bench.controller)
+                XCTAssertEqual(delivered, shown.isEmpty ? [] : [shown], name)
+                XCTAssertEqual(bench.controller.phase, .idle, name)
+            }
+        }
+    }
+
+    /// 上一段还在后台收尾时又点了麦克风：等它收完再开始，两份识别模型不能同时在内存里
+    func testNextDictationWaitsForTheOneInTheBackground() async {
+        let first = listening("第一段")
+        var delivered: [String] = []
+        XCTAssertTrue(first.controller.handOver { delivered.append($0) })
+
+        let second = makeBench()
+        second.controller.begin(hasFullAccess: true)
+        XCTAssertEqual(second.controller.phase, .preparing)
+        try? await Task.sleep(for: .milliseconds(120))
+        XCTAssertTrue(second.session.starts.isEmpty)
+
+        let cancelled = makeBench()
+        cancelled.controller.begin(hasFullAccess: true)
+        cancelled.controller.cancel()
+        XCTAssertEqual(cancelled.controller.phase, .idle)
+        let hurried = makeBench()
+        hurried.controller.begin(hasFullAccess: true)
+        hurried.controller.finish()
+        XCTAssertEqual(hurried.controller.phase, .failed(.noAudioCaptured))
+
+        first.controller.voiceSessionDidFinish(transcript: "第一段话")
+        XCTAssertEqual(delivered, ["第一段话"])
+        for _ in 0..<100 where second.session.starts.isEmpty { try? await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(second.session.starts.count, 1)
+        XCTAssertEqual(second.controller.phase, .preparing)
+        try? await Task.sleep(for: .milliseconds(80))
+        XCTAssertTrue(cancelled.session.starts.isEmpty)
+        XCTAssertTrue(hurried.session.starts.isEmpty)
+        second.controller.cancel()
+    }
+
+    func testHandOverIsImmediateWhenTheTextIsComplete() async {
         let text = "嗯那个我后天下午三点到"
         let polisher = FakePolisher(available: true)
         polisher.handler = { text in
@@ -1230,10 +1534,6 @@ final class VoiceInputControllerTests: XCTestCase {
             return text
         }
         let stages: [(name: String, reach: (Bench) -> Void)] = [
-            ("录音", { _ in }),
-            ("暂停", { $0.controller.togglePause() }),
-            ("收尾", { $0.controller.finish() }),
-            ("被打断后收尾", { $0.controller.hostWillResignActive() }),
             ("整理", { $0.controller.finish(); $0.controller.voiceSessionDidFinish(transcript: text) }),
             ("已中断", { $0.controller.hostWillResignActive(); $0.controller.voiceSessionDidFinish(transcript: text) }),
             ("接着录、还没开始", {
@@ -1243,11 +1543,14 @@ final class VoiceInputControllerTests: XCTestCase {
             }),
         ]
         for (name, reach) in stages {
-            let bench = listening(text, polisher: polisher, keepResultLimit: .milliseconds(30))
+            let bench = listening(text, polisher: polisher, finishLimit: FinishLimit(tick: .milliseconds(10), ticks: 3))
             reach(bench)
-            XCTAssertEqual(bench.controller.endKeepingText(), text, name)
+            var delivered: [String] = []
+            XCTAssertFalse(bench.controller.handOver { delivered.append($0) }, name)
+            XCTAssertEqual(delivered, [text], name)
             XCTAssertEqual(bench.controller.phase, .idle, name)
-            XCTAssertNil(bench.controller.endKeepingText(), name)
+            XCTAssertFalse(bench.controller.handOver { delivered.append($0) }, name)
+            XCTAssertEqual(delivered.count, 1, name)
             bench.controller.voiceSessionDidBeginListening()
             bench.controller.voiceSessionDidUpdateTranscript(settled: "", pending: "迟到的")
             bench.controller.voiceSessionDidFinish(transcript: "迟到的")

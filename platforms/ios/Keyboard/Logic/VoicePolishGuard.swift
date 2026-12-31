@@ -84,8 +84,7 @@ enum VoicePolishGuard {
         guard !srcTokens.isEmpty, !polTokens.isEmpty else {
             return false
         }
-        let repairMarkers = ["不对", "不是", "错了", "说错", "讲错"]
-        guard repairMarkers.contains(where: { source.contains($0) }) else {
+        guard VoicePolishEditGuard.hasRepairMarker(source) else {
             return false
         }
         return isOrderedSubsequence(polTokens, of: srcTokens)
@@ -240,8 +239,7 @@ enum VoicePolishGuard {
     ]
 
     private static func preservesProtectedRealWords(source: String, polished: String) -> Bool {
-        let repairMarkers = ["不对", "不是", "错了", "说错", "讲错"]
-        if repairMarkers.contains(where: { source.contains($0) }) {
+        if VoicePolishEditGuard.hasRepairMarker(source) {
             return true
         }
         for word in protectedRealWords {

@@ -165,6 +165,24 @@ final class VoicePolishGuardTests: XCTestCase {
         )
     }
 
+    /// 数字只有真的在改口时才能少：「不是」作对比时，留下的那个正好是错的
+    func testNumbersInAContrastAreNotDropped() {
+        for (original, polished) in [
+            ("一共12个人不是20个人", "一共20个人"),
+            ("转账50000，不是5000，你看清楚", "转账5000，你看清楚"),
+            ("我做了20道，错了3道", "我做了3道"),
+            ("这是不是3号楼，5号楼在后面", "5号楼在后面"),
+        ] {
+            XCTAssertNil(VoicePolishGuard.accept(original: original, polished: polished), original)
+        }
+        for (original, polished) in [
+            ("一共320，不是，350", "一共350"),
+            ("水费87，哦不是，78", "水费78"),
+        ] {
+            XCTAssertEqual(VoicePolishGuard.accept(original: original, polished: polished), polished)
+        }
+    }
+
     func testRejectsDeletingProtectedRealWordsOrQuotedSpans() {
         XCTAssertNil(
             VoicePolishGuard.accept(
